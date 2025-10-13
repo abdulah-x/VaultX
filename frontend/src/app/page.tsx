@@ -1,305 +1,266 @@
-import { Shield, TrendingUp, Lock, BarChart3, Zap, Bitcoin, Wallet, Eye, Github, DollarSign, ArrowRight, Activity, PieChart, LineChart, Globe } from "lucide-react";
+"use client";
+
+import { useState } from "react";
+import { Shield, ArrowRight, Github } from "lucide-react";
 import Link from "next/link";
+import { useAuth } from "@/providers/AuthProvider";
 
 export default function HomePage() {
-  return (
-    <div className="min-h-screen bg-gradient-to-br from-slate-900 via-purple-900/20 to-slate-900 text-white relative overflow-hidden">
-      {/* Unified Background with Crypto Elements */}
-      <div className="absolute inset-0">
-        {/* Gradient Mesh */}
-        <div className="absolute inset-0 bg-gradient-to-r from-purple-500/10 via-transparent to-cyan-500/10"></div>
-        <div className="absolute inset-0 bg-gradient-to-b from-transparent via-purple-500/5 to-transparent"></div>
-        
-        {/* Floating Crypto Icons */}
-        <div className="absolute top-20 left-20 opacity-10">
-          <Bitcoin className="h-16 w-16 text-yellow-400 animate-pulse" />
-        </div>
-        <div className="absolute top-40 right-32 opacity-10">
-          <TrendingUp className="h-12 w-12 text-green-400 animate-bounce" />
-        </div>
-        <div className="absolute bottom-40 left-32 opacity-10">
-          <BarChart3 className="h-14 w-14 text-blue-400 animate-pulse" />
-        </div>
-        <div className="absolute bottom-20 right-20 opacity-10">
-          <Wallet className="h-12 w-12 text-purple-400 animate-bounce" />
-        </div>
-        
-        {/* Grid Pattern */}
-        <div className="absolute inset-0 bg-[linear-gradient(rgba(139,92,246,0.03)_1px,transparent_1px),linear-gradient(90deg,rgba(139,92,246,0.03)_1px,transparent_1px)] bg-[size:50px_50px]"></div>
-      </div>
+  const { loginWithGoogle, loginWithApple, loginWithGitHub, signup, isLoading, error } = useAuth();
+  const [formData, setFormData] = useState({ 
+    email: '', 
+    password: '',
+    firstName: '',
+    lastName: '',
+    username: '',
+    agreedToTerms: false 
+  });
 
-      {/* Full-Screen Responsive Layout */}
-      <div className="relative z-10 min-h-screen w-full flex flex-col xl:flex-row">
-        
-        {/* Left Side - Enhanced Signup Form */}
-        <div className="flex-1 flex flex-col justify-center px-4 sm:px-8 lg:px-12 xl:px-16 2xl:px-20 py-8 sm:py-12 xl:py-0 bg-gradient-to-br from-slate-800/30 to-transparent backdrop-blur-sm w-full xl:w-1/2">
-          <div className="max-w-lg mx-auto w-full">
-            {/* Enhanced Header with Modern Typography */}
-            <div className="text-center mb-8 sm:mb-10">
-              <h1 className="text-3xl sm:text-4xl lg:text-5xl font-bold mb-4 sm:mb-6 bg-gradient-to-r from-white via-purple-100 to-cyan-100 bg-clip-text text-transparent leading-tight tracking-tight">
-                Get Started Now
-              </h1>
-              <p className="text-slate-300 text-base sm:text-lg leading-relaxed max-w-md mx-auto font-medium">
-                Welcome to <span className="text-transparent bg-gradient-to-r from-purple-400 to-cyan-400 bg-clip-text font-semibold">VaultX</span>. 
-                Create your account to start your crypto portfolio journey
+  // Form handlers
+  const handleFormSubmit = async (e: React.FormEvent) => {
+    e.preventDefault();
+    console.log('Form submitted with:', formData);
+    
+    if (!formData.agreedToTerms) {
+      alert('Please agree to the Terms of Service and Privacy Policy');
+      return;
+    }
+    
+    if (!formData.email || !formData.password || !formData.username || !formData.firstName || !formData.lastName) {
+      alert('Please fill in all required fields');
+      return;
+    }
+    
+    try {
+      await signup(formData.email, formData.password, formData.firstName, formData.lastName, formData.username);
+    } catch (err) {
+      console.error('Signup error:', err);
+      alert('Registration failed. Please try again.');
+    }
+  };
+
+  const handleInputChange = (e: React.ChangeEvent<HTMLInputElement>) => {
+    const { name, value, type, checked } = e.target;
+    setFormData(prev => ({
+      ...prev,
+      [name]: type === 'checkbox' ? checked : value
+    }));
+  };
+
+  return (
+    <div className="min-h-screen bg-gradient-to-br from-slate-900 to-slate-800 text-white">
+      <div className="container mx-auto px-4 py-12">
+        <div className="grid lg:grid-cols-2 gap-12 items-center min-h-screen">
+          
+          {/* Left Side - Branding & Info */}
+          <div className="space-y-8">
+            <div className="space-y-4">
+              <div className="flex items-center space-x-3">
+                <div className="w-12 h-12 bg-gradient-to-r from-purple-500 to-cyan-500 rounded-xl flex items-center justify-center">
+                  <Shield className="h-6 w-6 text-white" />
+                </div>
+                <h1 className="text-2xl font-bold">VaultX</h1>
+              </div>
+              <h2 className="text-4xl font-bold leading-tight">
+                Professional Crypto
+                <span className="text-transparent bg-gradient-to-r from-purple-400 to-cyan-400 bg-clip-text">
+                  {" "}Portfolio Tracker
+                </span>
+              </h2>
+              <p className="text-slate-300 text-lg">
+                Track, analyze, and optimize your cryptocurrency investments with real-time data and advanced analytics.
               </p>
             </div>
 
-            {/* Enhanced Social Login Buttons */}
-            <div className="space-y-3 sm:space-y-4 mb-6 sm:mb-8">
-              <button className="w-full flex items-center justify-center gap-3 sm:gap-4 px-4 sm:px-6 py-3 sm:py-4 bg-slate-800/50 hover:bg-slate-700/70 rounded-xl sm:rounded-2xl transition-all duration-300 border border-slate-600/50 hover:border-slate-500 backdrop-blur-sm group transform hover:scale-[1.02] active:scale-[0.98]">
-                <Github className="h-5 w-5 sm:h-6 sm:w-6 text-slate-300 group-hover:text-white transition-colors" />
-                <span className="font-semibold text-sm sm:text-base text-slate-200 group-hover:text-white transition-colors">Sign up with GitHub</span>
-              </button>
-              <button className="w-full flex items-center justify-center gap-3 sm:gap-4 px-4 sm:px-6 py-3 sm:py-4 bg-gradient-to-r from-yellow-600/20 to-orange-600/20 hover:from-yellow-600/30 hover:to-orange-600/30 rounded-xl sm:rounded-2xl transition-all duration-300 border border-yellow-500/30 hover:border-yellow-400/50 backdrop-blur-sm group transform hover:scale-[1.02] active:scale-[0.98] shadow-lg shadow-yellow-500/10">
-                <DollarSign className="h-5 w-5 sm:h-6 sm:w-6 text-yellow-400 group-hover:text-yellow-300 transition-colors" />
-                <span className="font-semibold text-sm sm:text-base text-yellow-200 group-hover:text-yellow-100 transition-colors">Sign up with Binance</span>
-              </button>
-            </div>
-
-            {/* Elegant Divider */}
-            <div className="relative my-6 sm:my-8">
-              <div className="absolute inset-0 flex items-center">
-                <div className="w-full border-t border-gradient-to-r from-transparent via-slate-600/50 to-transparent"></div>
+            {/* Features */}
+            <div className="grid grid-cols-1 sm:grid-cols-3 gap-6">
+              <div className="text-center">
+                <div className="text-2xl font-bold text-green-400">500+</div>
+                <div className="text-sm text-slate-400">Crypto Assets</div>
               </div>
-              <div className="relative flex justify-center text-sm sm:text-base">
-                <span className="px-4 sm:px-6 py-1 bg-gradient-to-r from-slate-800/90 to-slate-800/90 text-slate-300 rounded-full font-medium backdrop-blur-sm border border-slate-700/50">
-                  or continue with email
-                </span>
+              <div className="text-center">
+                <div className="text-2xl font-bold text-blue-400">24/7</div>
+                <div className="text-sm text-slate-400">Live Monitoring</div>
+              </div>
+              <div className="text-center">
+                <div className="text-2xl font-bold text-purple-400">99.9%</div>
+                <div className="text-sm text-slate-400">Uptime</div>
               </div>
             </div>
+          </div>
 
-            {/* Enhanced Form */}
-            <form className="space-y-5 sm:space-y-6">
-              <div className="group">
-                <label className="block text-sm sm:text-base font-semibold text-slate-200 mb-3 group-focus-within:text-purple-300 transition-colors tracking-wide">
-                  Email Address
-                </label>
-                <div className="relative">
+          {/* Right Side - Registration Form */}
+          <div className="max-w-md mx-auto w-full">
+            <div className="bg-slate-800/50 backdrop-blur-sm rounded-2xl p-8 border border-slate-700/50">
+              <h3 className="text-2xl font-bold mb-2">Get Started</h3>
+              <p className="text-slate-300 mb-6">Create your account to start tracking</p>
+
+              {/* Security Badge */}
+              <div className="bg-green-500/10 border border-green-500/20 rounded-lg p-3 mb-6">
+                <div className="flex items-center gap-3">
+                  <Shield className="h-4 w-4 text-green-400" />
+                  <div>
+                    <div className="text-sm font-semibold text-green-300">Bank-Grade Security</div>
+                    <div className="text-xs text-green-400/70">Your data is encrypted and secure</div>
+                  </div>
+                </div>
+              </div>
+
+              {/* Social Login */}
+              <div className="space-y-3 mb-6">
+                <button 
+                  onClick={() => loginWithGoogle()}
+                  disabled={isLoading}
+                  className="w-full flex items-center justify-center gap-3 px-4 py-3 bg-white hover:bg-gray-50 rounded-xl transition-colors border text-gray-700 hover:text-gray-900 disabled:opacity-50"
+                >
+                  <svg className="h-5 w-5" viewBox="0 0 24 24">
+                    <path fill="#4285F4" d="M22.56 12.25c0-.78-.07-1.53-.2-2.25H12v4.26h5.92c-.26 1.37-1.04 2.53-2.21 3.31v2.77h3.57c2.08-1.92 3.28-4.74 3.28-8.09z"/>
+                    <path fill="#34A853" d="M12 23c2.97 0 5.46-.98 7.28-2.66l-3.57-2.77c-.98.66-2.23 1.06-3.71 1.06-2.86 0-5.29-1.93-6.16-4.53H2.18v2.84C3.99 20.53 7.7 23 12 23z"/>
+                    <path fill="#FBBC05" d="M5.84 14.09c-.22-.66-.35-1.36-.35-2.09s.13-1.43.35-2.09V7.07H2.18C1.43 8.55 1 10.22 1 12s.43 3.45 1.18 4.93l2.85-2.22.81-.62z"/>
+                    <path fill="#EA4335" d="M12 5.38c1.62 0 3.06.56 4.21 1.64l3.15-3.15C17.45 2.09 14.97 1 12 1 7.7 1 3.99 3.47 2.18 7.07l3.66 2.84c.87-2.6 3.3-4.53 6.16-4.53z"/>
+                  </svg>
+                  Continue with Google
+                </button>
+
+                <button 
+                  onClick={() => loginWithApple()}
+                  disabled={isLoading}
+                  className="w-full flex items-center justify-center gap-3 px-4 py-3 bg-black hover:bg-gray-900 rounded-xl transition-colors border border-gray-800 text-white disabled:opacity-50"
+                >
+                  <svg className="h-5 w-5" viewBox="0 0 24 24" fill="currentColor">
+                    <path d="M18.71 19.5c-.83 1.24-1.71 2.45-3.05 2.47-1.34.03-1.77-.79-3.29-.79-1.53 0-2 .77-3.27.82-1.31.05-2.3-1.32-3.14-2.53C4.25 17 2.94 12.45 4.7 9.39c.87-1.52 2.43-2.48 4.12-2.51 1.28-.02 2.5.87 3.29.87.78 0 2.26-1.07 3.81-.91.65.03 2.47.26 3.64 1.98-.09.06-2.17 1.28-2.15 3.81.03 3.02 2.65 4.03 2.68 4.04-.03.07-.42 1.44-1.38 2.83M13 3.5c.73-.83 1.94-1.46 2.94-1.5.13 1.17-.34 2.35-1.04 3.19-.69.85-1.83 1.51-2.95 1.42-.15-1.15.41-2.35 1.05-3.11z"/>
+                  </svg>
+                  Continue with Apple
+                </button>
+
+                <button 
+                  onClick={() => loginWithGitHub()}
+                  disabled={isLoading}
+                  className="w-full flex items-center justify-center gap-3 px-4 py-3 bg-slate-700 hover:bg-slate-600 rounded-xl transition-colors border border-slate-600 text-white disabled:opacity-50"
+                >
+                  <Github className="h-5 w-5" />
+                  Continue with GitHub
+                </button>
+              </div>
+
+              {/* Divider */}
+              <div className="relative my-6">
+                <div className="absolute inset-0 flex items-center">
+                  <div className="w-full border-t border-slate-600"></div>
+                </div>
+                <div className="relative flex justify-center text-sm">
+                  <span className="px-2 bg-slate-800 text-slate-400">or continue with email</span>
+                </div>
+              </div>
+
+              {/* Form */}
+              <form onSubmit={handleFormSubmit} className="space-y-4">
+                <div>
+                  <input
+                    type="text"
+                    name="username"
+                    value={formData.username}
+                    onChange={handleInputChange}
+                    placeholder="Username"
+                    required
+                    className="w-full px-4 py-3 bg-slate-700/50 border border-slate-600 rounded-lg focus:ring-2 focus:ring-purple-500 focus:border-purple-500 outline-none transition-colors text-white placeholder-slate-400"
+                  />
+                </div>
+
+                <div className="grid grid-cols-2 gap-3">
+                  <input
+                    type="text"
+                    name="firstName"
+                    value={formData.firstName}
+                    onChange={handleInputChange}
+                    placeholder="First Name"
+                    required
+                    className="px-4 py-3 bg-slate-700/50 border border-slate-600 rounded-lg focus:ring-2 focus:ring-purple-500 focus:border-purple-500 outline-none transition-colors text-white placeholder-slate-400"
+                  />
+                  <input
+                    type="text"
+                    name="lastName"
+                    value={formData.lastName}
+                    onChange={handleInputChange}
+                    placeholder="Last Name"
+                    required
+                    className="px-4 py-3 bg-slate-700/50 border border-slate-600 rounded-lg focus:ring-2 focus:ring-purple-500 focus:border-purple-500 outline-none transition-colors text-white placeholder-slate-400"
+                  />
+                </div>
+
+                <div>
                   <input
                     type="email"
-                    placeholder="trader@vaultx.com"
-                    className="w-full px-4 sm:px-5 py-3 sm:py-4 bg-slate-800/50 border border-slate-600/50 rounded-xl sm:rounded-2xl focus:ring-2 focus:ring-purple-500/50 focus:border-purple-400/50 outline-none transition-all duration-300 backdrop-blur-sm text-white text-base sm:text-lg placeholder-slate-400 font-medium hover:border-slate-500/70"
+                    name="email"
+                    value={formData.email}
+                    onChange={handleInputChange}
+                    placeholder="Email Address"
+                    required
+                    className="w-full px-4 py-3 bg-slate-700/50 border border-slate-600 rounded-lg focus:ring-2 focus:ring-purple-500 focus:border-purple-500 outline-none transition-colors text-white placeholder-slate-400"
                   />
-                  <div className="absolute inset-0 bg-gradient-to-r from-purple-500/10 to-cyan-500/10 rounded-xl sm:rounded-2xl opacity-0 group-focus-within:opacity-100 transition-opacity duration-300 -z-10"></div>
                 </div>
-              </div>
-              <div className="group">
-                <label className="block text-sm sm:text-base font-semibold text-slate-200 mb-3 group-focus-within:text-purple-300 transition-colors tracking-wide">
-                  Password
-                </label>
-                <div className="relative">
+
+                <div>
                   <input
                     type="password"
-                    placeholder="Create secure password"
-                    className="w-full px-4 sm:px-5 py-3 sm:py-4 bg-slate-800/50 border border-slate-600/50 rounded-xl sm:rounded-2xl focus:ring-2 focus:ring-purple-500/50 focus:border-purple-400/50 outline-none transition-all duration-300 backdrop-blur-sm text-white text-base sm:text-lg placeholder-slate-400 font-medium hover:border-slate-500/70"
+                    name="password"
+                    value={formData.password}
+                    onChange={handleInputChange}
+                    placeholder="Password"
+                    required
+                    minLength={8}
+                    className="w-full px-4 py-3 bg-slate-700/50 border border-slate-600 rounded-lg focus:ring-2 focus:ring-purple-500 focus:border-purple-500 outline-none transition-colors text-white placeholder-slate-400"
                   />
-                  <div className="absolute inset-0 bg-gradient-to-r from-purple-500/10 to-cyan-500/10 rounded-xl sm:rounded-2xl opacity-0 group-focus-within:opacity-100 transition-opacity duration-300 -z-10"></div>
                 </div>
-              </div>
-            </form>
 
-            {/* Enhanced Terms Agreement */}
-            <div className="mt-6 sm:mt-8">
-              <label className="flex items-start gap-3 sm:gap-4 text-sm sm:text-base text-slate-300 cursor-pointer hover:text-slate-200 transition-colors font-medium">
-                <input type="checkbox" className="mt-1 w-4 h-4 sm:w-5 sm:h-5 text-purple-600 bg-slate-800/50 border-slate-500 rounded focus:ring-purple-500/50 focus:ring-2" />
-                <span className="leading-relaxed">
-                  I agree to VaultX{" "}
-                  <span className="text-purple-400 hover:text-purple-300 transition-colors font-semibold underline decoration-purple-400/30">
-                    Terms of Service
-                  </span>{" "}
-                  and{" "}
-                  <span className="text-purple-400 hover:text-purple-300 transition-colors font-semibold underline decoration-purple-400/30">
-                    Privacy Policy
-                  </span>
+                <div className="flex items-start gap-3">
+                  <input 
+                    type="checkbox" 
+                    name="agreedToTerms"
+                    checked={formData.agreedToTerms}
+                    onChange={handleInputChange}
+                    required
+                    className="mt-1 w-4 h-4 text-purple-600 bg-slate-700 border-slate-500 rounded focus:ring-purple-500" 
+                  />
+                  <label className="text-sm text-slate-300">
+                    I agree to the{" "}
+                    <Link href="/terms" className="text-purple-400 hover:text-purple-300 underline">
+                      Terms of Service
+                    </Link>{" "}
+                    and{" "}
+                    <Link href="/privacy" className="text-purple-400 hover:text-purple-300 underline">
+                      Privacy Policy
+                    </Link>
+                  </label>
+                </div>
+
+                {error && (
+                  <div className="text-red-400 text-sm bg-red-500/10 border border-red-500/20 rounded-lg p-3">
+                    {error}
+                  </div>
+                )}
+
+                <button 
+                  type="submit"
+                  disabled={isLoading || !formData.agreedToTerms}
+                  className="w-full px-6 py-3 bg-gradient-to-r from-purple-600 to-cyan-500 rounded-lg font-semibold text-white hover:from-purple-500 hover:to-cyan-400 transition-all duration-300 disabled:opacity-50 disabled:cursor-not-allowed flex items-center justify-center gap-2"
+                >
+                  {isLoading ? 'Creating Account...' : 'Create Account'}
+                  <ArrowRight className="h-4 w-4" />
+                </button>
+              </form>
+
+              <div className="mt-6 text-center">
+                <span className="text-slate-400 text-sm">
+                  Already have an account?{" "}
+                  <Link href="/login" className="text-purple-400 hover:text-purple-300 font-semibold">
+                    Sign In
+                  </Link>
                 </span>
-              </label>
-            </div>
-
-            {/* Enhanced Sign Up Button */}
-            <Link href="/signup" className="w-full mt-6 sm:mt-8 px-6 sm:px-8 py-4 sm:py-5 bg-gradient-to-r from-purple-600 via-purple-500 to-cyan-500 rounded-xl sm:rounded-2xl font-bold text-base sm:text-lg text-white hover:shadow-2xl hover:shadow-purple-500/30 transition-all duration-300 transform hover:scale-[1.02] hover:from-purple-500 hover:to-cyan-400 relative overflow-hidden group tracking-wide block">
-              <span className="relative z-10 flex items-center justify-center gap-2 sm:gap-3">
-                Create Account
-                <ArrowRight className="h-5 w-5 sm:h-6 sm:w-6 transition-transform group-hover:translate-x-1 duration-300" />
-              </span>
-              <div className="absolute inset-0 bg-gradient-to-r from-white/10 to-transparent opacity-0 group-hover:opacity-100 transition-opacity duration-300"></div>
-            </Link>
-
-            {/* Enhanced Sign In Link */}
-            <div className="mt-6 sm:mt-8 text-center">
-              <span className="text-slate-300 text-sm sm:text-base font-medium">
-                Already trading with us?{" "}
-                <Link href="/login" className="text-purple-400 hover:text-purple-300 font-semibold transition-colors duration-200 hover:underline decoration-purple-400/50">
-                  Sign In
-                </Link>
-              </span>
-            </div>
-          </div>
-        </div>
-
-        {/* Right Side - Enhanced Platform Showcase */}
-        <div className="flex-1 flex flex-col justify-center px-4 sm:px-8 lg:px-12 xl:px-16 2xl:px-20 py-8 sm:py-12 xl:py-0 relative w-full xl:w-1/2">
-          {/* Enhanced Background Gradient Overlay */}
-          <div className="absolute inset-0 bg-gradient-to-l from-purple-600/10 via-transparent to-transparent xl:bg-gradient-to-l xl:from-purple-600/15"></div>
-          <div className="absolute inset-0 bg-gradient-to-t from-cyan-600/5 via-transparent to-transparent"></div>
-          
-          <div className="relative z-10 max-w-3xl mx-auto xl:mx-0">
-            {/* Enhanced VaultX Branding */}
-            <div className="flex items-center space-x-4 sm:space-x-6 mb-8 sm:mb-12">
-              <div className="p-3 sm:p-4 lg:p-5 rounded-2xl sm:rounded-3xl bg-gradient-to-br from-purple-500 to-cyan-500 shadow-2xl shadow-purple-500/20">
-                <Shield className="h-8 w-8 sm:h-10 sm:w-10 lg:h-12 lg:w-12 text-white" />
-              </div>
-              <div>
-                <span className="text-3xl sm:text-4xl lg:text-5xl font-black bg-gradient-to-r from-purple-400 to-cyan-400 bg-clip-text text-transparent tracking-tight">
-                  VaultX
-                </span>
-                <p className="text-slate-400 text-sm sm:text-base lg:text-lg font-semibold tracking-wide mt-1">
-                  Professional Crypto Portfolio
-                </p>
-              </div>
-            </div>
-
-            {/* Enhanced Main Headline */}
-            <h2 className="text-3xl sm:text-4xl lg:text-5xl xl:text-6xl 2xl:text-7xl font-black mb-6 sm:mb-8 lg:mb-10 leading-tight tracking-tight">
-              Intelligent Platform For{" "}
-              <span className="bg-gradient-to-r from-purple-400 via-pink-400 to-cyan-400 bg-clip-text text-transparent block sm:inline">
-                crypto traders
-              </span>
-            </h2>
-            
-            {/* Enhanced Platform Benefits */}
-            <div className="space-y-6 sm:space-y-8 mb-8 sm:mb-12 lg:mb-16">
-              <div className="flex items-start gap-4 sm:gap-6 group">
-                <div className="p-3 sm:p-4 rounded-xl sm:rounded-2xl bg-gradient-to-r from-green-500/20 to-emerald-500/20 border border-green-500/30 group-hover:border-green-400/50 transition-all duration-300 group-hover:shadow-lg group-hover:shadow-green-500/20">
-                  <TrendingUp className="h-6 w-6 sm:h-7 sm:w-7 lg:h-8 lg:w-8 text-green-400 group-hover:text-green-300 transition-colors" />
-                </div>
-                <div className="flex-1">
-                  <h3 className="text-lg sm:text-xl lg:text-2xl font-bold text-white mb-2 sm:mb-3 tracking-wide group-hover:text-green-100 transition-colors">
-                    Real-Time Portfolio Tracking
-                  </h3>
-                  <p className="text-slate-300 text-sm sm:text-base lg:text-lg leading-relaxed font-medium">
-                    Monitor your crypto investments across multiple exchanges with live market data and instant updates.
-                  </p>
-                </div>
-              </div>
-              
-              <div className="flex items-start gap-4 sm:gap-6 group">
-                <div className="p-3 sm:p-4 rounded-xl sm:rounded-2xl bg-gradient-to-r from-blue-500/20 to-cyan-500/20 border border-blue-500/30 group-hover:border-blue-400/50 transition-all duration-300 group-hover:shadow-lg group-hover:shadow-blue-500/20">
-                  <BarChart3 className="h-6 w-6 sm:h-7 sm:w-7 lg:h-8 lg:w-8 text-blue-400 group-hover:text-blue-300 transition-colors" />
-                </div>
-                <div className="flex-1">
-                  <h3 className="text-lg sm:text-xl lg:text-2xl font-bold text-white mb-2 sm:mb-3 tracking-wide group-hover:text-blue-100 transition-colors">
-                    Advanced Analytics
-                  </h3>
-                  <p className="text-slate-300 text-sm sm:text-base lg:text-lg leading-relaxed font-medium">
-                    Deep insights into P&L, risk metrics, and performance analytics to optimize your trading strategy.
-                  </p>
-                </div>
-              </div>
-              
-              <div className="flex items-start gap-4 sm:gap-6 group">
-                <div className="p-3 sm:p-4 rounded-xl sm:rounded-2xl bg-gradient-to-r from-purple-500/20 to-pink-500/20 border border-purple-500/30 group-hover:border-purple-400/50 transition-all duration-300 group-hover:shadow-lg group-hover:shadow-purple-500/20">
-                  <Lock className="h-6 w-6 sm:h-7 sm:w-7 lg:h-8 lg:w-8 text-purple-400 group-hover:text-purple-300 transition-colors" />
-                </div>
-                <div className="flex-1">
-                  <h3 className="text-lg sm:text-xl lg:text-2xl font-bold text-white mb-2 sm:mb-3 tracking-wide group-hover:text-purple-100 transition-colors">
-                    Bank-Grade Security
-                  </h3>
-                  <p className="text-slate-300 text-sm sm:text-base lg:text-lg leading-relaxed font-medium">
-                    Enterprise-level security with encrypted API connections and read-only access to your accounts.
-                  </p>
-                </div>
-              </div>
-            </div>
-
-            {/* Enhanced Live Market Data Visualization */}
-            <div className="relative bg-gradient-to-br from-slate-800/40 to-slate-900/40 backdrop-blur-xl border border-slate-600/30 rounded-2xl sm:rounded-3xl p-4 sm:p-6 lg:p-8 mb-6 sm:mb-8 lg:mb-12 hover:border-slate-500/40 transition-all duration-300 group">
-              <div className="flex items-center justify-between mb-4 sm:mb-6">
-                <h4 className="text-lg sm:text-xl lg:text-2xl font-bold text-white tracking-wide group-hover:text-slate-100 transition-colors">
-                  Live Market Overview
-                </h4>
-                <div className="flex items-center gap-2 sm:gap-3">
-                  <div className="w-2 h-2 sm:w-3 sm:h-3 bg-green-400 rounded-full animate-pulse"></div>
-                  <span className="text-xs sm:text-sm font-semibold text-green-400 tracking-wide">LIVE</span>
-                </div>
-              </div>
-              
-              {/* Enhanced Crypto Prices */}
-              <div className="grid grid-cols-1 sm:grid-cols-2 gap-3 sm:gap-4 lg:gap-6 mb-4 sm:mb-6">
-                <div className="flex items-center gap-3 sm:gap-4 p-3 sm:p-4 bg-slate-800/50 hover:bg-slate-800/70 rounded-xl sm:rounded-2xl transition-all duration-300 border border-slate-700/30 hover:border-yellow-500/30 group">
-                  <div className="p-2 sm:p-3 bg-gradient-to-br from-yellow-400 to-orange-500 rounded-lg sm:rounded-xl group-hover:scale-110 transition-transform duration-300">
-                    <Bitcoin className="h-5 w-5 sm:h-6 sm:w-6 lg:h-7 lg:w-7 text-white" />
-                  </div>
-                  <div className="flex-1">
-                    <div className="text-xs sm:text-sm font-semibold text-slate-400 tracking-wider">BTC</div>
-                    <div className="text-base sm:text-lg lg:text-xl font-black text-white font-mono">$67,832</div>
-                    <div className="text-xs sm:text-sm font-bold text-green-400">+2.5%</div>
-                  </div>
-                </div>
-                
-                <div className="flex items-center gap-3 sm:gap-4 p-3 sm:p-4 bg-slate-800/50 hover:bg-slate-800/70 rounded-xl sm:rounded-2xl transition-all duration-300 border border-slate-700/30 hover:border-blue-500/30 group">
-                  <div className="p-2 sm:p-3 bg-gradient-to-br from-blue-400 to-purple-500 rounded-lg sm:rounded-xl group-hover:scale-110 transition-transform duration-300">
-                    <Globe className="h-5 w-5 sm:h-6 sm:w-6 lg:h-7 lg:w-7 text-white" />
-                  </div>
-                  <div className="flex-1">
-                    <div className="text-xs sm:text-sm font-semibold text-slate-400 tracking-wider">ETH</div>
-                    <div className="text-base sm:text-lg lg:text-xl font-black text-white font-mono">$3,421</div>
-                    <div className="text-xs sm:text-sm font-bold text-green-400">+1.8%</div>
-                  </div>
-                </div>
-              </div>
-              
-              {/* Enhanced Portfolio Stats */}
-              <div className="flex flex-col sm:flex-row items-start sm:items-center justify-between p-4 sm:p-6 bg-gradient-to-r from-purple-600/20 to-cyan-600/20 rounded-xl sm:rounded-2xl border border-purple-500/30 hover:border-purple-400/50 transition-all duration-300 group">
-                <div className="mb-3 sm:mb-0">
-                  <div className="text-sm sm:text-base font-semibold text-slate-300 tracking-wide">Total Portfolio Value</div>
-                  <div className="text-xl sm:text-2xl lg:text-3xl font-black text-white font-mono group-hover:text-purple-100 transition-colors">
-                    $247,832.09
-                  </div>
-                </div>
-                <div className="flex items-center gap-2 sm:gap-3 px-3 sm:px-4 py-1 sm:py-2 bg-green-500/20 hover:bg-green-500/30 rounded-full border border-green-400/30 hover:border-green-400/50 transition-all duration-300">
-                  <Activity className="h-4 w-4 sm:h-5 sm:w-5 text-green-400" />
-                  <span className="text-sm sm:text-base font-bold text-green-400">+12.5%</span>
-                </div>
-              </div>
-
-              {/* Enhanced Floating Analytics Icons */}
-              <div className="absolute -top-2 -right-2 sm:-top-3 sm:-right-3 p-2 sm:p-3 bg-gradient-to-br from-cyan-500/30 to-blue-500/30 backdrop-blur-sm rounded-xl border border-cyan-400/30 hover:scale-110 transition-transform duration-300">
-                <PieChart className="h-4 w-4 sm:h-5 sm:w-5 text-cyan-400" />
-              </div>
-              <div className="absolute -bottom-2 -left-2 sm:-bottom-3 sm:-left-3 p-2 sm:p-3 bg-gradient-to-br from-purple-500/30 to-pink-500/30 backdrop-blur-sm rounded-xl border border-purple-400/30 hover:scale-110 transition-transform duration-300">
-                <LineChart className="h-4 w-4 sm:h-5 sm:w-5 text-purple-400" />
-              </div>
-            </div>
-
-            {/* Enhanced Platform Stats */}
-            <div className="grid grid-cols-1 sm:grid-cols-3 gap-4 sm:gap-6 lg:gap-8">
-              <div className="text-center group">
-                <div className="text-2xl sm:text-3xl lg:text-4xl font-black bg-gradient-to-r from-purple-400 to-pink-400 bg-clip-text text-transparent group-hover:scale-110 transition-transform duration-300">
-                  500+
-                </div>
-                <div className="text-xs sm:text-sm lg:text-base font-semibold text-slate-400 tracking-wider mt-1">
-                  Crypto Assets
-                </div>
-              </div>
-              <div className="text-center group">
-                <div className="text-2xl sm:text-3xl lg:text-4xl font-black bg-gradient-to-r from-cyan-400 to-blue-400 bg-clip-text text-transparent group-hover:scale-110 transition-transform duration-300">
-                  24/7
-                </div>
-                <div className="text-xs sm:text-sm lg:text-base font-semibold text-slate-400 tracking-wider mt-1">
-                  Live Monitoring
-                </div>
-              </div>
-              <div className="text-center group">
-                <div className="text-2xl sm:text-3xl lg:text-4xl font-black bg-gradient-to-r from-green-400 to-emerald-400 bg-clip-text text-transparent group-hover:scale-110 transition-transform duration-300">
-                  99.9%
-                </div>
-                <div className="text-xs sm:text-sm lg:text-base font-semibold text-slate-400 tracking-wider mt-1">
-                  Uptime
-                </div>
               </div>
             </div>
           </div>
+
         </div>
       </div>
     </div>
