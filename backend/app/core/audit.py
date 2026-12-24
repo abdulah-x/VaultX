@@ -10,9 +10,21 @@ from typing import Optional
 
 from sqlalchemy.orm import Session
 
+from core.validators import normalize_ip, strip_control_chars
 from database.models import AuditLog
 
 logger = logging.getLogger(__name__)
+
+_MAX_TEXT_LENGTH = 1000
+_MAX_USER_AGENT_LENGTH = 500
+
+
+def _clean(value: Optional[str], max_length: int) -> Optional[str]:
+    """Make caller-influenced text storable: PostgreSQL rejects NUL in text, and
+    an over-long header must not turn one request into an arbitrarily large row."""
+    if value is None:
+        return None
+    return strip_control_chars(str(value))[:max_length]
 
 
 def log_audit_event(
@@ -34,16 +46,16 @@ def log_audit_event(
         entry = AuditLog(
             user_id=user_id,
             action_type=action_type,
-            action_description=description,
+            action_description=_clean(description, _MAX_TEXT_LENGTH),
             entity_type=entity_type,
             entity_id=entity_id,
-            ip_address=ip_address,
-            user_agent=user_agent,
+            ip_address=normalize_ip(ip_address) if ip_address is not None else None,
+            user_agent=_clean(user_agent, _MAX_USER_AGENT_LENGTH),
             success=success,
-            error_message=error_message,
+            error_message=_clean(error_message, _MAX_TEXT_LENGTH),
         )
         db.add(entry)
         db.commit()
     except Exception as e:
         db.rollback()
-        logger.error(f"Failed to write audit log ({action_type}): {e}")
+        logger.error("Failed to write audit log (%s): %s", action_type, type(e).__name__)
