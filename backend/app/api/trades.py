@@ -2,12 +2,17 @@
 """
 Trades API Endpoints
 Trade history and transaction management
+
+`quantity`, `price`, `quote_quantity` and `commission` are reported exactly as
+stored: `price`/`quote_quantity` in the pair's quote asset, `commission` in
+`commission_asset`. USD totals go through `QuoteConverter`, which leaves out
+trades whose quote asset cannot be valued in USD and counts them.
 """
 
-from fastapi import APIRouter, HTTPException, Depends, Query
+from fastapi import APIRouter, Depends, Query
 from typing import List, Dict, Any, Optional
 from decimal import Decimal
-from datetime import datetime, date
+from datetime import datetime, date, timedelta
 import sys
 from pathlib import Path
 
@@ -15,12 +20,18 @@ from pathlib import Path
 sys.path.append(str(Path(__file__).parent.parent))
 
 from sqlalchemy.orm import aliased
-from database import SessionLocal, User, Asset, Trade
+from database import User, Asset, Trade
 from core.dependencies import get_db, get_current_active_user
-from core.errors import NotFoundError, ValidationError, DatabaseError
+from core.decimal_utils import stringify_decimals
+from core.errors import NotFoundError, ValidationError
+from services.analytics.symbols import resolve_symbol
+from services.analytics.valuation import QuoteConverter, usd_volume
 from pydantic import BaseModel
 
 router = APIRouter()
+
+# Keeps (page - 1) * page_size well inside a 64-bit OFFSET.
+MAX_PAGE = 1_000_000
 
 # Pydantic models
 class TradeResponse(BaseModel):
@@ -48,12 +59,131 @@ class TradeHistoryResponse(BaseModel):
     page_size: int
     total_pages: int
 
+
+def _normalize_side(side: Optional[str]) -> Optional[str]:
+    if side is None or not side.strip():
+        return None
+    normalized = side.strip().upper()
+    if normalized not in ("BUY", "SELL"):
+        raise ValidationError("Invalid side: use BUY or SELL")
+    return normalized
+
+
+def _apply_symbol_filter(query, db, symbol: str):
+    """Filter trades by a base asset (all its pairs) or by one trading pair."""
+    resolved = resolve_symbol(db, symbol)
+    if resolved.pair:
+        return query.filter(Trade.symbol == resolved.pair), resolved
+    if resolved.asset is None:
+        return query.filter(Trade.symbol == resolved.requested), resolved
+    return query.filter(Trade.base_asset_id == resolved.asset.id), resolved
+
+
+def _trade_row(trade: Trade, base_symbol: str, quote_symbol: str) -> Dict[str, Any]:
+    return {
+        "id": trade.id,
+        "binance_order_id": trade.binance_order_id,
+        "binance_trade_id": trade.binance_trade_id,
+        "symbol": trade.symbol,
+        "base_asset": base_symbol,
+        "quote_asset": quote_symbol,
+        "side": trade.side,
+        "order_type": trade.order_type,
+        "quantity": trade.quantity,
+        "price": trade.price,
+        "quote_quantity": trade.quote_quantity,
+        "commission": trade.commission,
+        "commission_asset": trade.commission_asset,
+        "executed_at": trade.executed_at.isoformat(),
+        "realized_pnl_usd": trade.realized_pnl_usd,
+        "realized_pnl_percentage": trade.realized_pnl_percentage,
+    }
+
+
+def _trades_query(db, user_id: int):
+    QuoteAsset = aliased(Asset)
+    return (
+        db.query(Trade, Asset.symbol.label('base_symbol'), QuoteAsset.symbol.label('quote_symbol'))
+        .join(Asset, Trade.base_asset_id == Asset.id)
+        .join(QuoteAsset, Trade.quote_asset_id == QuoteAsset.id)
+        .filter(Trade.user_id == user_id)
+    )
+
+
+def _trade_history(
+    db,
+    user_id: int,
+    page: int,
+    page_size: int,
+    symbol: Optional[str],
+    side: Optional[str],
+    start_date: Optional[date],
+    end_date: Optional[date],
+) -> Dict[str, Any]:
+    side = _normalize_side(side)
+    if start_date and end_date and start_date > end_date:
+        raise ValidationError("start_date must not be after end_date")
+
+    query = _trades_query(db, user_id)
+
+    if symbol:
+        query, _resolved = _apply_symbol_filter(query, db, symbol)
+
+    if side:
+        query = query.filter(Trade.side == side)
+
+    if start_date:
+        query = query.filter(Trade.executed_at >= start_date)
+
+    if end_date:
+        # Up to the last instant of the end date, so the whole day is included.
+        end_datetime = datetime.combine(end_date, datetime.max.time())
+        query = query.filter(Trade.executed_at <= end_datetime)
+
+    # Get total count for pagination
+    total_count = query.count()
+
+    # Most recent first; id breaks ties so pages never overlap or skip rows.
+    query = query.order_by(Trade.executed_at.desc(), Trade.id.desc())
+    offset = (page - 1) * page_size
+    trades_data = query.offset(offset).limit(page_size).all()
+
+    trades_list = [
+        _trade_row(trade, base_symbol, quote_symbol)
+        for trade, base_symbol, quote_symbol in trades_data
+    ]
+
+    total_pages = (total_count + page_size - 1) // page_size
+
+    return stringify_decimals({
+        "success": True,
+        "timestamp": datetime.utcnow().isoformat(),
+        "data": {
+            "trades": trades_list,
+            "pagination": {
+                "total_count": total_count,
+                "page": page,
+                "page_size": page_size,
+                "total_pages": total_pages,
+                "has_next": page < total_pages,
+                "has_previous": page > 1
+            },
+            "filters": {
+                "symbol": symbol.strip().upper() if symbol else None,
+                "side": side,
+                "start_date": start_date.isoformat() if start_date else None,
+                "end_date": end_date.isoformat() if end_date else None
+            }
+        }
+    })
+
+
 @router.get("/trades", response_model=Dict[str, Any])
 async def get_trade_history(
     current_user: User = Depends(get_current_active_user),
-    page: int = Query(1, ge=1, description="Page number"),
+    page: int = Query(1, ge=1, le=MAX_PAGE, description="Page number"),
     page_size: int = Query(50, ge=1, le=1000, description="Items per page"),
-    symbol: Optional[str] = Query(None, description="Filter by trading pair (e.g., BTCUSDT)"),
+    symbol: Optional[str] = Query(None, description="Filter by asset or trading pair (BTC or BTCUSDT)"),
     side: Optional[str] = Query(None, description="Filter by side (BUY/SELL)"),
     start_date: Optional[date] = Query(None, description="Start date filter (YYYY-MM-DD)"),
     end_date: Optional[date] = Query(None, description="End date filter (YYYY-MM-DD)"),
