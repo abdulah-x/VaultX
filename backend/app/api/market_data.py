@@ -61,11 +61,11 @@ async def get_order_book(
     current_user: User = Depends(get_current_active_user),
 ):
     """Live order book depth (bids/asks) for a symbol."""
-    client = _get_client()
-    depth = await run_sync(client.get_order_book, symbol=symbol.upper(), limit=limit)
+    symbol = clean_symbol(symbol)
+    depth = await public_call("get_order_book", symbol, limit=limit)
     return {
         "success": True,
-        "symbol": symbol.upper(),
+        "symbol": symbol,
         "last_update_id": depth.get("lastUpdateId"),
         "bids": depth.get("bids", []),
         "asks": depth.get("asks", []),
@@ -79,11 +79,11 @@ async def get_recent_trades(
     current_user: User = Depends(get_current_active_user),
 ):
     """Recent public trades for a symbol (not the current user's own trades)."""
-    client = _get_client()
-    trades = await run_sync(client.get_recent_trades, symbol=symbol.upper(), limit=limit)
+    symbol = clean_symbol(symbol)
+    trades = await public_call("get_recent_trades", symbol, limit=limit)
     return {
         "success": True,
-        "symbol": symbol.upper(),
+        "symbol": symbol,
         "trades": trades,
         "count": len(trades),
     }
@@ -97,8 +97,10 @@ async def get_klines(
     current_user: User = Depends(get_current_active_user),
 ):
     """Candlestick data for a symbol."""
-    client = _get_client()
-    raw = await run_sync(client.get_klines, symbol=symbol.upper(), interval=interval, limit=limit)
+    symbol = clean_symbol(symbol)
+    if interval not in KLINE_INTERVALS:
+        raise ValidationError(f"interval must be one of {', '.join(KLINE_INTERVALS)}")
+    raw = await public_call("get_klines", symbol, interval=interval, limit=limit)
     candles = [
         {
             "open_time": k[0],
@@ -114,7 +116,7 @@ async def get_klines(
     ]
     return {
         "success": True,
-        "symbol": symbol.upper(),
+        "symbol": symbol,
         "interval": interval,
         "candles": candles,
     }
@@ -126,11 +128,11 @@ async def get_24h_ticker(
     current_user: User = Depends(get_current_active_user),
 ):
     """24hr price change stats for a symbol."""
-    client = _get_client()
-    ticker = await run_sync(client.get_ticker, symbol=symbol.upper())
+    symbol = clean_symbol(symbol)
+    ticker = await public_call("get_ticker", symbol)
     return {
         "success": True,
-        "symbol": symbol.upper(),
+        "symbol": symbol,
         "last_price": ticker.get("lastPrice"),
         "price_change": ticker.get("priceChange"),
         "price_change_percent": ticker.get("priceChangePercent"),
@@ -148,10 +150,10 @@ async def get_symbol_trading_rules(
     current_user: User = Depends(get_current_active_user),
 ):
     """Exchange trading rules for a symbol (tick size, lot size, min notional, etc.)."""
-    client = _get_client()
-    info = await run_sync(client.get_symbol_info, symbol.upper())
+    symbol = clean_symbol(symbol)
+    info = await public_call("get_symbol_info", symbol)
     if not info:
-        raise ValidationError(f"Unknown symbol: {symbol.upper()}")
+        raise NotFoundError(f"Unknown symbol: {symbol}")
 
     filters = {f["filterType"]: {k: v for k, v in f.items() if k != "filterType"} for f in info.get("filters", [])}
     return {
@@ -214,8 +216,8 @@ async def get_volume_profile(
 ):
     """Aggregate live order-book depth into a volume-by-price profile and flag
     buy walls (large bids = support) and sell walls (large asks = resistance)."""
-    client = _get_client()
-    depth = await run_sync(client.get_order_book, symbol=symbol.upper(), limit=limit)
+    symbol = clean_symbol(symbol)
+    depth = await public_call("get_order_book", symbol, limit=limit)
 
     bids = _analyze_side(depth.get("bids", []), buckets, wall_sigma)
     asks = _analyze_side(depth.get("asks", []), buckets, wall_sigma)
@@ -227,7 +229,7 @@ async def get_volume_profile(
 
     return stringify_decimals({
         "success": True,
-        "symbol": symbol.upper(),
+        "symbol": symbol,
         "mid_price": mid,
         "spread": spread,
         "buy_walls": bids["walls"],
