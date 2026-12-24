@@ -3,7 +3,7 @@
 Authentication dependencies for FastAPI endpoints
 """
 
-from fastapi import Depends, HTTPException, status
+from fastapi import Depends
 from fastapi.security import HTTPBearer, HTTPAuthorizationCredentials
 from sqlalchemy.orm import Session
 from typing import Optional
@@ -11,10 +11,10 @@ import logging
 import uuid
 
 from database.connection import SessionLocal
-from database.models import User, UserSession
+from database.models import User
 from core.auth import auth_manager
 from core.config import settings
-from core.errors import AuthenticationError, AuthorizationError
+from core.errors import AuthenticationError, AuthorizationError, RateLimitError
 from core.guest import GUEST_CLAIM, GUEST_READONLY_MESSAGE, is_guest_user
 from core.redis_client import redis_client
 
@@ -23,6 +23,10 @@ logger = logging.getLogger(__name__)
 # Security scheme
 security = HTTPBearer(auto_error=False)
 
+# One wording and one status (403) wherever a disabled account is refused,
+# whether at login or when presenting a token.
+ACCOUNT_DISABLED_MESSAGE = "Account is disabled"
+
 def get_db():
     """Database dependency"""
     db = SessionLocal()
@@ -30,6 +34,66 @@ def get_db():
         yield db
     finally:
         db.close()
+
+def resolve_user_from_token(token: str, db: Session) -> User:
+    """Resolve a raw access token to its user, or raise AuthenticationError.
+
+    The single implementation of token acceptance, shared by the HTTP
+    dependency below and the WebSocket endpoint: signature and expiry, token
+    type, blacklist, the per-user revocation epoch, and that the user still
+    exists. It does not check is_active / is_verified — callers decide that.
+    """
+    if not token or not isinstance(token, str):
+        raise AuthenticationError("Authentication token required")
+
+    try:
+        payload = auth_manager.verify_token(token)
+
+        # Reject special-purpose tokens (e.g. password reset) as API credentials.
+        # Tokens issued before the `type` claim existed carry none and are access tokens.
+        if payload.get("type", "access") != "access":
+            raise AuthenticationError("This token cannot be used for authentication")
+
+        if redis_client.is_token_blacklisted(token):
+            raise AuthenticationError("Token has been invalidated")
+
+        try:
+            user_id = int(payload.get("sub"))
+        except (ValueError, TypeError):
+            raise AuthenticationError("Invalid user ID in token")
+
+        # Reject tokens issued at or before this user's revocation epoch (set by
+        # change_password / password reset / logout-all-devices). Both values
+        # are integer microseconds, so a token minted after the revocation is
+        # always strictly newer, even within the same second. Tokens from
+        # before the `iat_us` claim fall back to the start of their `iat` second.
+        epoch = redis_client.get_token_epoch(user_id)
+        if epoch is not None:
+            issued_us = payload.get("iat_us")
+            if not isinstance(issued_us, int) or isinstance(issued_us, bool):
+                issued_us = int(payload["iat"]) * 1_000_000
+            if issued_us <= epoch:
+                raise AuthenticationError("Token has been invalidated")
+
+        user = db.query(User).filter(User.id == user_id).first()
+        if user is None:
+            raise AuthenticationError("User not found")
+
+        # Stamp guest-ness from the token claim, not from the row: the demo
+        # account is an ordinary user, and it's the token that is restricted.
+        # Transient per-request attribute — the session is request-scoped, so
+        # this never leaks onto another request's view of the same row.
+        user.is_guest = bool(payload.get(GUEST_CLAIM))
+
+        return user
+
+    except AuthenticationError:
+        raise
+    except Exception as e:
+        # Logged server-side only — the exception text can reveal why a token was
+        # rejected, which helps an attacker iterate on a forgery.
+        logger.warning("Token verification failed: %s: %s", type(e).__name__, e)
+        raise AuthenticationError("Invalid authentication token")
 
 async def get_current_user(
     credentials: Optional[HTTPAuthorizationCredentials] = Depends(security),
@@ -40,67 +104,13 @@ async def get_current_user(
     """
     if not credentials:
         raise AuthenticationError("Authentication token required")
-    
-    try:
-        # Check if token is blacklisted (logged out)
-        if redis_client.is_token_blacklisted(credentials.credentials):
-            raise AuthenticationError("Token has been invalidated")
-        
-        # Verify the JWT token
-        payload = auth_manager.verify_token(credentials.credentials)
 
-        # Reject special-purpose tokens (e.g. password reset) as API credentials.
-        # These are issued for a single flow and must never authenticate requests.
-        token_type = payload.get("type")
-        if token_type and token_type != "access":
-            raise AuthenticationError("This token cannot be used for authentication")
+    user = resolve_user_from_token(credentials.credentials, db)
 
-        user_id_str: str = payload.get("sub")
+    if not user.is_active:
+        raise AuthorizationError(ACCOUNT_DISABLED_MESSAGE)
 
-        if user_id_str is None:
-            raise AuthenticationError("Invalid token payload")
-
-        # Convert user_id from string to integer
-        try:
-            user_id = int(user_id_str)
-        except (ValueError, TypeError):
-            raise AuthenticationError("Invalid user ID in token")
-
-        # Reject tokens issued before this user's revocation epoch (set by
-        # change_password / logout-all-devices). Tokens minted before iat
-        # existed on this deployment have no `iat` claim; treat those as
-        # already-revoked rather than silently exempting them from a check
-        # that didn't exist yet when they were issued.
-        epoch = redis_client.get_token_epoch(user_id)
-        if epoch is not None:
-            issued_at = payload.get("iat")
-            if issued_at is None or issued_at < epoch:
-                raise AuthenticationError("Token has been invalidated")
-
-        # Get user from database
-        user = db.query(User).filter(User.id == user_id).first()
-        if user is None:
-            raise AuthenticationError("User not found")
-        
-        # Check if user is active
-        if not user.is_active:
-            raise AuthorizationError("User account is disabled")
-
-        # Stamp guest-ness from the token claim, not from the row: the demo
-        # account is an ordinary user, and it's the token that is restricted.
-        # Transient per-request attribute — the session is request-scoped, so
-        # this never leaks onto another request's view of the same row.
-        user.is_guest = bool(payload.get(GUEST_CLAIM))
-
-        return user
-        
-    except Exception as e:
-        if isinstance(e, (AuthenticationError, AuthorizationError)):
-            raise e
-        # Logged server-side only — the exception text can reveal why a token was
-        # rejected, which helps an attacker iterate on a forgery.
-        logger.warning("Token verification failed: %s: %s", type(e).__name__, e)
-        raise AuthenticationError("Invalid authentication token")
+    return user
 
 async def get_current_active_user(
     current_user: User = Depends(get_current_user)
