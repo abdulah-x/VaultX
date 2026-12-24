@@ -1,9 +1,9 @@
 import type { Metadata } from "next";
 import { Inter, JetBrains_Mono, Space_Grotesk, Fraunces, Public_Sans } from "next/font/google";
 import "./globals.css";
-import { ThemeProvider } from "@/components/theme-provider";
+import { ThemeProvider } from "@/components/ThemeProvider";
 import { AuthProvider } from "@/providers/AuthProvider";
-import { ReactQueryProvider } from "@/lib/react-query";
+import { ReactQueryProvider } from "@/lib/reactQuery";
 import { GoogleOAuthProvider } from "@react-oauth/google";
 
 const inter = Inter({
