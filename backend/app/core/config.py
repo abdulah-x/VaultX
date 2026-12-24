@@ -91,6 +91,11 @@ class Settings(BaseSettings):
     class Config:
         env_file = ".env"
         case_sensitive = False
+        # backend/.env is shared with the entrypoint and compose, so it holds
+        # keys that are not settings here (ALLOW_INSECURE_SECRET,
+        # WEB_CONCURRENCY, FORWARDED_ALLOW_IPS, ...). The default for a dotenv
+        # file is "forbid", which turns any such key into an import-time crash.
+        extra = "ignore"
 
 settings = Settings()
 
