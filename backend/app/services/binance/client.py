@@ -1,251 +1,597 @@
+"""
+Binance client access.
+
+Which credentials are used for what:
+
+- Private account data and actions (balances, orders, trade history, deposits,
+  withdrawals) always use the calling user's own stored credentials, obtained
+  through `get_user_connection(user)`. A user who has not connected an account
+  gets `BinanceNotConnectedError`; guest (demo) sessions are refused outright.
+- Public market data (tickers, order book, klines, exchange info) needs no
+  account and uses a keyless client from `get_public_client()`.
+- The env keys (BINANCE_API_KEY / BINANCE_SECRET_KEY) are never used for private
+  data unless BINANCE_SINGLE_USER_MODE=true, the opt-in for a deployment where
+  the operator is the only user. In that mode a user without stored credentials
+  acts on the env account.
+
+python-binance is synchronous, so nothing here may run on the event loop:
+connecting goes through `run_sync`, and so must every call made on the returned
+client.
+"""
 from binance.client import Client
 from binance.exceptions import BinanceAPIException, BinanceRequestException
 import os
 import time
 import asyncio
 import functools
-from datetime import datetime, timedelta
-from typing import Optional, Dict, Any, Callable
+import hashlib
+import threading
+from dataclasses import dataclass, field
+from datetime import datetime, timezone
+from typing import Optional, Dict, Any, Callable, Tuple
 from dotenv import load_dotenv
 import logging
 from requests.exceptions import RequestException
 from tenacity import retry, stop_after_attempt, wait_exponential, retry_if_exception_type
 
+from core.errors import APIError, AuthorizationError
+from core.guest import GUEST_READONLY_MESSAGE, is_guest_user
+from core.redis_client import redis_client
+
 load_dotenv()
 
-# Set up logging for Binance operations
-logging.basicConfig(level=logging.INFO)
 logger = logging.getLogger(__name__)
+
+PLACEHOLDER_API_KEY = "your_testnet_api_key_here"
+
+EMERGENCY_FLAG_KEY = "binance:emergency_disabled"
+MAINTENANCE_FLAG_KEY = "binance:maintenance_mode"
+
+# A connected client is reused for this long before the key is re-validated
+# (signed account read + permission check), so a key whose permissions change
+# on Binance is noticed within this window.
+CLIENT_CACHE_TTL_SECONDS = 300
+EXCHANGE_INFO_TTL_SECONDS = 3600
+
+# Binance error codes meaning "this key/secret/IP is not accepted".
+_CREDENTIAL_ERROR_CODES = {-2008, -2014, -2015, -1022, -1099}
 
 
 async def run_sync(func: Callable, *args, **kwargs):
     """Run a blocking (synchronous) call in the default thread-pool executor.
 
-    python-binance is fully synchronous (requests-based) and its rate limiter
-    uses time.sleep. Calling it directly from an async handler blocks the whole
-    event loop; running it here keeps the loop responsive.
+    python-binance is fully synchronous (requests-based). Calling it directly
+    from an async handler blocks the whole event loop; running it here keeps the
+    loop responsive.
     """
     # get_running_loop(), not get_event_loop(): this is always called from inside
-    # a coroutine so a loop is guaranteed to be running, and get_event_loop() is
-    # deprecated in that position — it raises RuntimeError in newer Pythons, which
-    # would break all 24 call sites the moment the base image is bumped past 3.11.
+    # a coroutine, and get_event_loop() is deprecated in that position.
     loop = asyncio.get_running_loop()
     return await loop.run_in_executor(None, functools.partial(func, *args, **kwargs))
 
-class BinanceClientManager:
-    # Class-level (shared across every instance) so an in-process emergency
-    # disable actually takes effect immediately. Every API route constructs a
-    # fresh BinanceClientManager() per call - if these lived on `self` instead,
-    # emergency_disable() on one instance would be invisible to the very next
-    # request's brand-new instance, making the kill-switch a no-op in practice.
-    _emergency_disabled = os.getenv('EMERGENCY_DISABLE_BINANCE', 'false').lower() == 'true'
-    _maintenance_mode = os.getenv('MAINTENANCE_MODE', 'false').lower() == 'true'
 
-    def __init__(self, api_key: str = None, secret_key: str = None, testnet: bool = None):
-        # Credentials default to the process-wide env keys so every existing
-        # call site keeps working. Passing them explicitly is how per-user
-        # connections are built (see `for_user`), which is what makes multi-user
-        # Binance access possible at all — a single shared env key would show
-        # every user the same account.
+# ---------------------------------------------------------------------------
+# Time helpers. The database stores naive UTC; Binance speaks epoch milliseconds.
+# ---------------------------------------------------------------------------
+
+def utcnow_naive() -> datetime:
+    return datetime.now(timezone.utc).replace(tzinfo=None)
+
+
+def utc_from_ms(ms) -> datetime:
+    """Epoch milliseconds -> naive UTC datetime, independent of the host timezone."""
+    return datetime.fromtimestamp(int(ms) / 1000, tz=timezone.utc).replace(tzinfo=None)
+
+
+def ms_from_utc(dt: datetime) -> int:
+    """Datetime -> epoch milliseconds. A naive datetime is taken to be UTC."""
+    if dt.tzinfo is None:
+        dt = dt.replace(tzinfo=timezone.utc)
+    return int(dt.timestamp() * 1000)
+
+
+# ---------------------------------------------------------------------------
+# Errors
+# ---------------------------------------------------------------------------
+
+class BinanceNotConnectedError(APIError):
+    """The caller has no usable stored Binance credentials."""
+    def __init__(self, message: str = "Connect your Binance account first.", details: Optional[Dict[str, Any]] = None):
+        super().__init__(message=message, status_code=409, error_code="BINANCE_NOT_CONNECTED", details=details)
+
+
+class BinanceCredentialsRejectedError(APIError):
+    """Binance refused the stored key (revoked, wrong environment, IP restricted)."""
+    def __init__(self, message: str = "Binance rejected the stored API key. Reconnect your Binance account.", details: Optional[Dict[str, Any]] = None):
+        super().__init__(message=message, status_code=409, error_code="BINANCE_CREDENTIALS_REJECTED", details=details)
+
+
+class BinanceKeyPermissionError(APIError):
+    """The key's permissions are unacceptable (can withdraw) or cannot be established."""
+    def __init__(self, message: str, error_code: str = "BINANCE_KEY_CAN_WITHDRAW", details: Optional[Dict[str, Any]] = None):
+        super().__init__(message=message, status_code=409, error_code=error_code, details=details)
+
+
+class BinanceUnavailableError(APIError):
+    """Binance access is switched off, or Binance could not be reached."""
+    def __init__(self, message: str = "Binance is currently unavailable.", error_code: str = "BINANCE_UNAVAILABLE", details: Optional[Dict[str, Any]] = None):
+        super().__init__(message=message, status_code=503, error_code=error_code, details=details)
+
+
+class CredentialStoreUnavailableError(APIError):
+    """The deployment cannot encrypt/decrypt credentials (operator misconfiguration)."""
+    def __init__(self):
+        super().__init__(
+            message="Binance account linking is not configured on this server. Contact the administrator.",
+            status_code=503,
+            error_code="CREDENTIAL_STORE_UNAVAILABLE",
+        )
+
+
+def single_user_mode() -> bool:
+    return os.getenv("BINANCE_SINGLE_USER_MODE", "false").strip().lower() == "true"
+
+
+def _env_flag(name: str) -> bool:
+    return os.getenv(name, "false").strip().lower() == "true"
+
+
+# ---------------------------------------------------------------------------
+# Emergency / maintenance switches (Redis, so every worker sees them)
+# ---------------------------------------------------------------------------
+
+def raw_redis():
+    """The shared redis connection, or None when Redis cannot be used right now.
+
+    Goes through the shared client's own accessor when it has one, so a dropped
+    connection is re-established the same way it is for auth.
+    """
+    accessor = getattr(redis_client, "_client", None)
+    if callable(accessor):
+        try:
+            return accessor()
+        except Exception:
+            return None
+    if not getattr(redis_client, "connected", False):
+        return None
+    return getattr(redis_client, "redis_client", None)
+
+
+def read_control_flags() -> Dict[str, Any]:
+    """Current kill-switch state. Blocking (Redis I/O): call via run_sync.
+
+    `known` is False when Redis could not be read; the env flags still apply,
+    and callers that must fail closed check `known`.
+    """
+    flags = {
+        "emergency_disabled": _env_flag("EMERGENCY_DISABLE_BINANCE"),
+        "maintenance_mode": _env_flag("MAINTENANCE_MODE"),
+        "known": False,
+    }
+    conn = raw_redis()
+    if conn is None:
+        return flags
+    try:
+        emergency, maintenance = conn.mget(EMERGENCY_FLAG_KEY, MAINTENANCE_FLAG_KEY)
+    except Exception as e:
+        logger.error("Binance control flags unreadable (Redis): %s", e)
+        return flags
+    flags["emergency_disabled"] = flags["emergency_disabled"] or emergency == "1"
+    flags["maintenance_mode"] = flags["maintenance_mode"] or maintenance == "1"
+    flags["known"] = True
+    return flags
+
+
+def set_emergency_disabled(disabled: bool) -> None:
+    """Flip the kill switch for every worker. Blocking: call via run_sync.
+
+    Raises BinanceUnavailableError when Redis is unreachable, since a switch
+    that only reached this process would silently not be in force elsewhere.
+    The EMERGENCY_DISABLE_BINANCE env var cannot be cleared from here.
+    """
+    conn = raw_redis()
+    if conn is None:
+        raise BinanceUnavailableError(
+            "Redis is unavailable, so the emergency switch cannot be changed. "
+            "Set EMERGENCY_DISABLE_BINANCE=true and restart to disable Binance access.",
+            error_code="CONTROL_STORE_UNAVAILABLE",
+        )
+    try:
+        if disabled:
+            conn.set(EMERGENCY_FLAG_KEY, "1")
+        else:
+            conn.delete(EMERGENCY_FLAG_KEY)
+    except Exception as e:
+        logger.error("Could not write Binance emergency flag: %s", e)
+        raise BinanceUnavailableError(
+            "Redis is unavailable, so the emergency switch cannot be changed.",
+            error_code="CONTROL_STORE_UNAVAILABLE",
+        )
+    if disabled:
+        logger.critical("EMERGENCY: Binance API access DISABLED")
+    else:
+        logger.warning("Binance API access RE-ENABLED")
+
+
+def assert_binance_enabled(fail_closed: bool = False) -> None:
+    """Raise if Binance access is switched off. Blocking: call via run_sync.
+
+    With fail_closed (order placement), an unreadable switch counts as off.
+    """
+    flags = read_control_flags()
+    if flags["emergency_disabled"]:
+        raise BinanceUnavailableError(
+            "Binance access is disabled by the administrator.", error_code="BINANCE_EMERGENCY_DISABLED"
+        )
+    if flags["maintenance_mode"]:
+        raise BinanceUnavailableError(
+            "Binance access is paused for maintenance.", error_code="BINANCE_MAINTENANCE"
+        )
+    if fail_closed and not flags["known"]:
+        raise BinanceUnavailableError(
+            "Trading is unavailable: the emergency switch state cannot be verified.",
+            error_code="CONTROL_STORE_UNAVAILABLE",
+        )
+
+
+# ---------------------------------------------------------------------------
+# Key permissions
+# ---------------------------------------------------------------------------
+
+def check_key_permissions(client, testnet: bool, account: Optional[Dict[str, Any]] = None) -> Dict[str, Any]:
+    """Establish what this API key may do, refusing keys that can withdraw.
+
+    Mainnet reads the key's own restrictions. The account-level `canWithdraw`
+    flag from get_account() describes the account, not the key, and is true for
+    ordinary accounts whatever the key allows.
+
+    The key-restrictions endpoint does not exist on the spot testnet, where no
+    withdrawal API exists either, so there the account flag is the only signal;
+    `source` records which check was applied.
+
+    Blocking. Raises BinanceKeyPermissionError when the key can withdraw, cannot
+    read, or (mainnet) its permissions cannot be determined.
+    """
+    if testnet:
+        if account is None:
+            account = client.get_account()
+        permissions = {
+            "can_read": True,
+            "can_trade": bool(account.get("canTrade", False)),
+            "can_withdraw": bool(account.get("canWithdraw", False)),
+            "source": "account_flag_testnet",
+        }
+    else:
+        try:
+            restrictions = client.get_account_api_permissions()
+        except BinanceAPIException as e:
+            if e.code in _CREDENTIAL_ERROR_CODES:
+                raise
+            raise BinanceKeyPermissionError(
+                "Could not verify that this API key cannot withdraw, so it was refused.",
+                error_code="BINANCE_KEY_PERMISSIONS_UNKNOWN",
+                details={"binance_code": e.code},
+            )
+        if not isinstance(restrictions, dict) or "enableWithdrawals" not in restrictions:
+            raise BinanceKeyPermissionError(
+                "Could not verify that this API key cannot withdraw, so it was refused.",
+                error_code="BINANCE_KEY_PERMISSIONS_UNKNOWN",
+            )
+        permissions = {
+            "can_read": bool(restrictions.get("enableReading", False)),
+            "can_trade": bool(restrictions.get("enableSpotAndMarginTrading", False)),
+            "can_withdraw": bool(restrictions.get("enableWithdrawals")),
+            "source": "api_key_permissions",
+        }
+
+    if permissions["can_withdraw"]:
+        raise BinanceKeyPermissionError(
+            "This API key has withdrawal permission enabled. VaultX is non-custodial "
+            "and only accepts keys that cannot withdraw: disable withdrawals on the key "
+            "in Binance (or create a new key) and connect again."
+        )
+    if not permissions["can_read"]:
+        raise BinanceKeyPermissionError(
+            "This API key does not have read permission enabled.",
+            error_code="BINANCE_KEY_CANNOT_READ",
+        )
+    return permissions
+
+
+@dataclass
+class BinanceConnection:
+    """A validated, connected client plus what is known about its key."""
+    client: Any
+    testnet: bool
+    permissions: Dict[str, Any]
+    account_type: Optional[str] = None
+    source: str = "user"  # "user" (stored credentials) or "env" (single-user mode)
+    connected_at: float = field(default_factory=time.time)
+
+
+class BinanceClientManager:
+    """Holds one set of credentials and knows how to connect with them."""
+
+    def __init__(self, api_key: str = None, secret_key: str = None, testnet: bool = None, source: str = "env"):
         self.api_key = api_key if api_key is not None else os.getenv('BINANCE_API_KEY')
         self.secret_key = secret_key if secret_key is not None else os.getenv('BINANCE_SECRET_KEY')
         if testnet is not None:
             self.testnet = testnet
         else:
             self.testnet = os.getenv('BINANCE_TESTNET', 'true').lower() == 'true'
+        self.source = source if (api_key is None and secret_key is None) else "user"
         self.client = None
-        self.connected = False
-        self.last_request_time = 0
-        self.request_count = 0
-        self.rate_limit_per_minute = int(os.getenv('BINANCE_RATE_LIMIT_PER_MINUTE', '1000'))
 
-        # Validate configuration
-        self._validate_config()
+    @property
+    def configured(self) -> bool:
+        return bool(self.api_key and self.secret_key and self.api_key != PLACEHOLDER_API_KEY)
+
+    @property
+    def fingerprint(self) -> str:
+        """Identifies this exact credential set without revealing it."""
+        material = f"{self.api_key}\x00{self.secret_key}\x00{int(bool(self.testnet))}"
+        return hashlib.sha256(material.encode()).hexdigest()[:24]
 
     @classmethod
     def for_user(cls, user) -> "BinanceClientManager":
         """Build a manager from a user's own stored credentials.
 
-        Falls back to the env keys when the user hasn't connected an account, so
-        existing single-key deployments keep working. Returns None-credentialed
-        (and therefore unusable) rather than raising when decryption fails —
-        `get_client()` already handles missing credentials, and callers surface
-        that as "not connected".
+        Reads ORM attributes, so call it on the request thread, not inside
+        run_sync. Raises instead of falling back to the env keys; the only
+        exception is BINANCE_SINGLE_USER_MODE (see module docstring).
         """
-        from core.crypto import decrypt_secret
+        from core.crypto import decrypt_secret, EncryptionKeyMissingError
+
+        if is_guest_user(user):
+            raise AuthorizationError(GUEST_READONLY_MESSAGE)
 
         encrypted_key = getattr(user, "encrypted_api_key", None)
         encrypted_secret = getattr(user, "encrypted_api_secret", None)
         if not encrypted_key or not encrypted_secret:
-            return cls()
+            if single_user_mode():
+                manager = cls()
+                if manager.configured:
+                    return manager
+                raise BinanceNotConnectedError(
+                    "No Binance account is connected and the server's Binance keys are not configured."
+                )
+            raise BinanceNotConnectedError()
 
-        api_key = decrypt_secret(encrypted_key)
-        secret_key = decrypt_secret(encrypted_secret)
+        try:
+            api_key = decrypt_secret(encrypted_key)
+            secret_key = decrypt_secret(encrypted_secret)
+        except EncryptionKeyMissingError:
+            raise CredentialStoreUnavailableError()
         if not api_key or not secret_key:
             logger.warning("User %s has unreadable Binance credentials", getattr(user, "id", "?"))
-            return cls(api_key="", secret_key="")
+            raise BinanceNotConnectedError(
+                "Your stored Binance credentials can no longer be read. Connect your Binance account again."
+            )
 
         testnet = getattr(user, "binance_testnet", True)
         return cls(api_key=api_key, secret_key=secret_key, testnet=bool(testnet))
 
-    @property
-    def emergency_disabled(self) -> bool:
-        return BinanceClientManager._emergency_disabled
-
-    @property
-    def maintenance_mode(self) -> bool:
-        return BinanceClientManager._maintenance_mode
-
-    def _validate_config(self):
-        """Validate API key configuration and permissions"""
-        if not self.api_key or not self.secret_key:
-            logger.error("❌ Binance API keys not configured")
-            return False
-
-        if self.api_key == "your_testnet_api_key_here":
-            logger.error("❌ Please update BINANCE_API_KEY in .env file")
-            return False
-
-        logger.info(f"🔧 Binance Configuration:")
-        logger.info(f"   Mode: {'TESTNET' if self.testnet else '🚨 MAINNET'}")
-        logger.info(f"   API Key: {self.api_key[:8]}...")
-        logger.info(f"   Rate Limit: {self.rate_limit_per_minute}/min")
-        logger.info(f"   Emergency Disabled: {self.emergency_disabled}")
-
-        return True
-
-    def _check_emergency_controls(self):
-        """Check if emergency controls are activated"""
-        if self.emergency_disabled:
-            raise Exception("🚨 EMERGENCY: Binance API access is disabled")
-
-        if self.maintenance_mode:
-            raise Exception("🔧 MAINTENANCE: Binance API is in maintenance mode")
-    
-    def _rate_limit_check(self):
-        """Implement rate limiting to prevent API abuse"""
-        current_time = time.time()
-        
-        # Reset counter every minute
-        if current_time - self.last_request_time > 60:
-            self.request_count = 0
-            self.last_request_time = current_time
-        
-        self.request_count += 1
-        
-        if self.request_count > self.rate_limit_per_minute:
-            wait_time = 60 - (current_time - self.last_request_time)
-            logger.warning(f"⏰ Rate limit reached. Waiting {wait_time:.1f}s")
-            time.sleep(wait_time)
-            self.request_count = 1
-            self.last_request_time = time.time()
-    
     @retry(
         stop=stop_after_attempt(3),
         wait=wait_exponential(multiplier=1, min=1, max=6),
-        # Only network/transient failures - a bad API key or invalid config
-        # raises before this point (_validate_config) or as a different
-        # exception type, so it isn't retried here.
+        # Network/transient failures only. A rejected key is a BinanceAPIException
+        # and is not retried.
         retry=retry_if_exception_type((BinanceRequestException, RequestException, ConnectionError, TimeoutError)),
         reraise=True,
     )
-    def _connect_once(self):
-        self.client = Client(
-            self.api_key,
-            self.secret_key,
-            testnet=self.testnet
+    def _open(self):
+        """Construct the client (this pings Binance) and read the account once."""
+        client = Client(self.api_key, self.secret_key, testnet=self.testnet)
+        return client, client.get_account()
+
+    def connect(self) -> BinanceConnection:
+        """Connect and validate the key. Blocking: call via run_sync.
+
+        Raises an APIError subclass describing why the key cannot be used.
+        """
+        if not self.configured:
+            raise BinanceNotConnectedError()
+
+        try:
+            client, account = self._open()
+            permissions = check_key_permissions(client, self.testnet, account)
+        except BinanceAPIException as e:
+            if e.code in _CREDENTIAL_ERROR_CODES or e.status_code in (401, 403):
+                raise BinanceCredentialsRejectedError(details={"binance_code": e.code})
+            raise BinanceUnavailableError(
+                f"Binance returned an error while connecting: {e.message}",
+                details={"binance_code": e.code},
+            )
+        except (BinanceRequestException, RequestException, ConnectionError, TimeoutError) as e:
+            logger.warning("Binance connection failed: %s", type(e).__name__)
+            raise BinanceUnavailableError("Could not reach Binance. Try again shortly.")
+
+        self.client = client
+        logger.info(
+            "Connected to Binance %s (%s credentials)",
+            "testnet" if self.testnet else "mainnet", self.source,
         )
-        # Test connection and validate permissions
-        self._validate_permissions()
+        return BinanceConnection(
+            client=client,
+            testnet=self.testnet,
+            permissions=permissions,
+            account_type=account.get("accountType"),
+            source=self.source,
+        )
 
-    def connect(self):
-        """Initialize Binance client connection with enhanced security"""
+
+# ---------------------------------------------------------------------------
+# Connected-client cache
+# ---------------------------------------------------------------------------
+#
+# Keyed by (user id, credential fingerprint). The fingerprint makes stale
+# entries unreachable without cross-process invalidation: after a reconnect the
+# stored key differs so the old entry is never looked up again, and after a
+# disconnect `for_user` raises before the cache is consulted.
+
+_client_cache: Dict[Tuple[Any, str], Tuple[float, BinanceConnection]] = {}
+_connect_locks: Dict[Tuple[Any, str], asyncio.Lock] = {}
+
+
+def invalidate_user_clients(user_id) -> None:
+    """Drop this process's cached connections for a user."""
+    for key in [k for k in _client_cache if k[0] == user_id]:
+        _client_cache.pop(key, None)
+        _connect_locks.pop(key, None)
+
+
+def cache_connection(user_id, manager: BinanceClientManager, connection: BinanceConnection) -> None:
+    now = time.monotonic()
+    for key in [k for k, (expires, _) in _client_cache.items() if expires <= now]:
+        _client_cache.pop(key, None)
+        _connect_locks.pop(key, None)
+    _client_cache[(user_id, manager.fingerprint)] = (now + CLIENT_CACHE_TTL_SECONDS, connection)
+
+
+def cached_connection(user_id, manager: BinanceClientManager) -> Optional[BinanceConnection]:
+    entry = _client_cache.get((user_id, manager.fingerprint))
+    if entry and entry[0] > time.monotonic():
+        return entry[1]
+    return None
+
+
+async def get_user_connection(user, *, for_trading: bool = False, force_refresh: bool = False) -> BinanceConnection:
+    """The calling user's own connected Binance client.
+
+    Checks the kill switch on every call (failing closed for trading), then
+    reuses a cached connection or validates the stored key in a worker thread.
+    Raises BinanceNotConnectedError when the user has no credentials.
+    """
+    manager = BinanceClientManager.for_user(user)
+    await run_sync(assert_binance_enabled, for_trading)
+
+    user_id = getattr(user, "id", None)
+    key = (user_id, manager.fingerprint)
+    if not force_refresh:
+        cached = cached_connection(user_id, manager)
+        if cached is not None:
+            return cached
+
+    lock = _connect_locks.setdefault(key, asyncio.Lock())
+    async with lock:
+        if not force_refresh:
+            cached = cached_connection(user_id, manager)
+            if cached is not None:
+                return cached
         try:
-            # Check emergency controls
-            self._check_emergency_controls()
-
-            if not self._validate_config():
-                return False
-
-            logger.info(f"🔌 Connecting to Binance {'Testnet' if self.testnet else 'Mainnet'}...")
-
-            self._connect_once()
-
-            self.connected = True
-            logger.info(f"✅ Connected to Binance {'Testnet' if self.testnet else 'Mainnet'}")
-            return True
-
-        except Exception as e:
-            logger.error(f"❌ Binance connection failed: {e}")
-            self.connected = False
-            return False
-    
-    def _validate_permissions(self):
-        """Validate API key permissions (READ-ONLY expected)"""
-        try:
-            account_info = self.client.get_account()
-            
-            can_trade = account_info.get('canTrade', False)
-            can_withdraw = account_info.get('canWithdraw', False)
-            can_deposit = account_info.get('canDeposit', True)
-            
-            logger.info(f"🔐 API Permissions:")
-            logger.info(f"   Can Trade: {can_trade}")
-            logger.info(f"   Can Withdraw: {can_withdraw}")
-            logger.info(f"   Can Deposit: {can_deposit}")
-            
-            # Warning for production safety
-            if can_trade:
-                logger.warning("⚠️  WARNING: API key has TRADING permissions!")
-            if can_withdraw:
-                logger.warning("🚨 CRITICAL: API key has WITHDRAWAL permissions!")
-                
-            return account_info
-            
-        except Exception as e:
-            logger.error(f"❌ Permission validation failed: {e}")
+            connection = await run_sync(manager.connect)
+        except APIError:
+            _client_cache.pop(key, None)
             raise
-    
-    def get_client(self) -> Optional[Client]:
-        """Get the Binance client instance with safety checks"""
-        try:
-            # Check emergency controls
-            self._check_emergency_controls()
-            
-            # Apply rate limiting
-            self._rate_limit_check()
-            
-            if not self.connected or not self.client:
-                if not self.connect():
-                    return None
-            
-            return self.client
-            
-        except Exception as e:
-            logger.error(f"❌ Client access failed: {e}")
-            return None
-    
-    def get_connection_status(self) -> Dict[str, Any]:
-        """Get detailed connection status"""
-        return {
-            "connected": self.connected,
-            "testnet": self.testnet,
-            "emergency_disabled": self.emergency_disabled,
-            "maintenance_mode": self.maintenance_mode,
-            "rate_limit": f"{self.request_count}/{self.rate_limit_per_minute}",
-            "api_key_configured": bool(self.api_key and self.api_key != "your_testnet_api_key_here")
-        }
-    
-    @classmethod
-    def emergency_disable(cls):
-        """Emergency disable Binance API access - takes effect for every
-        instance immediately, including ones already constructed, since the
-        flag is class-level state rather than per-instance."""
-        cls._emergency_disabled = True
-        logger.critical("🚨 EMERGENCY: Binance API access DISABLED")
+        cache_connection(user_id, manager, connection)
+        return connection
 
-    @classmethod
-    def emergency_enable(cls):
-        """Clear the in-process emergency disable."""
-        cls._emergency_disabled = False
-        logger.warning("Binance API access RE-ENABLED")
+
+async def get_user_client(user, *, for_trading: bool = False):
+    return (await get_user_connection(user, for_trading=for_trading)).client
+
+
+def user_connection_state(user) -> Dict[str, Any]:
+    """Whether the caller has credentials and a live validated connection in
+    this process, without contacting Binance."""
+    state = {"credentials_stored": False, "connected": False, "testnet": None, "source": None}
+    try:
+        manager = BinanceClientManager.for_user(user)
+    except APIError as e:
+        state["reason"] = e.error_code
+        return state
+    state["credentials_stored"] = True
+    state["testnet"] = manager.testnet
+    state["source"] = manager.source
+    state["connected"] = cached_connection(getattr(user, "id", None), manager) is not None
+    return state
+
+
+# ---------------------------------------------------------------------------
+# Public (keyless) client
+# ---------------------------------------------------------------------------
+
+_public_clients: Dict[bool, Any] = {}
+_public_lock = threading.Lock()
+
+
+def public_testnet() -> bool:
+    """Which environment public market data is read from."""
+    return os.getenv('BINANCE_TESTNET', 'true').lower() == 'true'
+
+
+@retry(
+    stop=stop_after_attempt(3),
+    wait=wait_exponential(multiplier=1, min=1, max=6),
+    retry=retry_if_exception_type((BinanceRequestException, RequestException, ConnectionError, TimeoutError)),
+    reraise=True,
+)
+def _open_public(testnet: bool):
+    return Client(testnet=testnet)
+
+
+def _public_client_blocking(testnet: bool):
+    assert_binance_enabled()
+    client = _public_clients.get(testnet)
+    if client is not None:
+        return client
+    with _public_lock:
+        client = _public_clients.get(testnet)
+        if client is None:
+            try:
+                client = _open_public(testnet)
+            except (BinanceAPIException, BinanceRequestException, RequestException, ConnectionError, TimeoutError) as e:
+                logger.warning("Public Binance client unavailable: %s", type(e).__name__)
+                raise BinanceUnavailableError("Could not reach Binance. Try again shortly.")
+            _public_clients[testnet] = client
+    return client
+
+
+async def get_public_client(testnet: Optional[bool] = None):
+    """A keyless client for public market data. Sends no API key and cannot
+    reach any account."""
+    return await run_sync(_public_client_blocking, public_testnet() if testnet is None else bool(testnet))
+
+
+# ---------------------------------------------------------------------------
+# Exchange info (symbol -> base/quote/filters)
+# ---------------------------------------------------------------------------
+
+_exchange_info: Dict[bool, Tuple[float, Dict[str, Dict[str, Any]]]] = {}
+
+
+def _index_exchange_info(info: Dict[str, Any]) -> Dict[str, Dict[str, Any]]:
+    return {
+        s["symbol"]: {
+            "symbol": s["symbol"],
+            "base": s.get("baseAsset"),
+            "quote": s.get("quoteAsset"),
+            "status": s.get("status"),
+            "filters": {
+                f["filterType"]: {k: v for k, v in f.items() if k != "filterType"}
+                for f in s.get("filters", [])
+            },
+        }
+        for s in info.get("symbols", [])
+    }
+
+
+def load_exchange_symbols(client, testnet: bool, max_age: int = EXCHANGE_INFO_TTL_SECONDS) -> Dict[str, Dict[str, Any]]:
+    """Symbol table for an environment, cached in-process. Blocking: call via run_sync."""
+    testnet = bool(testnet)
+    entry = _exchange_info.get(testnet)
+    if entry and entry[0] > time.monotonic():
+        return entry[1]
+    symbols = _index_exchange_info(client.get_exchange_info())
+    _exchange_info[testnet] = (time.monotonic() + max_age, symbols)
+    return symbols
+
+
+def cached_symbol_info(symbol: str) -> Optional[Dict[str, Any]]:
+    """Look a symbol up in whatever exchange info is already cached (mainnet
+    first). Never does I/O; returns None when nothing is cached for it."""
+    for testnet in (False, True):
+        entry = _exchange_info.get(testnet)
+        if entry and symbol in entry[1]:
+            return entry[1][symbol]
+    return None
