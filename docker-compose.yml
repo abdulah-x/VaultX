@@ -68,10 +68,6 @@ services:
   backend:
     build:
       context: ./backend
-      # The file is named DockerFile (capital F). BuildKit looks for "Dockerfile"
-      # and the build context is case-sensitive inside the Linux VM, so without
-      # this the backend image fails to build at all.
-      dockerfile: DockerFile
     container_name: VaultX-Backend
     ports:
       - "8001:8000"
@@ -134,10 +130,6 @@ services:
   price-ingest:
     build:
       context: ./backend
-      # The file is named DockerFile (capital F). BuildKit looks for "Dockerfile"
-      # and the build context is case-sensitive inside the Linux VM, so without
-      # this the backend image fails to build at all.
-      dockerfile: DockerFile
     container_name: VaultX-PriceIngest
     entrypoint: ["python", "-m", "data_pipeline.live_stream"]
     environment:
@@ -180,10 +172,6 @@ services:
   stream-writer:
     build:
       context: ./backend
-      # The file is named DockerFile (capital F). BuildKit looks for "Dockerfile"
-      # and the build context is case-sensitive inside the Linux VM, so without
-      # this the backend image fails to build at all.
-      dockerfile: DockerFile
     container_name: VaultX-StreamWriter
     # cwd stays /app (matching the backend service) so the mounted backend/.env
     # (at /app/.env) resolves via pydantic-settings' relative env_file path;

@@ -9,7 +9,6 @@
 
 # Same reasoning for the Dockerfiles' RUN lines and for compose/env files that
 # get sourced inside containers.
-DockerFile text eol=lf
 Dockerfile text eol=lf
 *.yml text eol=lf
 *.yaml text eol=lf
