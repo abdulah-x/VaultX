@@ -55,19 +55,48 @@ GUEST_ALLOWED_WRITES = frozenset({
     ("POST", "/api/auth/logout"),
 })
 
-# Surfaces closed to guests regardless of HTTP method. The advisor is gated
-# because it spends real Gemini quota on every call and is a premium feature;
-# a prefix (rather than an exact path) means a future GET/stream variant of it
-# is covered without anyone having to remember to update this list.
-GUEST_DENIED_PREFIXES = ("/api/advisor",)
+# Surfaces closed to guests regardless of HTTP method, each with the message
+# shown when a guest reaches it. Prefixes (rather than exact paths) mean a
+# future GET/stream variant is covered without anyone having to remember to
+# update this table.
+#
+# The advisor is gated because it spends real Gemini quota on every call and is
+# a premium feature. The Binance entries are reads that would be answered from
+# the exchange account behind the shared demo user (balances, open orders,
+# order history, sync state) rather than from the seeded demo data.
+_BINANCE_DENIED_MESSAGE = (
+    "Exchange account data is not available in demo mode. Sign up for a free "
+    "account to connect your own Binance account."
+)
+GUEST_DENIED_ROUTES = {
+    "/api/advisor": (
+        "The AI advisor is not available in demo mode. Sign up for a free account to use it."
+    ),
+    "/api/binance/account": _BINANCE_DENIED_MESSAGE,
+    "/api/binance/balances": _BINANCE_DENIED_MESSAGE,
+    "/api/orders": _BINANCE_DENIED_MESSAGE,
+    "/api/portfolio/sync": _BINANCE_DENIED_MESSAGE,
+}
 
+GUEST_DENIED_PREFIXES = tuple(GUEST_DENIED_ROUTES)
+
+# Fallback wording for a denied prefix; `guest_denied_message` returns the
+# specific one.
 GUEST_DENIED_MESSAGE = (
-    "The AI advisor is not available in demo mode. Sign up for a free account to use it."
+    "This feature is not available in demo mode. Sign up for a free account to use it."
 )
 GUEST_READONLY_MESSAGE = (
     "You're exploring VaultX in demo mode, which is read-only. Sign up for a free "
     "account to connect your own portfolio."
 )
+
+
+def guest_denied_message(path: str) -> Optional[str]:
+    """The message for a path closed to guests, or None if the path is open to them."""
+    for prefix, message in GUEST_DENIED_ROUTES.items():
+        if path.startswith(prefix):
+            return message
+    return None
 
 
 def bearer_token(request) -> Optional[str]:
