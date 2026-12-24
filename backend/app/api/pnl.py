@@ -2,23 +2,35 @@
 """
 P&L (Profit & Loss) API Endpoints
 Portfolio performance analytics and profit/loss calculations
+
+Valuation, realized totals and percentage bases all come from
+`services/analytics/valuation.py`, so these endpoints agree with the portfolio
+endpoints by construction. Money is Decimal throughout and serialized as
+strings at the response boundary.
 """
 
-from fastapi import APIRouter, HTTPException, Depends, Query
+from fastapi import APIRouter, Depends, Query
 from typing import List, Dict, Any, Optional
 from decimal import Decimal
-from datetime import datetime, date, timedelta
+from datetime import datetime, timedelta
 import sys
 from pathlib import Path
 
 # Add database to path
 sys.path.append(str(Path(__file__).parent.parent))
 
-from sqlalchemy import func
-from database import SessionLocal, User, Asset, Holding, Trade, CurrentPrice
+from database import User, Trade
 from core.dependencies import get_db, get_current_active_user
-from core.errors import DatabaseError, ValidationError, NotFoundError
-from core.decimal_utils import stringify_decimals as _stringify_decimals
+from core.decimal_utils import ZERO, percent, stringify_decimals as _stringify_decimals
+from services.analytics.symbols import resolve_symbol
+from services.analytics.valuation import (
+    AccountPnL,
+    Position,
+    load_account_pnl,
+    load_trades,
+    realized_totals,
+    usd_volume,
+)
 from pydantic import BaseModel
 
 router = APIRouter()
@@ -46,6 +58,75 @@ class PnLSummary(BaseModel):
     best_performer: Optional[Dict[str, Any]]
     worst_performer: Optional[Dict[str, Any]]
 
+
+def _asset_row(account: AccountPnL, position: Position) -> Dict[str, Any]:
+    realized = account.realized.by_asset.get(position.asset_id, ZERO)
+    unrealized = position.unrealized
+    # Without a price the unrealized half is unknown, and so is the total.
+    total = unrealized + realized if unrealized is not None else None
+    return {
+        "symbol": position.symbol,
+        "quantity": position.quantity,
+        "average_buy_price": position.average_cost,
+        "current_price": position.price,
+        "price_available": position.price_available,
+        "total_cost": position.cost_basis,
+        "current_value": position.value,
+        "unrealized_pnl": unrealized,
+        "unrealized_pnl_percentage": position.unrealized_pct,
+        "realized_pnl": realized,
+        "total_pnl": total,
+        "total_pnl_percentage": (
+            percent(total, account.asset_invested(position)) if total is not None else None
+        ),
+    }
+
+
+def _closed_positions(account: AccountPnL) -> List[Dict[str, Any]]:
+    """Realized P&L on assets that are not in the listed positions any more."""
+    listed = {p.asset_id for p in account.positions}
+    return sorted(
+        (
+            {"symbol": account.converter.symbol(asset_id), "realized_pnl": realized}
+            for asset_id, realized in account.realized.by_asset.items()
+            if asset_id not in listed
+        ),
+        key=lambda row: row["symbol"],
+    )
+
+
+def _value_sort_key(asset: Dict[str, Any]) -> Decimal:
+    return asset["current_value"] if asset["current_value"] is not None else Decimal("-1")
+
+
+def _build_pnl(db, user_id: int, include_zero: bool) -> Dict[str, Any]:
+    """The /pnl payload with Decimals intact, for the endpoints that derive from it."""
+    account = load_account_pnl(db, user_id, include_zero=include_zero)
+    assets = [_asset_row(account, p) for p in account.positions]
+
+    # Best/worst only among positions that are open and can be valued.
+    ranked = sorted(
+        (a for a in assets if a["quantity"] > 0 and a["total_pnl_percentage"] is not None),
+        key=lambda a: a["total_pnl_percentage"],
+        reverse=True,
+    )
+    best_performer = ranked[0] if ranked and ranked[0]["total_pnl_percentage"] > 0 else None
+    worst_performer = ranked[-1] if ranked and ranked[-1]["total_pnl_percentage"] < 0 else None
+
+    return {
+        "success": True,
+        "user_id": user_id,
+        "timestamp": datetime.utcnow().isoformat(),
+        "summary": account.summary_fields(),
+        "performance": {
+            "best_performer": best_performer,
+            "worst_performer": worst_performer,
+        },
+        "assets": sorted(assets, key=_value_sort_key, reverse=True),
+        "closed_positions": _closed_positions(account),
+    }
+
+
 @router.get("/pnl", response_model=Dict[str, Any])
 async def get_portfolio_pnl(
     current_user: User = Depends(get_current_active_user),
@@ -54,147 +135,20 @@ async def get_portfolio_pnl(
 ):
     """
     Get comprehensive Profit & Loss analysis for the portfolio
-    
+
     Returns:
     - Per-asset P&L breakdown
     - Portfolio-wide P&L summary
     - Best and worst performing assets
     - Realized vs unrealized gains/losses
+
+    `summary.total_realized_pnl` is all-time and includes assets that have been
+    sold out completely; those are itemized under `closed_positions`.
+    `summary.total_invested` is the remaining cost basis of priced holdings;
+    `total_pnl_percentage` is measured against `total_invested_capital`.
     """
-    try:
-        # Get all holdings with current prices
-        holdings_query = (
-            db.query(Holding, Asset.symbol, CurrentPrice.price_usd)
-            .join(Asset, Holding.asset_id == Asset.id)
-            .outerjoin(CurrentPrice, Asset.id == CurrentPrice.asset_id)
-            .filter(Holding.user_id == current_user.id)
-        )
-        
-        if not include_zero:
-            holdings_query = holdings_query.filter(Holding.total_quantity > 0)
-        
-        holdings_data = holdings_query.all()
-        
-        if not holdings_data:
-            return {
-                "success": True,
-                "user_id": current_user.id,
-                "timestamp": datetime.utcnow().isoformat(),
-                "summary": {
-                    "total_portfolio_value": 0,
-                    "total_invested": 0,
-                    "total_unrealized_pnl": 0,
-                    "total_realized_pnl": 0,
-                    "total_pnl": 0,
-                    "total_pnl_percentage": 0,
-                    "asset_count": 0
-                },
-                "assets": []
-            }
-        
-        # Pre-aggregate realized P&L per base asset in a single query. This
-        # replaces a per-holding query (N+1) and the imprecise symbol LIKE match
-        # (which caught unrelated pairs like BTCUP/BTCDOWN for "BTC").
-        realized_rows = (
-            db.query(Trade.base_asset_id, func.sum(Trade.realized_pnl_usd))
-            .filter(
-                Trade.user_id == current_user.id,
-                Trade.realized_pnl_usd.isnot(None),
-            )
-            .group_by(Trade.base_asset_id)
-            .all()
-        )
-        realized_by_asset = {aid: total for aid, total in realized_rows}
+    return _stringify_decimals(_build_pnl(db, current_user.id, include_zero))
 
-        # Calculate P&L for each asset
-        asset_pnl_list = []
-        total_portfolio_value = Decimal('0')
-        total_invested = Decimal('0')
-        total_unrealized_pnl = Decimal('0')
-        total_realized_pnl = Decimal('0')
-
-        for holding, symbol, current_price in holdings_data:
-            if current_price is None:
-                current_price = Decimal('0')
-            else:
-                current_price = Decimal(str(current_price))
-
-            quantity = holding.total_quantity
-            avg_buy_price = holding.average_cost_usd
-            total_cost = holding.total_cost_usd
-            current_value = quantity * current_price
-
-            # Unrealized P&L
-            unrealized_pnl = current_value - total_cost
-            unrealized_pnl_pct = (unrealized_pnl / total_cost * 100) if total_cost > 0 else Decimal('0')
-
-            # Realized P&L from the pre-aggregated map (keyed by base asset id)
-            realized_raw = realized_by_asset.get(holding.asset_id)
-            realized_pnl = Decimal(str(realized_raw)) if realized_raw else Decimal('0')
-
-            # Total P&L
-            total_pnl = unrealized_pnl + realized_pnl
-            
-            asset_pnl = {
-                "symbol": symbol,
-                "quantity": quantity,
-                "average_buy_price": avg_buy_price,
-                "current_price": current_price,
-                "total_cost": total_cost,
-                "current_value": current_value,
-                "unrealized_pnl": unrealized_pnl,
-                "unrealized_pnl_percentage": unrealized_pnl_pct,
-                "realized_pnl": realized_pnl,
-                "total_pnl": total_pnl,
-                "total_pnl_percentage": (total_pnl / total_cost * 100) if total_cost > 0 else Decimal('0')
-            }
-            
-            asset_pnl_list.append(asset_pnl)
-            
-            # Add to totals
-            total_portfolio_value += current_value
-            total_invested += total_cost
-            total_unrealized_pnl += unrealized_pnl
-            total_realized_pnl += realized_pnl
-        
-        # Calculate total P&L
-        total_pnl = total_unrealized_pnl + total_realized_pnl
-        total_pnl_percentage = (total_pnl / total_invested * 100) if total_invested > 0 else Decimal('0')
-        
-        # Find best and worst performers
-        best_performer = None
-        worst_performer = None
-        
-        if asset_pnl_list:
-            # Sort by total P&L percentage
-            sorted_assets = sorted(asset_pnl_list, key=lambda x: x['total_pnl_percentage'], reverse=True)
-            best_performer = sorted_assets[0] if sorted_assets[0]['total_pnl_percentage'] > 0 else None
-            worst_performer = sorted_assets[-1] if sorted_assets[-1]['total_pnl_percentage'] < 0 else None
-        
-        return _stringify_decimals({
-            "success": True,
-            "user_id": current_user.id,
-            "timestamp": datetime.utcnow().isoformat(),
-            "summary": {
-                "total_portfolio_value": total_portfolio_value,
-                "total_invested": total_invested,
-                "total_unrealized_pnl": total_unrealized_pnl,
-                "total_realized_pnl": total_realized_pnl,
-                "total_pnl": total_pnl,
-                "total_pnl_percentage": total_pnl_percentage,
-                "asset_count": len(asset_pnl_list),
-                "profitable_assets": len([a for a in asset_pnl_list if a['total_pnl'] > 0]),
-                "losing_assets": len([a for a in asset_pnl_list if a['total_pnl'] < 0])
-            },
-            "performance": {
-                "best_performer": best_performer,
-                "worst_performer": worst_performer
-            },
-            "assets": sorted(asset_pnl_list, key=lambda x: x['current_value'], reverse=True)
-        })
-
-    except Exception as e:
-        raise DatabaseError(f"Error calculating P&L: {str(e)}")
 
 @router.get("/pnl/summary", response_model=Dict[str, Any])
 async def get_pnl_summary(
@@ -204,83 +158,24 @@ async def get_pnl_summary(
     """
     Get P&L summary overview (simplified version of main P&L endpoint)
     """
-    try:
-        # Get all user's holdings
-        holdings = db.query(Holding).filter(Holding.user_id == current_user.id).all()
+    full_pnl = _build_pnl(db, current_user.id, include_zero=False)
 
-        if not holdings:
-            return {
-                "success": True,
-                "user_id": current_user.id,
-                "timestamp": datetime.utcnow().isoformat(),
-                "summary": {
-                    "total_portfolio_value": 0.0,
-                    "total_invested": 0.0,
-                    "total_unrealized_pnl": 0.0,
-                    "total_realized_pnl": 0.0,
-                    "total_pnl": 0.0,
-                    "total_pnl_percentage": 0.0,
-                    "asset_count": 0,
-                    "profitable_assets": 0,
-                    "losing_assets": 0
-                },
-                "performance": {
-                    "best_performer": None,
-                    "worst_performer": None
-                }
-            }
-        
-        # Simple summary calculation using real Holding columns. Current value
-        # falls back to cost basis when a live price hasn't been recorded yet.
-        total_cost = sum((h.total_cost_usd or Decimal('0')) for h in holdings)
-        total_value = sum(
-            (h.current_value_usd if h.current_value_usd is not None else (h.total_cost_usd or Decimal('0')))
-            for h in holdings
-        )
-        total_unrealized = total_value - total_cost
+    def brief(asset: Optional[Dict[str, Any]]) -> Optional[Dict[str, Any]]:
+        if asset is None:
+            return None
+        return {key: asset[key] for key in ("symbol", "total_pnl", "total_pnl_percentage")}
 
-        # Realized P&L was hardcoded to 0 here while the sibling /pnl endpoint
-        # (above, same file) correctly sums Trade.realized_pnl_usd -- the two
-        # endpoints could disagree by the user's entire realized amount.
-        total_realized = db.query(
-            func.coalesce(func.sum(Trade.realized_pnl_usd), Decimal('0'))
-        ).filter(
-            Trade.user_id == current_user.id,
-            Trade.realized_pnl_usd.isnot(None)
-        ).scalar() or Decimal('0')
+    return _stringify_decimals({
+        "success": True,
+        "user_id": current_user.id,
+        "timestamp": full_pnl["timestamp"],
+        "summary": full_pnl["summary"],
+        "performance": {
+            "best_performer": brief(full_pnl["performance"]["best_performer"]),
+            "worst_performer": brief(full_pnl["performance"]["worst_performer"]),
+        },
+    })
 
-        total_pnl = total_unrealized + total_realized
-        total_pnl_pct = (total_pnl / total_cost * 100) if total_cost > 0 else Decimal('0')
-
-        profitable = sum(1 for h in holdings if (h.unrealized_pnl_usd or 0) > 0)
-        losing = sum(1 for h in holdings if (h.unrealized_pnl_usd or 0) < 0)
-
-        summary_data = {
-            "total_portfolio_value": total_value,
-            "total_invested": total_cost,
-            "total_unrealized_pnl": total_unrealized,
-            "total_realized_pnl": total_realized,
-            "total_pnl": total_pnl,
-            "total_pnl_percentage": total_pnl_pct,
-            "asset_count": len(holdings),
-            "profitable_assets": profitable,
-            "losing_assets": losing
-        }
-
-        # Return the summary
-        return _stringify_decimals({
-            "success": True,
-            "user_id": current_user.id,
-            "timestamp": datetime.utcnow().isoformat(),
-            "summary": summary_data,
-            "performance": {
-                "best_performer": None,
-                "worst_performer": None
-            }
-        })
-
-    except Exception as e:
-        raise DatabaseError(f"Error getting P&L summary: {str(e)}")
 
 @router.get("/pnl/details", response_model=Dict[str, Any])
 async def get_pnl_details(
