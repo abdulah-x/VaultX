@@ -448,11 +448,11 @@ async def place_order(
 @router.get("/orders/open", response_model=Dict[str, Any])
 async def get_open_orders(
     symbol: Optional[str] = Query(None),
-    current_user: User = Depends(get_current_active_user),
+    current_user: User = Depends(require_not_guest),
 ):
-    """Currently open (unfilled) orders."""
-    client = _get_client()
-    kwargs = {"symbol": symbol.upper()} if symbol else {}
+    """Currently open (unfilled) orders on the caller's account."""
+    kwargs = {"symbol": clean_symbol(symbol)} if symbol else {}
+    client = await get_user_client(current_user)
     orders = await run_sync(client.get_open_orders, **kwargs)
     return {
         "success": True,
@@ -465,11 +465,15 @@ async def get_open_orders(
 async def cancel_order(
     symbol: str,
     order_id: int,
-    current_user: User = Depends(get_current_active_user),
+    current_user: User = Depends(require_not_guest),
 ):
-    """Cancel an open order."""
-    client = _get_client()
-    result = await run_sync(client.cancel_order, symbol=symbol.upper(), orderId=order_id)
+    """Cancel an open order on the caller's account."""
+    symbol = clean_symbol(symbol)
+    client = await get_user_client(current_user)
+    try:
+        result = await run_sync(client.cancel_order, symbol=symbol, orderId=order_id)
+    except BinanceAPIException as e:
+        raise _order_error(e)
     return {
         "success": True,
         "order": result,
@@ -480,14 +484,15 @@ async def cancel_order(
 async def get_order_history(
     symbol: str = Query(..., description="Order history requires a symbol"),
     limit: int = Query(50, ge=1, le=1000),
-    current_user: User = Depends(get_current_active_user),
+    current_user: User = Depends(require_not_guest),
 ):
-    """Full order history (all statuses) for a symbol, straight from Binance."""
-    client = _get_client()
-    orders = await run_sync(client.get_all_orders, symbol=symbol.upper(), limit=limit)
+    """Full order history (all statuses) for a symbol, straight from the caller's Binance account."""
+    symbol = clean_symbol(symbol)
+    client = await get_user_client(current_user)
+    orders = await run_sync(client.get_all_orders, symbol=symbol, limit=limit)
     return {
         "success": True,
-        "symbol": symbol.upper(),
+        "symbol": symbol,
         "orders": orders,
         "count": len(orders),
     }
@@ -497,14 +502,15 @@ async def get_order_history(
 async def get_trade_fills(
     symbol: str = Query(..., description="Trade history requires a symbol"),
     limit: int = Query(50, ge=1, le=1000),
-    current_user: User = Depends(get_current_active_user),
+    current_user: User = Depends(require_not_guest),
 ):
-    """Executed trade fills for a symbol, straight from Binance (not VaultX's own Trade table)."""
-    client = _get_client()
-    trades = await run_sync(client.get_my_trades, symbol=symbol.upper(), limit=limit)
+    """Executed trade fills for a symbol, straight from the caller's Binance account."""
+    symbol = clean_symbol(symbol)
+    client = await get_user_client(current_user)
+    trades = await run_sync(client.get_my_trades, symbol=symbol, limit=limit)
     return {
         "success": True,
-        "symbol": symbol.upper(),
+        "symbol": symbol,
         "trades": trades,
         "count": len(trades),
     }
