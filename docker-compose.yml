@@ -84,6 +84,13 @@ services:
       # Local development only.
       - RELOAD=${RELOAD:-false}
       - WEB_CONCURRENCY=${WEB_CONCURRENCY:-2}
+      # Peers whose X-Forwarded-For is trusted (see backend/entrypoint.sh).
+      # Loopback only by default; set it to the reverse proxy's address if the
+      # API sits behind one.
+      - FORWARDED_ALLOW_IPS=${FORWARDED_ALLOW_IPS:-127.0.0.1}
+      # SQLAlchemy pool, per process (see app/database/connection.py).
+      - DB_POOL_SIZE=${DB_POOL_SIZE:-5}
+      - DB_MAX_OVERFLOW=${DB_MAX_OVERFLOW:-5}
       - DATABASE_URL=postgresql://${POSTGRES_USER:-crypto_user}:${POSTGRES_PASSWORD:-crypto_password}@postgres:5432/${POSTGRES_DB:-crypto_portfolio}
       - REDIS_URL=redis://:${REDIS_PASSWORD:-changeme_dev_redis_password}@redis:6379/0
       - FRONTEND_URL=${FRONTEND_URL:-http://localhost:3100}
@@ -138,6 +145,8 @@ services:
       - PYTHONPATH=/app/app
       - DATABASE_URL=postgresql://${POSTGRES_USER:-crypto_user}:${POSTGRES_PASSWORD:-crypto_password}@postgres:5432/${POSTGRES_DB:-crypto_portfolio}
       - REDIS_URL=redis://:${REDIS_PASSWORD:-changeme_dev_redis_password}@redis:6379/0
+      - DB_POOL_SIZE=${DB_POOL_SIZE:-5}
+      - DB_MAX_OVERFLOW=${DB_MAX_OVERFLOW:-5}
       # BINANCE_* omitted on purpose — see the note on stream-writer below.
     volumes:
       - ./backend:/app
@@ -191,6 +200,8 @@ services:
       - PYTHONPATH=/app/app
       - DATABASE_URL=postgresql://${POSTGRES_USER:-crypto_user}:${POSTGRES_PASSWORD:-crypto_password}@postgres:5432/${POSTGRES_DB:-crypto_portfolio}
       - REDIS_URL=redis://:${REDIS_PASSWORD:-changeme_dev_redis_password}@redis:6379/0
+      - DB_POOL_SIZE=${DB_POOL_SIZE:-5}
+      - DB_MAX_OVERFLOW=${DB_MAX_OVERFLOW:-5}
       # BINANCE_API_KEY/SECRET/TESTNET deliberately NOT listed here — docker-compose
       # substitutes those from the ROOT .env, which doesn't carry them (only
       # backend/.env does; same gotcha documented for GEMINI_API_KEY). Omitting
