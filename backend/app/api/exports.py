@@ -407,40 +407,52 @@ async def export_transactions(
 @router.get("/export/tax")
 async def export_tax(
     format: str = Query("csv", pattern="^(csv|pdf)$"),
-    start_date: datetime = Query(None, description="Period start (ISO 8601). Defaults to 1 year ago."),
-    end_date: datetime = Query(None, description="Period end (ISO 8601). Defaults to now."),
+    start_date: datetime = Query(None, description="Period start (ISO 8601). Defaults to 1 year before the end."),
+    end_date: datetime = Query(None, description="Period end, inclusive (ISO 8601). Defaults to now."),
     current_user: User = Depends(get_current_active_user),
     db: Session = Depends(get_db),
 ):
     """Tax/audit sheet: trades, deposits, withdrawals, and conversions.
 
     Trades come from our own DB and are always present. The other three are
-    fetched live from Binance and are best-effort — each is isolated so one
-    failing source can't sink the export. Anything unavailable is named in the
-    `X-Export-Warnings` response header.
+    fetched live from the caller's own Binance account and are best-effort —
+    each is isolated so one failing source can't sink the export. Anything
+    unavailable is named in the `X-Export-Warnings` response header
+    (`binance_not_connected` when the caller has no connected account).
     """
-    end = end_date or datetime.utcnow()
-    start = start_date or (end - timedelta(days=365))
+    start, end = resolve_range(start_date, end_date, default_days=365)
 
     rows = []
     warnings = []
 
     # Trades (always available, from our own DB).
     for t in _trade_rows(db, current_user.id, start, end):
-        rows.append({
-            "record_type": "TRADE",
-            "datetime": t["executed_at"],
-            "asset": t["symbol"],
-            "amount": t["quantity"],
-            "fee": f'{t["commission"]} {t["commission_asset"]}'.strip(),
-            "status": "FILLED",
-            "reference": t["side"],
-        })
+        rows.append(_tax_row(
+            record_type="TRADE",
+            datetime=t["executed_at"],
+            asset=t["base_asset"] or t["symbol"],
+            side=t["side"],
+            amount=t["quantity"],
+            price=t["price"],
+            quote_amount=t["quote_quantity"],
+            quote_asset=t["quote_asset"],
+            fee=t["commission"],
+            fee_asset=t["commission_asset"],
+            status=t["status"],
+            reference=t["reference"],
+        ))
 
-    client = BinanceClientManager().get_client()
-    if not client:
-        warnings.append("binance_unavailable")
+    client = None
+    if is_guest_user(current_user):
+        warnings.append("binance_not_connected")
     else:
+        try:
+            client = await get_user_client(current_user)
+        except APIError as e:
+            logger.info("Tax export without Binance data for user %s: %s", current_user.id, e.error_code)
+            warnings.append(e.error_code.lower())
+
+    if client is not None:
         sources = [
             ("deposits", _deposit_rows),
             ("withdrawals", _withdrawal_rows),
@@ -451,14 +463,16 @@ async def export_tax(
             try:
                 rows.extend(await fetch(client, start, end))
             except Exception as e:
-                logger.warning("Tax export: %s unavailable (%s)", name, e)
+                logger.warning("Tax export: %s unavailable (%s)", name, type(e).__name__)
                 warnings.append(name)
 
     # Chronological across every record type, so the sheet reads as one ledger.
+    # Every datetime is the same fixed-width UTC format, so text order is time order.
     rows.sort(key=lambda r: r["datetime"] or "")
 
-    fname = f"vaultx_tax_{datetime.utcnow():%Y%m%d}.{format}"
-    title = f"VaultX Tax & Audit Export — {start:%Y-%m-%d} to {end:%Y-%m-%d}"
+    fname = f"vaultx_tax_{datetime.now(timezone.utc):%Y%m%d}.{format}"
+    last_day = end - timedelta(milliseconds=1)
+    title = f"VaultX Tax & Audit Export - {start:%Y-%m-%d} to {last_day:%Y-%m-%d} (UTC)"
     if format == "csv":
         response = _csv_response(TAX_COLUMNS, rows, fname)
     else:
