@@ -1,55 +1,86 @@
 #!/usr/bin/env python3
 """
-Binance order lifecycle endpoints (testnet): validate, place, list, and cancel
-real Binance orders, plus order/trade history straight from Binance itself.
+Binance order lifecycle endpoints: validate, place, list, and cancel real
+Binance orders, plus order/trade history straight from Binance itself.
 
-These place REAL orders against whichever account BINANCE_API_KEY/SECRET
-point at (testnet by default, per BINANCE_TESTNET). They do NOT write to
-VaultX's own Trade/Holding tables -- use the existing portfolio sync / trade
-import flow to pull filled orders into the app's own portfolio view.
+Every route acts on the CALLING USER's own connected Binance account (their
+stored credentials, testnet or mainnet as they connected it). A user with no
+connected account gets BINANCE_NOT_CONNECTED; guests are refused.
+
+A filled order is also recorded into VaultX's own Trade/Holding tables.
 """
 from fastapi import APIRouter, Depends, Query
 from pydantic import BaseModel, Field, validator
-from typing import Dict, Any, Optional
+from typing import Dict, Any, List, Optional, Tuple
 from decimal import Decimal
-from datetime import datetime
 import logging
+import re
 
+from binance.exceptions import BinanceAPIException, BinanceRequestException
+from requests.exceptions import RequestException
 from sqlalchemy.orm import Session
 from sqlalchemy.exc import IntegrityError
 
-from core.dependencies import get_current_active_user, get_db
-from core.errors import ExternalAPIError
+from core.dependencies import get_db, require_not_guest
+from core.decimal_utils import stringify_decimals
+from core.errors import APIError, ExternalAPIError, ValidationError
 from database.models import User, Trade, Holding
-from services.binance.client import BinanceClientManager, run_sync
-from api.trade_import import split_symbol
+from services.binance.client import (
+    BinanceCredentialsRejectedError,
+    get_user_client,
+    get_user_connection,
+    load_exchange_symbols,
+    run_sync,
+    utc_from_ms,
+    utcnow_naive,
+)
+from api.trade_import import USD_QUOTE_ASSETS, realize_sell, split_symbol
 from api.portfolio_sync import get_or_create_asset
 
 router = APIRouter()
 logger = logging.getLogger(__name__)
 
+SYMBOL_PATTERN = re.compile(r"^[A-Z0-9]{5,20}$")
+ALLOWED_TIME_IN_FORCE = ("GTC", "IOC", "FOK")
+# Far above any real spot order; rejects typos and absurd payloads before they
+# reach Binance.
+MAX_ORDER_QUANTITY = Decimal("1000000000")
+MAX_ORDER_PRICE = Decimal("1000000000")
 
-def _get_client():
-    client_manager = BinanceClientManager()
-    client = client_manager.get_client()
-    if not client:
-        raise ExternalAPIError(
-            "Binance client not available (check API keys / emergency disable)."
-        )
-    return client
+
+def clean_symbol(symbol: str) -> str:
+    symbol = (symbol or "").strip().upper()
+    if not SYMBOL_PATTERN.match(symbol):
+        raise ValidationError("symbol must be 5-20 letters or digits, e.g. BTCUSDT")
+    return symbol
+
+
+def format_decimal(value: Decimal) -> str:
+    """Plain decimal notation with no exponent and no trailing zeros.
+
+    str(Decimal('0.0000001')) is '1E-7', which Binance rejects.
+    """
+    text = format(value, "f")
+    if "." in text:
+        text = text.rstrip("0").rstrip(".")
+    return text or "0"
 
 
 class OrderRequest(BaseModel):
     symbol: str
     side: str  # BUY / SELL
     order_type: str = Field("MARKET", description="MARKET or LIMIT")
-    quantity: Decimal = Field(..., gt=0)
-    price: Optional[Decimal] = Field(None, description="Required for LIMIT orders")
+    quantity: Decimal = Field(..., gt=0, le=MAX_ORDER_QUANTITY, decimal_places=8)
+    price: Optional[Decimal] = Field(None, gt=0, le=MAX_ORDER_PRICE, decimal_places=8,
+                                     description="Required for LIMIT orders")
     time_in_force: str = "GTC"
 
     @validator("symbol")
     def uppercase_symbol(cls, v):
-        return v.upper()
+        v = v.strip().upper()
+        if not SYMBOL_PATTERN.match(v):
+            raise ValueError("symbol must be 5-20 letters or digits, e.g. BTCUSDT")
+        return v
 
     @validator("side")
     def validate_side(cls, v):
@@ -71,28 +102,130 @@ class OrderRequest(BaseModel):
             raise ValueError("price is required for LIMIT orders")
         return v
 
+    @validator("time_in_force")
+    def validate_time_in_force(cls, v):
+        v = v.upper()
+        if v not in ALLOWED_TIME_IN_FORCE:
+            raise ValueError(f"time_in_force must be one of {', '.join(ALLOWED_TIME_IN_FORCE)}")
+        return v
+
 
 def _order_kwargs(payload: OrderRequest) -> Dict[str, Any]:
     kwargs = {
         "symbol": payload.symbol,
         "side": payload.side,
         "type": payload.order_type,
-        "quantity": str(payload.quantity),
+        "quantity": format_decimal(payload.quantity),
     }
     if payload.order_type == "LIMIT":
-        kwargs["price"] = str(payload.price)
+        kwargs["price"] = format_decimal(payload.price)
         kwargs["timeInForce"] = payload.time_in_force
     return kwargs
 
 
-def _record_fill(db: Session, user_id: int, order_result: Dict[str, Any]) -> Dict[str, Any]:
+def _check_step(value: Decimal, minimum: Decimal, maximum: Decimal, step: Decimal, label: str, symbol: str) -> None:
+    if minimum > 0 and value < minimum:
+        raise ValidationError(f"{label} {format_decimal(value)} is below the minimum {format_decimal(minimum)} for {symbol}")
+    if maximum > 0 and value > maximum:
+        raise ValidationError(f"{label} {format_decimal(value)} is above the maximum {format_decimal(maximum)} for {symbol}")
+    if step > 0 and (value - minimum) % step != 0:
+        raise ValidationError(
+            f"{label} {format_decimal(value)} is not a multiple of the {label} step {format_decimal(step)} for {symbol}"
+        )
+
+
+def validate_against_symbol_rules(payload: OrderRequest, symbol_info: Optional[Dict[str, Any]]) -> None:
+    """Reject an order that breaks the symbol's lot/tick rules.
+
+    The order is refused, never rounded: silently changing the size or price of
+    a real order is worse than asking the user to correct it.
+    """
+    if symbol_info is None:
+        raise ValidationError(f"Unknown trading pair: {payload.symbol}")
+    if symbol_info.get("status") and symbol_info["status"] != "TRADING":
+        raise ValidationError(f"{payload.symbol} is not currently trading (status {symbol_info['status']})")
+
+    filters = symbol_info.get("filters") or {}
+
+    def numbers(name, *keys):
+        f = filters.get(name) or {}
+        return [Decimal(str(f.get(k, "0"))) for k in keys]
+
+    if "LOT_SIZE" in filters:
+        _check_step(payload.quantity, *numbers("LOT_SIZE", "minQty", "maxQty", "stepSize"), "quantity", payload.symbol)
+    if payload.order_type == "MARKET" and "MARKET_LOT_SIZE" in filters:
+        _check_step(payload.quantity, *numbers("MARKET_LOT_SIZE", "minQty", "maxQty", "stepSize"), "quantity", payload.symbol)
+    if payload.order_type == "LIMIT" and "PRICE_FILTER" in filters:
+        _check_step(payload.price, *numbers("PRICE_FILTER", "minPrice", "maxPrice", "tickSize"), "price", payload.symbol)
+
+
+async def _symbol_rules(connection, payload: OrderRequest) -> Optional[Tuple[str, str]]:
+    """Check the order against exchange info when it can be loaded; returns the
+    pair's (base, quote) or None when exchange info is unavailable."""
+    try:
+        symbols = await run_sync(load_exchange_symbols, connection.client, connection.testnet)
+    except (BinanceAPIException, BinanceRequestException, RequestException) as e:
+        logger.warning("Exchange info unavailable, relying on Binance to validate the order: %s", type(e).__name__)
+        return None
+    info = symbols.get(payload.symbol)
+    validate_against_symbol_rules(payload, info)
+    return info["base"], info["quote"]
+
+
+def _order_error(e: BinanceAPIException) -> APIError:
+    if e.code in (-2014, -2015, -1022):
+        return BinanceCredentialsRejectedError(
+            "Binance refused this API key for trading. Check that the key has spot trading enabled.",
+            details={"binance_code": e.code},
+        )
+    return APIError(
+        f"Binance rejected the order: {e.message}",
+        status_code=400,
+        error_code="ORDER_REJECTED",
+        details={"binance_code": e.code},
+    )
+
+
+def _fill_legs(order_result: Dict[str, Any], executed_qty: Decimal, cummulative_quote: Decimal) -> List[Dict[str, Any]]:
+    """The executions making up a filled order, one per Binance trade when the
+    response lists them, so each row matches what trade import fetches later."""
+    fills = order_result.get("fills") or []
+    legs = [
+        {
+            "quantity": Decimal(str(f.get("qty", "0"))),
+            "price": Decimal(str(f.get("price", "0"))),
+            "commission": Decimal(str(f.get("commission", "0"))),
+            "commission_asset": f.get("commissionAsset"),
+            "trade_id": str(f["tradeId"]) if f.get("tradeId") is not None else None,
+        }
+        for f in fills
+    ]
+    if legs and sum((leg["quantity"] for leg in legs), Decimal("0")) == executed_qty:
+        for leg in legs:
+            leg["quote_quantity"] = leg["quantity"] * leg["price"]
+        return legs
+    return [{
+        "quantity": executed_qty,
+        "price": cummulative_quote / executed_qty,
+        "quote_quantity": cummulative_quote,
+        "commission": Decimal("0"),
+        "commission_asset": None,
+        "trade_id": None,
+    }]
+
+
+def _record_fill(db: Session, user_id: int, order_result: Dict[str, Any],
+                 quote_usd_rate: Optional[Decimal] = None,
+                 pair: Optional[Tuple[str, str]] = None) -> Dict[str, Any]:
     """Record an executed order into VaultX's own Trade + Holding tables.
 
-    Without this, placing an order through the app hits Binance but never
-    updates the user's portfolio here, so the app's own view silently drifts
-    from reality. Only records the filled portion (a resting LIMIT order that
-    hasn't traded yet is a no-op until it fills). For a SELL, realized P&L is
-    computed against the holding's current average cost.
+    Only the filled portion is recorded (a resting LIMIT order is a no-op until
+    it fills). Trade.price / quote_quantity stay in the quote asset; everything
+    written to a *_usd column is converted with `quote_usd_rate` (USD per unit
+    of the quote asset; 1 for USD stablecoin quotes). When the rate is unknown
+    a BUY is carried at the holding's existing average cost and a SELL's
+    realized P&L is left NULL, rather than writing quote-currency amounts as
+    dollars. Realized P&L uses realize_sell, the same rule as the import replay.
     """
     executed_qty = Decimal(str(order_result.get("executedQty", "0")))
     if executed_qty <= 0:
