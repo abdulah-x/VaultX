@@ -358,6 +358,10 @@ async def _supervised_stream_ticks():
             print(f"⚠️ Live price ingestion task crashed, restarting in 5s: {e}")
             await asyncio.sleep(5)
 
+# Never issued as a token, so it can only read as revoked when Redis is down.
+REDIS_HEALTH_PROBE_TOKEN = "vaultx-health-probe"
+REDIS_HEALTH_TIMEOUT_SECONDS = 3
+
 # Health check endpoint
 @app.get("/health")
 async def health_check():
@@ -396,6 +400,27 @@ async def health_check():
         db_status = "unhealthy"
         db_error = "Database check failed"
     
+    # Redis backs token revocation, and those reads fail closed: while it is
+    # down every authenticated request is rejected, so it counts as critical.
+    # The probe relies on exactly that contract -- a token that was never
+    # revoked reads as revoked only when Redis could not answer. It runs in a
+    # worker thread under a deadline so a stalled socket cannot hold up /health.
+    redis_status = "healthy"
+    redis_error = None
+    try:
+        from core.redis_client import redis_client
+        revoked = await asyncio.wait_for(
+            asyncio.to_thread(redis_client.is_token_blacklisted, REDIS_HEALTH_PROBE_TOKEN),
+            timeout=REDIS_HEALTH_TIMEOUT_SECONDS,
+        )
+        if revoked:
+            redis_status = "unhealthy"
+            redis_error = "Redis unreachable"
+    except Exception as e:
+        logger.error("Health check Redis failure: %s", type(e).__name__)
+        redis_status = "unhealthy"
+        redis_error = "Redis check failed"
+
     # Check Binance API key configuration (if available). This intentionally does
     # NOT make a live Binance API call: /health is polled every 10s by Docker's
     # healthcheck, and a real connect()+get_account() round trip here would hammer
@@ -480,15 +505,27 @@ async def health_check():
         }
     }
     
-    # Overall status
-    overall_healthy = (
+    # Overall status. Three levels:
+    #   unhealthy - a component every request depends on is down (HTTP 503)
+    #   degraded  - the API serves requests, but a feature router failed to
+    #               import and its endpoints are missing (HTTP 200)
+    #   healthy   - everything is up
+    components_healthy = (
         db_status == "healthy" and
-        binance_status in ["healthy", "not_configured"] and
-        all(f["status"] in ["healthy", "unavailable"] for f in features_health.values())
+        redis_status == "healthy" and
+        binance_status in ["healthy", "not_configured"]
     )
-    
+    all_features_available = all(f["available"] for f in features_health.values())
+
+    if not components_healthy:
+        overall_status = "unhealthy"
+    elif not all_features_available:
+        overall_status = "degraded"
+    else:
+        overall_status = "healthy"
+
     payload = {
-        "status": "healthy" if overall_healthy else "degraded",
+        "status": overall_status,
         "timestamp": datetime.utcnow().isoformat(),
         "version": settings.version,
         "app_name": settings.app_name,
@@ -496,6 +533,10 @@ async def health_check():
             "database": {
                 "status": db_status,
                 "error": db_error
+            },
+            "redis": {
+                "status": redis_status,
+                "error": redis_error
             },
             "binance_api": {
                 "status": binance_status,
@@ -506,7 +547,7 @@ async def health_check():
         "summary": {
             "total_features": len(features_health),
             "available_features": sum(1 for f in features_health.values() if f["available"]),
-            "healthy_components": sum(1 for status in [db_status, binance_status] if status == "healthy")
+            "healthy_components": sum(1 for status in [db_status, redis_status, binance_status] if status == "healthy")
         }
     }
 
@@ -520,7 +561,7 @@ async def health_check():
     # reports green is worse than one that reports red.
     return JSONResponse(
         status_code=(
-            status.HTTP_200_OK if overall_healthy else status.HTTP_503_SERVICE_UNAVAILABLE
+            status.HTTP_200_OK if components_healthy else status.HTTP_503_SERVICE_UNAVAILABLE
         ),
         content=payload,
     )
