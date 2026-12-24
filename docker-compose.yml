@@ -163,13 +163,13 @@ services:
     # the way postgres/redis/backend are, and nothing bounded memory if a
     # stalled downstream write let messages buffer unboundedly.
     healthcheck:
-      # No pgrep/procps in this image -- check PID 1's own cmdline instead,
-      # which needs nothing beyond a shell and grep.
-      test: ["CMD-SHELL", "grep -q data_pipeline.live_stream /proc/1/cmdline || exit 1"]
+      # The process refreshes this key (120s TTL) on every loop iteration, so a
+      # hung-but-alive process loses it and is reported unhealthy.
+      test: ["CMD", "python", "-c", "import os, redis; raise SystemExit(0 if redis.from_url(os.environ['REDIS_URL'], socket_timeout=3, socket_connect_timeout=3).exists('vaultx:heartbeat:price-ingest') else 1)"]
       interval: 30s
-      timeout: 5s
+      timeout: 10s
       retries: 3
-      start_period: 15s
+      start_period: 90s
     deploy:
       resources:
         limits:
@@ -218,11 +218,13 @@ services:
         condition: service_healthy
     restart: unless-stopped
     healthcheck:
-      test: ["CMD-SHELL", "grep -q data_pipeline.stream_writer /proc/1/cmdline || exit 1"]
+      # The process refreshes this key (120s TTL) on every loop iteration, so a
+      # hung-but-alive process loses it and is reported unhealthy.
+      test: ["CMD", "python", "-c", "import os, redis; raise SystemExit(0 if redis.from_url(os.environ['REDIS_URL'], socket_timeout=3, socket_connect_timeout=3).exists('vaultx:heartbeat:stream-writer') else 1)"]
       interval: 30s
-      timeout: 5s
+      timeout: 10s
       retries: 3
-      start_period: 15s
+      start_period: 90s
     deploy:
       resources:
         limits:
