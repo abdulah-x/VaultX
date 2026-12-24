@@ -344,7 +344,7 @@ async def get_current_prices(
     """
     try:
         if symbols:
-            symbol_list = [s.strip().upper() for s in symbols.split(',')]
+            symbol_list = normalize_symbols(symbols.split(','))[:MAX_SUBSCRIPTIONS_PER_CONNECTION]
         else:
             # Get from user's portfolio
             symbol_list = await price_manager.get_portfolio_symbols(current_user.id, db)
@@ -382,9 +382,9 @@ async def get_stream_status(
         "status": {
             "streaming_active": listener_running,
             "active_connections": len(price_manager.active_connections),
-            "subscribed_users": len(price_manager.user_subscriptions),
+            "subscribed_users": len(set(price_manager.connection_users.values())),
             "cached_prices": len(price_manager.price_cache),
-            "user_subscriptions": len(price_manager.user_subscriptions.get(current_user.id, set()))
+            "user_subscriptions": len(price_manager.user_symbols(current_user.id))
         }
     }
 
@@ -407,9 +407,11 @@ async def start_portfolio_price_watch(
                 "symbols": []
             }
 
-        # Subscribe to price updates
+        # Subscriptions belong to sockets, so this refreshes the ones this
+        # user already has open on this worker; a socket opened later picks
+        # up the portfolio by itself when it connects.
         price_manager.start_redis_listener()
-        await price_manager.subscribe_to_symbols(current_user.id, portfolio_symbols)
+        price_manager.subscribe_user(current_user.id, portfolio_symbols)
 
         return {
             "success": True,
