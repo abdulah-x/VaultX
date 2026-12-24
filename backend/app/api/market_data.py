@@ -3,32 +3,55 @@
 Live Binance market data endpoints: order book depth, recent public trades,
 klines/candlesticks, 24hr ticker stats, and symbol trading rules.
 
+These are public data: they use a keyless client and never touch any account.
 All Binance calls are offloaded via run_sync (services.binance.client) since
-python-binance is fully synchronous -- calling it directly here would block
-the event loop, same as every other router that talks to Binance.
+python-binance is fully synchronous.
 """
 from fastapi import APIRouter, Depends, Query
 from typing import Dict, Any, List, Optional
 from decimal import Decimal
+import re
 import statistics
 
+from binance.exceptions import BinanceAPIException, BinanceRequestException
+from requests.exceptions import RequestException
+
 from core.dependencies import get_current_active_user
-from core.errors import ExternalAPIError, ValidationError
+from core.errors import ExternalAPIError, NotFoundError, ValidationError
 from core.decimal_utils import stringify_decimals
 from database.models import User
-from services.binance.client import BinanceClientManager, run_sync
+from services.binance.client import BinanceUnavailableError, get_public_client, run_sync
 
 router = APIRouter()
 
+SYMBOL_PATTERN = re.compile(r"^[A-Z0-9]{5,20}$")
+KLINE_INTERVALS = (
+    "1s", "1m", "3m", "5m", "15m", "30m", "1h", "2h", "4h", "6h", "8h", "12h",
+    "1d", "3d", "1w", "1M",
+)
+# Binance codes for a symbol it does not know or cannot parse.
+_BAD_SYMBOL_CODES = {-1121, -1100}
 
-def _get_client():
-    client_manager = BinanceClientManager()
-    client = client_manager.get_client()
-    if not client:
-        raise ExternalAPIError(
-            "Binance client not available (check API keys / emergency disable)."
-        )
-    return client
+
+def clean_symbol(symbol: str) -> str:
+    symbol = (symbol or "").strip().upper()
+    if not SYMBOL_PATTERN.match(symbol):
+        raise ValidationError("symbol must be 5-20 letters or digits, e.g. BTCUSDT")
+    return symbol
+
+
+async def public_call(method: str, symbol: str, **kwargs):
+    """Call a public market-data method for a symbol on the keyless client,
+    turning Binance's failures into structured errors."""
+    client = await get_public_client()
+    try:
+        return await run_sync(getattr(client, method), symbol=symbol, **kwargs)
+    except BinanceAPIException as e:
+        if e.code in _BAD_SYMBOL_CODES:
+            raise NotFoundError(f"Unknown symbol: {symbol}")
+        raise ExternalAPIError(f"Binance API error: {e.message}", {"binance_code": e.code})
+    except (BinanceRequestException, RequestException):
+        raise BinanceUnavailableError("Could not reach Binance. Try again shortly.")
 
 
 @router.get("/market/orderbook/{symbol}", response_model=Dict[str, Any])
