@@ -19,6 +19,12 @@ from core.config import settings
 logging.basicConfig(level=logging.INFO)
 logger = logging.getLogger(__name__)
 
+def _strip_exception_text(message: Any) -> str:
+    """Keep only the leading description of a server-error message."""
+    text = str(message).split(":", 1)[0].strip()
+    return text[:200] or "An unexpected error occurred"
+
+
 class APIError(Exception):
     """Base API error class"""
     def __init__(
@@ -26,13 +32,28 @@ class APIError(Exception):
         message: str, 
         status_code: int = status.HTTP_500_INTERNAL_SERVER_ERROR,
         error_code: str = "INTERNAL_ERROR",
-        details: Optional[Dict[str, Any]] = None
+        details: Optional[Dict[str, Any]] = None,
+        headers: Optional[Dict[str, str]] = None
     ):
         self.message = message
         self.status_code = status_code
         self.error_code = error_code
         self.details = details or {}
+        self.headers = headers
         super().__init__(self.message)
+
+    @property
+    def public_message(self) -> str:
+        """The message as it may be shown to the client.
+
+        Server-error messages are routinely built as f"<what failed>: {exc}",
+        and exception text carries SQL, bound parameters and file paths. For
+        5xx errors only the part before the first colon leaves the process;
+        the full message is still logged by the handler.
+        """
+        if self.status_code >= 500 and self.status_code != status.HTTP_502_BAD_GATEWAY:
+            return _strip_exception_text(self.message)
+        return self.message
 
 class AuthenticationError(APIError):
     """Authentication related errors"""
@@ -103,7 +124,7 @@ def create_error_response(
     return {
         "error": {
             "code": error.error_code,
-            "message": error.message,
+            "message": error.public_message,
             "details": error.details,
             "status": error.status_code,
             "timestamp": (timestamp or datetime.utcnow()).isoformat(),
@@ -127,7 +148,8 @@ async def api_error_handler(request: Request, exc: APIError) -> JSONResponse:
     
     return JSONResponse(
         status_code=exc.status_code,
-        content=create_error_response(exc, request_id)
+        content=create_error_response(exc, request_id),
+        headers=exc.headers
     )
 
 async def validation_error_handler(request: Request, exc: RequestValidationError) -> JSONResponse:
@@ -174,12 +196,19 @@ async def http_exception_handler(request: Request, exc: HTTPException) -> JSONRe
         }
     )
     
+    # Same rule as APIError.public_message: a 5xx detail is usually
+    # f"<what failed>: {exc}", so only its leading description is returned.
+    detail = exc.detail
+    if exc.status_code >= 500 and exc.status_code != status.HTTP_502_BAD_GATEWAY:
+        detail = _strip_exception_text(detail)
+
     return JSONResponse(
         status_code=exc.status_code,
+        headers=getattr(exc, "headers", None),
         content={
             "error": {
                 "code": f"HTTP_{exc.status_code}",
-                "message": exc.detail,
+                "message": detail,
                 "details": {},
                 "status": exc.status_code,
                 "timestamp": datetime.utcnow().isoformat(),
