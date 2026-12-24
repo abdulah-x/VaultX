@@ -440,14 +440,14 @@ class TradeHistoryImporter:
                     quote_asset = get_or_create_asset(db, trade_data['quote_symbol'])
 
                     new_trade = Trade(
-                        user_id=trade_data['user_id'],
+                        user_id=user_id,
                         binance_order_id=trade_data['binance_order_id'],
                         binance_trade_id=trade_data['binance_trade_id'],
                         symbol=trade_data['symbol'],
                         base_asset_id=base_asset.id,
                         quote_asset_id=quote_asset.id,
                         side=trade_data['side'],
-                        order_type=trade_data['order_type'],
+                        order_type=UNKNOWN_ORDER_TYPE,
                         quantity=trade_data['quantity'],
                         price=trade_data['price'],
                         quote_quantity=trade_data['quote_quantity'],
@@ -456,16 +456,11 @@ class TradeHistoryImporter:
                         is_maker=trade_data.get('is_maker'),
                         executed_at=trade_data['executed_at'],
                     )
-                    # SAVEPOINT + flush per trade, not a single db.add() left
-                    # for the batch commit at the end: the app-level "existing"
-                    # check above has a race window (two concurrent imports
-                    # can both see no existing row), and the
-                    # uq_trades_user_symbol_binance_trade_id constraint is
-                    # what actually catches that. Without a per-trade
-                    # SAVEPOINT, that IntegrityError would only surface at the
-                    # final db.commit() below and roll back the *entire*
-                    # batch -- discarding every legitimately-new trade in it,
-                    # not just the one racy duplicate.
+                    # SAVEPOINT + flush per trade: the "existing" check above has
+                    # a race window (two concurrent imports can both see no row)
+                    # and the unique constraint is what catches it. Without a
+                    # per-trade SAVEPOINT that IntegrityError would surface at
+                    # the final commit and roll back the entire batch.
                     try:
                         with db.begin_nested():
                             db.add(new_trade)
@@ -476,14 +471,9 @@ class TradeHistoryImporter:
 
             db.commit()
 
-            # New/updated trades never had realized_pnl_usd set at all -- only
-            # live order-endpoint fills did. Recompute per touched symbol so
-            # every trade this import created or modified gets a real value.
-            touched_symbols = {t['symbol'] for t in trades}
-            touched_users = {t['user_id'] for t in trades}
-            for uid in touched_users:
-                recompute_realized_pnl(db, uid, touched_symbols)
-            db.commit()
+            if imported_count or updated_count:
+                recompute_realized_pnl(db, user_id)
+                db.commit()
 
             return {
                 "imported_new": imported_count,
@@ -496,35 +486,37 @@ class TradeHistoryImporter:
             db.rollback()
             raise e
 
-# Global trade importer instance
+# Global trade importer instance (stateless: the client is resolved per call)
 trade_importer = TradeHistoryImporter()
 
 @router.post("/trades/import", response_model=Dict[str, Any])
 async def import_trade_history(
-    symbol: Optional[str] = Query(None, description="Specific symbol to import (e.g., BTCUSDT)"),
-    limit: int = Query(500, ge=1, le=1000, description="Maximum trades per symbol"),
+    symbol: Optional[str] = Query(None, description="Specific symbol to import (e.g., BTCUSDT)", max_length=20, pattern="^[A-Za-z0-9]+$"),
+    limit: int = Query(1000, ge=1, le=1000, description="Page size per Binance request (not a cap on trades imported)"),
     days_back: int = Query(30, ge=1, le=365, description="Days of history to import"),
-    current_user: User = Depends(get_current_active_user),
+    current_user: User = Depends(require_not_guest),
     db: Session = Depends(get_db)
 ):
     """
-    Import trade history from Binance
+    Import trade history from the caller's own Binance account
     """
+    username = current_user.username
+    user_id = current_user.id
     try:
         result = await trade_importer.import_trade_history(
-            current_user.id, db, symbol, limit, days_back
+            current_user, db, symbol, limit, days_back
         )
-        log_audit_event(db, current_user.id, "trade_import",
-                         f"Trade import for '{current_user.username}': {result.get('message', '')}",
-                         entity_type="user", entity_id=current_user.id,
-                         success=bool(result.get("success", False)),
-                         error_message=None if result.get("success") else str(result.get("message")))
-        return result
-
     except Exception as e:
-        log_audit_event(db, current_user.id, "trade_import", f"Trade import failed for '{current_user.username}'",
-                         entity_type="user", entity_id=current_user.id, success=False, error_message=str(e))
-        raise HTTPException(status_code=500, detail=f"Import failed: {str(e)}")
+        db.rollback()
+        message = e.message if isinstance(e, APIError) else type(e).__name__
+        log_audit_event(db, user_id, "trade_import", f"Trade import failed for '{username}'",
+                         entity_type="user", entity_id=user_id, success=False, error_message=message)
+        raise
+
+    log_audit_event(db, user_id, "trade_import",
+                     f"Trade import for '{username}': {result.get('message', '')}",
+                     entity_type="user", entity_id=user_id, success=True)
+    return result
 
 def _commission_prices(db: Session, trades) -> Dict[str, Decimal]:
     """USD price for each asset fees were charged in, in one query.
