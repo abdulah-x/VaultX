@@ -339,27 +339,49 @@ def _latin1(text) -> str:
     return str(text).encode("latin-1", "replace").decode("latin-1")
 
 
-def _pdf_response(title, columns, rows, filename):
+def _column_widths(pdf, columns, rows, total_width: float):
+    """Width per column, proportional to its widest content, within bounds.
+
+    A cell wider than its column wraps onto more lines (see render_pdf); it is
+    never cut.
+    """
+    wanted = []
+    for c in columns:
+        longest = max([pdf.get_string_width(_latin1(c))] + [
+            pdf.get_string_width(_latin1(r.get(c, ""))) for r in rows[:500]
+        ])
+        wanted.append(min(max(longest + 3, 12), 60))
+    scale = total_width / sum(wanted)
+    return [w * scale for w in wanted]
+
+
+def render_pdf(title, columns, rows) -> bytes:
     from fpdf import FPDF
 
     pdf = FPDF(orientation="L")
+    pdf.set_auto_page_break(auto=True, margin=10)
     pdf.add_page()
     pdf.set_font("Helvetica", "B", 14)
     pdf.cell(0, 10, _latin1(title), new_x="LMARGIN", new_y="NEXT")
-    pdf.set_font("Helvetica", "B", 7)
-    col_w = (pdf.w - 20) / len(columns)
-    for c in columns:
-        pdf.cell(col_w, 6, _latin1(c)[:20], border=1)
-    pdf.ln()
-    pdf.set_font("Helvetica", "", 7)
-    for r in rows:
+    pdf.set_font("Helvetica", "", 6)
+    widths = _column_widths(pdf, columns, rows, pdf.w - pdf.l_margin - pdf.r_margin)
+    # table() wraps cell text over as many lines as it needs, breaking inside a
+    # long unspaced identifier such as a txId, and repeats the header per page.
+    with pdf.table(col_widths=tuple(widths), line_height=3.5, text_align="LEFT",
+                   first_row_as_headings=True) as table:
+        header = table.row()
         for c in columns:
-            pdf.cell(col_w, 5, _latin1(r.get(c, ""))[:20], border=1)
-        pdf.ln()
-    out = pdf.output()  # fpdf2 returns a bytearray
-    data = bytes(out)
+            header.cell(_latin1(c))
+        for r in rows:
+            row = table.row()
+            for c in columns:
+                row.cell(_latin1(r.get(c, "")))
+    return bytes(pdf.output())  # fpdf2 returns a bytearray
+
+
+def _pdf_response(title, columns, rows, filename):
     return Response(
-        content=data,
+        content=render_pdf(title, columns, rows),
         media_type="application/pdf",
         headers={"Content-Disposition": f'attachment; filename="{filename}"'},
     )
@@ -368,14 +390,15 @@ def _pdf_response(title, columns, rows, filename):
 @router.get("/export/transactions")
 async def export_transactions(
     format: str = Query("csv", pattern="^(csv|pdf)$"),
-    start_date: datetime = Query(None, description="Include trades from this date (ISO 8601)"),
-    end_date: datetime = Query(None, description="Include trades up to this date (ISO 8601)"),
+    start_date: datetime = Query(None, description="Include trades from this date (ISO 8601, UTC if no offset)"),
+    end_date: datetime = Query(None, description="Include trades up to and including this date (ISO 8601)"),
     current_user: User = Depends(get_current_active_user),
     db: Session = Depends(get_db),
 ):
     """Download the user's trade history as CSV or PDF, optionally date-bounded."""
-    rows = list(_trade_rows(db, current_user.id, start_date, end_date))
-    fname = f"vaultx_transactions_{datetime.utcnow():%Y%m%d}.{format}"
+    start, end = resolve_range(start_date, end_date)
+    rows = list(_trade_rows(db, current_user.id, start, end))
+    fname = f"vaultx_transactions_{datetime.now(timezone.utc):%Y%m%d}.{format}"
     if format == "csv":
         return _csv_response(TRADE_COLUMNS, rows, fname)
     return _pdf_response("VaultX Transactions", TRADE_COLUMNS, rows, fname)
