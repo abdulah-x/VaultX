@@ -83,10 +83,44 @@ class RedisStreamsClient:
             if "BUSYGROUP" not in str(e):
                 raise
 
-    async def publish_tick(self, payload: dict, stream: str = PRICE_TICKS_STREAM) -> None:
-        """Producer side: push one price tick onto the stream."""
+    async def publish_tick(
+        self, payload: dict, stream: str = PRICE_TICKS_STREAM, maxlen: int = PRICE_TICKS_MAXLEN
+    ) -> None:
+        """Producer side: push one price tick onto the stream, trimming it to ~maxlen."""
         client = await self.get_client()
-        await client.xadd(stream, {"data": json.dumps(payload)})
+        await client.xadd(stream, {"data": json.dumps(payload)}, maxlen=maxlen, approximate=True)
+
+    async def heartbeat(self, name: str) -> None:
+        """Refresh this process's liveness key. Call it from the main loop only
+        after real progress; calls are throttled, so once per iteration is fine."""
+        now = time.monotonic()
+        if now - self._last_heartbeat.get(name, float("-inf")) < HEARTBEAT_MIN_INTERVAL_SECONDS:
+            return
+        client = await self.get_client()
+        await client.set(f"{HEARTBEAT_KEY_PREFIX}{name}", int(time.time()), ex=HEARTBEAT_TTL_SECONDS)
+        self._last_heartbeat[name] = now
+
+    async def _decode_entries(self, messages, stream: str, group: Optional[str]) -> list[tuple[str, dict]]:
+        """Decode stream entries one by one. An entry that cannot be decoded is
+        logged and skipped - and acked when read through a group, since it would
+        otherwise be redelivered forever and block every batch it lands in."""
+        entries = []
+        undecodable = []
+        for message_id, fields in messages:
+            if not fields:
+                continue  # deleted/trimmed from the stream since it was claimed
+            try:
+                payload = json.loads(fields["data"])
+                if not isinstance(payload, dict):
+                    raise ValueError("payload is not a JSON object")
+            except (KeyError, TypeError, ValueError) as e:
+                logger.warning("Skipping undecodable entry %s on %s: %s", message_id, stream, e)
+                undecodable.append(message_id)
+                continue
+            entries.append((message_id, payload))
+        if undecodable and group is not None:
+            await self.ack(undecodable, stream=stream, group=group)
+        return entries
 
     async def read_batch(
         self,
