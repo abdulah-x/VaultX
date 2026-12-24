@@ -322,76 +322,70 @@ async def get_pnl_history(
 ):
     """
     Get historical P&L performance over time
-    
+
     Returns daily P&L snapshots for the specified period
     """
-    try:
-        end_date = datetime.utcnow().date()
-        start_date = end_date - timedelta(days=days)
-        
-        # Get all trades in the period for realized P&L
-        trades = db.query(Trade).filter(
-            Trade.user_id == current_user.id,
-            Trade.executed_at >= start_date,
-            Trade.realized_pnl_usd.isnot(None)
-        ).order_by(Trade.executed_at).all()
-        
-        # Group trades by date first (no running total here -- that has to
-        # track the day-by-day loop below, not this per-trade one).
-        daily_realized_pnl = {}
-        for trade in trades:
-            trade_date = trade.executed_at.date()
-            daily_realized_pnl.setdefault(trade_date, Decimal('0'))
-            daily_realized_pnl[trade_date] += trade.realized_pnl_usd
+    end_date = datetime.utcnow().date()
+    start_date = end_date - timedelta(days=days)
 
-        # Generate daily history. cumulative_realized accumulates as this loop
-        # walks forward day by day -- it used to be summed once over *all*
-        # trades before the loop even started, then only ever shown on a day
-        # that itself had trades, reported as 0 on every quiet day in between
-        # instead of carrying the running total forward. A $100 gain on day 1
-        # followed by nine quiet days showed cumulative 100,0,0,0,0,0,0,0,0,
-        # not 100,100,...,100 -- defeating the entire point of a cumulative
-        # P&L chart.
-        history = []
-        current_date = start_date
-        cumulative_realized = Decimal('0')
+    all_trades = load_trades(db, current_user.id)
+    all_time = realized_totals(all_trades)
 
-        while current_date <= end_date:
-            daily_realized = daily_realized_pnl.get(current_date, Decimal('0'))
-            cumulative_realized += daily_realized
+    # Group trades by date first (no running total here -- that has to
+    # track the day-by-day loop below, not this per-trade one).
+    daily_realized_pnl: Dict[Any, Decimal] = {}
+    unknown_in_period = 0
+    for trade in all_trades:
+        trade_date = trade.executed_at.date()
+        if trade_date < start_date:
+            continue
+        if trade.realized_pnl_usd is None:
+            if trade.side == "SELL":
+                unknown_in_period += 1
+            continue
+        daily_realized_pnl[trade_date] = daily_realized_pnl.get(trade_date, ZERO) + trade.realized_pnl_usd
 
-            history.append({
-                "date": current_date.isoformat(),
-                "daily_realized_pnl": float(daily_realized),
-                "cumulative_realized_pnl": float(cumulative_realized)
-            })
+    # cumulative_realized carries the running total forward across quiet days.
+    history = []
+    current_date = start_date
+    cumulative_realized = ZERO
 
-            current_date += timedelta(days=1)
-        
-        # Calculate period statistics
-        total_realized = sum(daily_realized_pnl.values())
-        trading_days = len([day for day in daily_realized_pnl.values() if day != 0])
-        
-        return {
-            "success": True,
-            "user_id": current_user.id,
-            "period": {
-                "start_date": start_date.isoformat(),
-                "end_date": end_date.isoformat(),
-                "days": days
-            },
-            "statistics": {
-                "total_realized_pnl": float(total_realized),
-                "trading_days": trading_days,
-                "average_daily_pnl": float(total_realized / max(trading_days, 1)),
-                "best_day": float(max(daily_realized_pnl.values())) if daily_realized_pnl else 0,
-                "worst_day": float(min(daily_realized_pnl.values())) if daily_realized_pnl else 0
-            },
-            "history": history
-        }
-        
-    except Exception as e:
-        raise DatabaseError(f"Error fetching P&L history: {str(e)}")
+    while current_date <= end_date:
+        daily_realized = daily_realized_pnl.get(current_date, ZERO)
+        cumulative_realized += daily_realized
+
+        history.append({
+            "date": current_date.isoformat(),
+            "daily_realized_pnl": daily_realized,
+            "cumulative_realized_pnl": cumulative_realized
+        })
+
+        current_date += timedelta(days=1)
+
+    # Calculate period statistics
+    total_realized = sum(daily_realized_pnl.values(), ZERO)
+    trading_days = len([day for day in daily_realized_pnl.values() if day != 0])
+
+    return _stringify_decimals({
+        "success": True,
+        "user_id": current_user.id,
+        "period": {
+            "start_date": start_date.isoformat(),
+            "end_date": end_date.isoformat(),
+            "days": days
+        },
+        "statistics": {
+            "total_realized_pnl": total_realized,
+            "all_time_realized_pnl": all_time.total,
+            "unknown_realized_trades": unknown_in_period,
+            "trading_days": trading_days,
+            "average_daily_pnl": total_realized / max(trading_days, 1),
+            "best_day": max(daily_realized_pnl.values()) if daily_realized_pnl else ZERO,
+            "worst_day": min(daily_realized_pnl.values()) if daily_realized_pnl else ZERO
+        },
+        "history": history
+    })
+
 
 @router.get("/pnl/unrealized", response_model=Dict[str, Any])
 async def get_unrealized_pnl(
@@ -400,95 +394,51 @@ async def get_unrealized_pnl(
 ):
     """
     Get unrealized P&L from current holdings
-    
+
     This shows potential profits/losses from current positions
-    based on current market prices vs cost basis
+    based on current market prices vs cost basis. A holding without a price has
+    null value and P&L and is left out of the totals (see `unpriced_assets`).
     """
-    try:
-        # Get current holdings with unrealized P&L
-        holdings_query = (
-            db.query(Holding, Asset, CurrentPrice)
-            .join(Asset, Holding.asset_id == Asset.id)
-            .outerjoin(CurrentPrice, Asset.id == CurrentPrice.asset_id)
-            .filter(Holding.user_id == current_user.id)
-            .filter(Holding.total_quantity > 0)
-        )
-        
-        holdings_data = holdings_query.all()
-        
-        if not holdings_data:
-            return {
-                "success": True,
-                "user_id": current_user.id,
-                "message": "No current holdings with unrealized P&L",
-                "summary": {
-                    "total_unrealized_pnl_usd": 0,
-                    "total_current_value_usd": 0,
-                    "total_cost_basis_usd": 0,
-                    "total_unrealized_pnl_percentage": 0,
-                    "holdings_count": 0
-                },
-                "holdings": []
-            }
-        
-        # Calculate unrealized P&L for each holding
-        total_unrealized = Decimal('0')
-        total_current_value = Decimal('0')
-        total_cost_basis = Decimal('0')
-        holdings_list = []
-        
-        for holding, asset, current_price in holdings_data:
-            # Current market value
-            price_usd = current_price.price_usd if current_price else Decimal('0')
-            current_value = holding.total_quantity * price_usd if price_usd > 0 else Decimal('0')
-            cost_basis = holding.total_cost_usd
-            
-            # Unrealized P&L calculation
-            unrealized_pnl = current_value - cost_basis if current_value > 0 else Decimal('0')
-            unrealized_pnl_pct = (unrealized_pnl / cost_basis * 100) if cost_basis > 0 else Decimal('0')
-            
-            holdings_list.append({
-                "asset_symbol": asset.symbol,
-                "asset_name": asset.name,
-                "quantity": float(holding.total_quantity),
-                "cost_basis_usd": float(cost_basis),
-                "current_price_usd": float(price_usd) if price_usd else None,
-                "current_value_usd": float(current_value) if current_value else None,
-                "unrealized_pnl_usd": float(unrealized_pnl),
-                "unrealized_pnl_percentage": float(unrealized_pnl_pct),
-                "is_profitable": float(unrealized_pnl) > 0
-            })
-            
-            total_unrealized += unrealized_pnl
-            total_current_value += current_value
-            total_cost_basis += cost_basis
-        
-        # Overall unrealized P&L percentage
-        total_unrealized_pct = (total_unrealized / total_cost_basis * 100) if total_cost_basis > 0 else Decimal('0')
-        
-        # Count profitable vs losing positions
-        profitable_holdings = [h for h in holdings_list if h["is_profitable"]]
-        losing_holdings = [h for h in holdings_list if not h["is_profitable"]]
-        
-        return {
-            "success": True,
-            "user_id": current_user.id,
-            "timestamp": datetime.utcnow().isoformat(),
-            "summary": {
-                "total_unrealized_pnl_usd": float(total_unrealized),
-                "total_current_value_usd": float(total_current_value),
-                "total_cost_basis_usd": float(total_cost_basis),
-                "total_unrealized_pnl_percentage": float(total_unrealized_pct),
-                "holdings_count": len(holdings_list),
-                "profitable_holdings": len(profitable_holdings),
-                "losing_holdings": len(losing_holdings),
-                "win_rate": (len(profitable_holdings) / len(holdings_list) * 100) if holdings_list else 0
-            },
-            "holdings": holdings_list
+    account = load_account_pnl(db, current_user.id)
+    totals = account.totals
+
+    holdings_list = [
+        {
+            "asset_symbol": p.symbol,
+            "asset_name": p.name,
+            "quantity": p.quantity,
+            "cost_basis_usd": p.cost_basis,
+            "current_price_usd": p.price,
+            "price_available": p.price_available,
+            "current_value_usd": p.value,
+            "unrealized_pnl_usd": p.unrealized,
+            "unrealized_pnl_percentage": p.unrealized_pct,
+            "is_profitable": p.unrealized > 0 if p.unrealized is not None else None,
         }
-        
-    except Exception as e:
-        raise DatabaseError(f"Error fetching unrealized P&L: {str(e)}")
+        for p in account.positions
+    ]
+    priced = totals.asset_count - len(totals.unpriced_assets)
+
+    return _stringify_decimals({
+        "success": True,
+        "user_id": current_user.id,
+        "timestamp": datetime.utcnow().isoformat(),
+        "message": None if holdings_list else "No current holdings with unrealized P&L",
+        "summary": {
+            "total_unrealized_pnl_usd": totals.unrealized,
+            "total_current_value_usd": totals.total_value,
+            "total_cost_basis_usd": totals.cost_basis,
+            "total_unrealized_pnl_percentage": totals.unrealized_pct,
+            "holdings_count": totals.asset_count,
+            "profitable_holdings": totals.profitable,
+            "losing_holdings": totals.losing,
+            "win_rate": percent(Decimal(totals.profitable), Decimal(priced)),
+            "unpriced_assets": totals.unpriced_assets,
+            "unpriced_cost_basis": totals.unpriced_cost_basis,
+        },
+        "holdings": holdings_list
+    })
+
 
 @router.get("/pnl/{symbol}", response_model=Dict[str, Any])
 async def get_asset_pnl(
@@ -498,182 +448,63 @@ async def get_asset_pnl(
 ):
     """
     Get detailed P&L analysis for a specific asset
-    """
-    try:
-        # Get asset info
-        asset = db.query(Asset).filter(Asset.symbol == symbol.upper()).first()
-        if not asset:
-            raise NotFoundError(f"Asset {symbol} not found")
-        
-        # Get holding
-        holding = db.query(Holding).filter(
-            Holding.user_id == current_user.id,
-            Holding.asset_id == asset.id
-        ).first()
-        
-        if not holding:
-            return {
-                "success": True,
-                "symbol": symbol.upper(),
-                "user_id": current_user.id,
-                "message": "No holdings found for this asset",
-                "pnl": {
-                    "quantity": 0,
-                    "total_cost": 0,
-                    "current_value": 0,
-                    "unrealized_pnl": 0,
-                    "realized_pnl": 0,
-                    "total_pnl": 0
-                }
-            }
-        
-        # Get current price
-        current_price_obj = db.query(CurrentPrice).filter(CurrentPrice.asset_id == asset.id).first()
-        current_price = Decimal(str(current_price_obj.price_usd)) if current_price_obj else Decimal('0')
-        
-        # Get all trades for this asset (match on the base asset, not a symbol
-        # prefix, so "BTC" doesn't also pull in BTCUP/BTCDOWN pairs).
-        trades = db.query(Trade).filter(
-            Trade.user_id == current_user.id,
-            Trade.base_asset_id == asset.id
-        ).order_by(Trade.executed_at).all()
-        
-        # Calculate detailed P&L
-        quantity = holding.total_quantity
-        avg_buy_price = holding.average_cost_usd
-        total_cost = holding.total_cost_usd
-        current_value = quantity * current_price
-        unrealized_pnl = current_value - total_cost
-        
-        # Realized P&L from trades
-        realized_pnl = sum(trade.realized_pnl_usd for trade in trades if trade.realized_pnl_usd)
-        realized_pnl = Decimal(str(realized_pnl)) if realized_pnl else Decimal('0')
-        
-        total_pnl = unrealized_pnl + realized_pnl
-        
-        # Trade breakdown
-        buy_trades = [t for t in trades if t.side == 'BUY']
-        sell_trades = [t for t in trades if t.side == 'SELL']
-        
-        total_bought = sum(t.quantity for t in buy_trades)
-        total_sold = sum(t.quantity for t in sell_trades)
-        total_buy_cost = sum(t.quote_quantity for t in buy_trades)
-        total_sell_revenue = sum(t.quote_quantity for t in sell_trades)
-        
-        return {
-            "success": True,
-            "symbol": symbol.upper(),
-            "user_id": current_user.id,
-            "timestamp": datetime.utcnow().isoformat(),
-            "current_holding": {
-                "quantity": float(quantity),
-                "average_price": float(avg_buy_price),
-                "current_price": float(current_price),
-                "total_cost": float(total_cost),
-                "current_value": float(current_value)
-            },
-            "pnl": {
-                "unrealized_pnl": float(unrealized_pnl),
-                "unrealized_pnl_percentage": float((unrealized_pnl / total_cost * 100) if total_cost > 0 else 0),
-                "realized_pnl": float(realized_pnl),
-                "total_pnl": float(total_pnl),
-                "total_pnl_percentage": float((total_pnl / total_cost * 100) if total_cost > 0 else 0)
-            },
-            "trading_summary": {
-                "total_trades": len(trades),
-                "buy_trades": len(buy_trades),
-                "sell_trades": len(sell_trades),
-                "total_bought": float(total_bought),
-                "total_sold": float(total_sold),
-                "total_buy_cost": float(total_buy_cost),
-                "total_sell_revenue": float(total_sell_revenue),
-                "net_position": float(total_bought - total_sold)
-            }
-        }
-        
-    except (DatabaseError, NotFoundError):
-        raise
-    except Exception as e:
-        raise DatabaseError(f"Error calculating P&L for {symbol}: {str(e)}")
 
-@router.get("/pnl/realized-summary", response_model=Dict[str, Any])
-async def get_realized_pnl_summary(
-    current_user: User = Depends(get_current_active_user),
-    days: int = Query(30, ge=1, le=365, description="Number of days to analyze"),
-    db = Depends(get_db)
-):
+    `symbol` may be the asset (BTC) or any of its trading pairs (BTCUSDT); the
+    analysis always covers every pair of that asset.
     """
-    Get realized P&L from completed trades
-    """
-    try:
-        end_date = datetime.utcnow()
-        start_date = end_date - timedelta(days=days)
-        
-        # Get trades with realized P&L
-        trades = db.query(Trade).filter(
-            Trade.user_id == current_user.id,
-            Trade.executed_at >= start_date,
-            Trade.executed_at <= end_date,
-            Trade.realized_pnl_usd.isnot(None)
-        ).order_by(Trade.executed_at.desc()).all()
-        
-        if not trades:
-            return {
-                "success": True,
-                "user_id": current_user.id,
-                "period_days": days,
-                "summary": {
-                    "total_realized_pnl": 0,
-                    "profitable_trades": 0,
-                    "losing_trades": 0,
-                    "win_rate": 0,
-                    "average_profit": 0,
-                    "average_loss": 0
-                },
-                "trades": []
-            }
-        
-        # Calculate statistics
-        total_realized = sum(trade.realized_pnl_usd for trade in trades)
-        profitable_trades = [t for t in trades if t.realized_pnl_usd > 0]
-        losing_trades = [t for t in trades if t.realized_pnl_usd < 0]
-        
-        win_rate = len(profitable_trades) / len(trades) * 100 if trades else 0
-        avg_profit = sum(t.realized_pnl_usd for t in profitable_trades) / len(profitable_trades) if profitable_trades else 0
-        avg_loss = sum(t.realized_pnl_usd for t in losing_trades) / len(losing_trades) if losing_trades else 0
-        
-        # Format trades
-        trades_list = []
-        for trade in trades:
-            trades_list.append({
-                "id": trade.id,
-                "symbol": trade.symbol,
-                "side": trade.side,
-                "quantity": float(trade.quantity),
-                "price": float(trade.price),
-                "realized_pnl": float(trade.realized_pnl_usd),
-                "realized_pnl_percentage": float(trade.realized_pnl_percentage) if trade.realized_pnl_percentage else None,
-                "executed_at": trade.executed_at.isoformat()
-            })
-        
-        return {
-            "success": True,
-            "user_id": current_user.id,
-            "period_days": days,
-            "period_start": start_date.isoformat(),
-            "period_end": end_date.isoformat(),
-            "summary": {
-                "total_realized_pnl": float(total_realized),
-                "total_trades": len(trades),
-                "profitable_trades": len(profitable_trades),
-                "losing_trades": len(losing_trades),
-                "win_rate": round(win_rate, 2),
-                "average_profit": float(avg_profit),
-                "average_loss": float(avg_loss),
-                "profit_loss_ratio": abs(avg_profit / avg_loss) if avg_loss != 0 else 0
-            },
-            "trades": trades_list
+    resolved = resolve_symbol(db, symbol, required=True)
+    account = load_account_pnl(db, current_user.id, include_zero=True, asset_id=resolved.asset.id)
+    position = account.positions[0] if account.positions else None
+    trades = account.trades
+
+    realized = account.realized.total
+    unrealized = position.unrealized if position else ZERO
+    total_pnl = unrealized + realized if unrealized is not None else None
+    cost_basis = position.cost_basis if position else ZERO
+    invested = account.asset_invested(position) if position else account.capital.total
+
+    # Trade breakdown
+    buy_trades = [t for t in trades if t.side == 'BUY']
+    sell_trades = [t for t in trades if t.side == 'SELL']
+    total_bought = sum((t.quantity for t in buy_trades), ZERO)
+    total_sold = sum((t.quantity for t in sell_trades), ZERO)
+    buy_cost = usd_volume(buy_trades, account.converter)
+    sell_revenue = usd_volume(sell_trades, account.converter)
+
+    return _stringify_decimals({
+        "success": True,
+        "symbol": resolved.base,
+        "user_id": current_user.id,
+        "timestamp": datetime.utcnow().isoformat(),
+        "message": None if position else "No holdings found for this asset",
+        "current_holding": {
+            "quantity": position.quantity if position else ZERO,
+            "average_price": position.average_cost if position else ZERO,
+            "current_price": position.price if position else None,
+            "price_available": position.price_available if position else False,
+            "total_cost": cost_basis,
+            "current_value": position.value if position else ZERO,
+        },
+        "pnl": {
+            "unrealized_pnl": unrealized,
+            "unrealized_pnl_percentage": position.unrealized_pct if position else percent(ZERO, ZERO),
+            "realized_pnl": realized,
+            "total_pnl": total_pnl,
+            "total_pnl_percentage": percent(total_pnl, invested) if total_pnl is not None else None,
+            "total_invested_capital": invested,
+            "unknown_realized_trades": account.realized.unknown_realized_trades,
+        },
+        "trading_summary": {
+            "total_trades": len(trades),
+            "buy_trades": len(buy_trades),
+            "sell_trades": len(sell_trades),
+            "total_bought": total_bought,
+            "total_sold": total_sold,
+            "total_buy_cost": buy_cost.total_usd,
+            "total_sell_revenue": sell_revenue.total_usd,
+            "non_usd_trades_excluded": (
+                buy_cost.non_usd_trades_excluded + sell_revenue.non_usd_trades_excluded
+            ),
+            "net_position": total_bought - total_sold,
         }
-        
-    except Exception as e:
-        raise DatabaseError(f"Error fetching realized P&L: {str(e)}")
+    })
