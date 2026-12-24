@@ -127,7 +127,7 @@ async def get_current_active_user(
     they'd have no way to reach the verification screen at all.
     """
     if not current_user.is_active:
-        raise AuthorizationError("User account is disabled")
+        raise AuthorizationError(ACCOUNT_DISABLED_MESSAGE)
     if not current_user.is_verified:
         raise AuthorizationError(
             "Email address not verified. Check your inbox for the verification code."
@@ -165,7 +165,8 @@ async def require_admin(
     locked down until an operator explicitly opts specific accounts in.
     """
     admins = settings.admin_email_list
-    if not current_user.email or current_user.email.lower() not in admins:
+    email = (current_user.email or "").strip().lower()
+    if not email or email not in admins or is_guest_user(current_user):
         raise AuthorizationError("Administrator privileges required")
     return current_user
 
@@ -182,8 +183,27 @@ async def get_optional_current_user(
     
     try:
         return await get_current_user(credentials, db)
-    except:
+    except Exception:
         return None
+
+
+def enforce_rate_limit(
+    scope: str,
+    identifier,
+    limit: int,
+    window_seconds: int,
+    message: str = "Too many requests. Please try again later.",
+) -> None:
+    """Count one request against a per-key limit; raise RateLimitError (429) once over it.
+
+    `scope` names the limit ("advisor", "login", ...), `identifier` is whatever
+    it is counted per (a user id, a validated client IP). At most `limit` calls
+    are allowed per `window_seconds` for each (scope, identifier) pair; the
+    window is fixed from the first call. The error carries Retry-After.
+    """
+    retry_after = redis_client.hit_rate_limit(f"{scope}:{identifier}", limit, window_seconds)
+    if retry_after:
+        raise RateLimitError(message, retry_after=retry_after)
 
 def require_user_access(resource_user_id: int):
     """
