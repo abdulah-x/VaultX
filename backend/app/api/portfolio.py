@@ -111,96 +111,17 @@ async def get_portfolio_summary(
 ):
     """
     Get portfolio summary with all holdings
-    
+
     Returns:
     - Total portfolio value
     - Individual asset holdings
     - P&L calculations
     - Portfolio allocation percentages
+
+    Totals cover priced holdings only: `total_cost_usd` is their cost basis, and
+    the cost of holdings without a price is reported as `unpriced_cost_basis`.
     """
-    try:
-        # Get user holdings with asset and price information
-        holdings_query = (
-            db.query(Holding, Asset, CurrentPrice)
-            .join(Asset, Holding.asset_id == Asset.id)
-            .outerjoin(CurrentPrice, Asset.id == CurrentPrice.asset_id)
-            .filter(Holding.user_id == current_user.id)
-            .filter(Holding.total_quantity > 0)
-        )
-        
-        holdings_data = holdings_query.all()
-        
-        if not holdings_data:
-            return {
-                "message": "No holdings found for user",
-                "user_id": current_user.id,
-                "portfolio_summary": {
-                    "total_portfolio_value_usd": 0,
-                    "total_cost_usd": 0,
-                    "total_unrealized_pnl_usd": 0,
-                    "total_unrealized_pnl_percentage": 0,
-                    "asset_count": 0,
-                    "holdings": []
-                }
-            }
-        
-        # Calculate portfolio metrics
-        total_value = Decimal('0')
-        total_cost = Decimal('0')
-        holdings_list = []
-        
-        for holding, asset, current_price in holdings_data:
-            # Current price (use stored price or fetch live price)
-            price_usd = current_price.price_usd if current_price else Decimal('0')
-            current_value = holding.total_quantity * price_usd if price_usd > 0 else Decimal('0')
-            
-            # P&L calculations
-            unrealized_pnl = current_value - holding.total_cost_usd if current_value > 0 else Decimal('0')
-            unrealized_pnl_pct = (unrealized_pnl / holding.total_cost_usd * 100) if holding.total_cost_usd > 0 else Decimal('0')
-            
-            holdings_list.append({
-                "asset_symbol": asset.symbol,
-                "asset_name": asset.name,
-                "total_quantity": holding.total_quantity,
-                "available_quantity": holding.available_quantity,
-                "locked_quantity": holding.locked_quantity,
-                "average_cost_usd": holding.average_cost_usd,
-                "current_price_usd": price_usd if price_usd else None,
-                "current_value_usd": current_value if current_value else None,
-                "unrealized_pnl_usd": unrealized_pnl,
-                "unrealized_pnl_percentage": unrealized_pnl_pct,
-                "portfolio_percentage": Decimal('0')  # Will calculate after total
-            })
-
-            total_value += current_value
-            total_cost += holding.total_cost_usd
-
-        # Calculate portfolio percentages
-        for holding in holdings_list:
-            if total_value > 0 and holding["current_value_usd"]:
-                holding["portfolio_percentage"] = (holding["current_value_usd"] / total_value) * 100
-
-        # Overall P&L
-        total_pnl = total_value - total_cost
-        total_pnl_pct = (total_pnl / total_cost * 100) if total_cost > 0 else Decimal('0')
-
-        return stringify_decimals({
-            "success": True,
-            "user_id": current_user.id,
-            "timestamp": datetime.utcnow().isoformat(),
-            "portfolio_summary": {
-                "total_portfolio_value_usd": total_value,
-                "total_cost_usd": total_cost,
-                "total_unrealized_pnl_usd": total_pnl,
-                "total_unrealized_pnl_percentage": total_pnl_pct,
-                "asset_count": len(holdings_list),
-                "last_updated": datetime.utcnow().isoformat(),
-                "holdings": holdings_list
-            }
-        })
-
-    except Exception as e:
-        raise DatabaseError(f"Error fetching portfolio: {str(e)}")
+    return stringify_decimals(_build_portfolio(db, current_user.id))
 
 @router.get("/overview", response_model=Dict[str, Any])
 async def get_portfolio_overview(
@@ -209,44 +130,24 @@ async def get_portfolio_overview(
 ):
     """
     Get condensed portfolio overview (just totals, no individual holdings)
-    """
-    try:
-        # Query portfolio totals
-        holdings = db.query(Holding).filter(
-            Holding.user_id == current_user.id,
-            Holding.total_quantity > 0
-        ).all()
-        
-        if not holdings:
-            return {
-                "user_id": current_user.id,
-                "total_value_usd": 0,
-                "total_cost_usd": 0,
-                "total_pnl_usd": 0,
-                "total_pnl_percentage": 0,
-                "asset_count": 0
-            }
-        
-        total_value = sum(h.current_value_usd or Decimal('0') for h in holdings)
-        total_cost = sum(h.total_cost_usd for h in holdings)
-        total_pnl = total_value - total_cost
-        total_pnl_pct = (total_pnl / total_cost * 100) if total_cost > 0 else Decimal('0')
 
-        return stringify_decimals({
-            "success": True,
-            "user_id": current_user.id,
-            "timestamp": datetime.utcnow().isoformat(),
-            "summary": {
-                "total_value_usd": total_value,
-                "total_cost_usd": total_cost,
-                "total_pnl_usd": total_pnl,
-                "total_pnl_percentage": total_pnl_pct,
-                "asset_count": len(holdings)
-            }
-        })
-        
-    except Exception as e:
-        raise DatabaseError(f"Error fetching portfolio summary: {str(e)}")
+    `total_pnl_usd` is the unrealized P&L of current holdings.
+    """
+    totals = summarize_positions(load_positions(db, current_user.id))
+
+    return stringify_decimals({
+        "success": True,
+        "user_id": current_user.id,
+        "timestamp": datetime.utcnow().isoformat(),
+        "summary": {
+            "total_value_usd": totals.total_value,
+            "total_cost_usd": totals.cost_basis,
+            "total_pnl_usd": totals.unrealized,
+            "total_pnl_percentage": totals.unrealized_pct,
+            "asset_count": totals.asset_count,
+            **unpriced_fields(totals),
+        }
+    })
 
 @router.get("/portfolio/summary", response_model=Dict[str, Any])
 async def get_portfolio_summary_alias(
@@ -257,7 +158,7 @@ async def get_portfolio_summary_alias(
     Portfolio summary (alias to main portfolio endpoint)
     Returns the same data as /api/portfolio
     """
-    return await get_portfolio_summary(current_user, db)
+    return stringify_decimals(_build_portfolio(db, current_user.id))
 
 @router.get("/portfolio/holdings", response_model=Dict[str, Any])
 async def get_portfolio_holdings(
@@ -267,23 +168,16 @@ async def get_portfolio_holdings(
     """
     Get just the holdings data from portfolio
     """
-    try:
-        # Get full portfolio data
-        portfolio_data = await get_portfolio_summary(current_user, db)
-        
-        # Extract just the holdings
-        holdings = portfolio_data.get("portfolio_summary", {}).get("holdings", [])
-        
-        return {
-            "success": True,
-            "user_id": current_user.id,
-            "timestamp": datetime.utcnow().isoformat(),
-            "holdings": holdings,
-            "total_holdings": len(holdings)
-        }
-        
-    except Exception as e:
-        raise DatabaseError(f"Error fetching portfolio holdings: {str(e)}")
+    portfolio = _build_portfolio(db, current_user.id)
+    holdings = portfolio["portfolio_summary"]["holdings"]
+
+    return stringify_decimals({
+        "success": True,
+        "user_id": current_user.id,
+        "timestamp": portfolio["timestamp"],
+        "holdings": holdings,
+        "total_holdings": len(holdings)
+    })
 
 @router.get("/portfolio/performance", response_model=Dict[str, Any])
 async def get_portfolio_performance(
@@ -293,35 +187,37 @@ async def get_portfolio_performance(
     """
     Get portfolio performance metrics
     """
-    try:
-        # Get full portfolio data
-        portfolio_data = await get_portfolio_summary(current_user, db)
-        portfolio_summary = portfolio_data.get("portfolio_summary", {})
-        # total_unrealized_pnl_usd comes back as a string (stringify_decimals
-        # applied in get_portfolio_summary) - parse for the numeric comparison.
-        unrealized_pnl = Decimal(str(portfolio_summary.get("total_unrealized_pnl_usd", 0) or 0))
+    portfolio = _build_portfolio(db, current_user.id)
+    summary = portfolio["portfolio_summary"]
+    unrealized_pnl = summary["total_unrealized_pnl_usd"]
 
-        # Extract performance metrics
-        return {
-            "success": True,
-            "user_id": current_user.id,
-            "timestamp": datetime.utcnow().isoformat(),
-            "performance": {
-                "total_portfolio_value_usd": portfolio_summary.get("total_portfolio_value_usd", 0),
-                "total_cost_usd": portfolio_summary.get("total_cost_usd", 0),
-                "total_unrealized_pnl_usd": portfolio_summary.get("total_unrealized_pnl_usd", 0),
-                "total_unrealized_pnl_percentage": portfolio_summary.get("total_unrealized_pnl_percentage", 0),
-                "asset_count": portfolio_summary.get("asset_count", 0),
-                "performance_summary": {
-                    "is_profitable": unrealized_pnl > 0,
-                    "performance_grade": "Positive" if unrealized_pnl > 0 else "Negative",
-                    "last_updated": portfolio_summary.get("last_updated")
-                }
+    if unrealized_pnl > 0:
+        grade = "Positive"
+    elif unrealized_pnl < 0:
+        grade = "Negative"
+    else:
+        # Break-even, or nothing that can be valued.
+        grade = "Neutral"
+
+    return stringify_decimals({
+        "success": True,
+        "user_id": current_user.id,
+        "timestamp": portfolio["timestamp"],
+        "performance": {
+            "total_portfolio_value_usd": summary["total_portfolio_value_usd"],
+            "total_cost_usd": summary["total_cost_usd"],
+            "total_unrealized_pnl_usd": unrealized_pnl,
+            "total_unrealized_pnl_percentage": summary["total_unrealized_pnl_percentage"],
+            "asset_count": summary["asset_count"],
+            "unpriced_assets": summary["unpriced_assets"],
+            "unpriced_cost_basis": summary["unpriced_cost_basis"],
+            "performance_summary": {
+                "is_profitable": unrealized_pnl > 0,
+                "performance_grade": grade,
+                "last_updated": summary["last_updated"]
             }
         }
-        
-    except Exception as e:
-        raise DatabaseError(f"Error fetching portfolio performance: {str(e)}")
+    })
 
 @router.get("/portfolio/kpis", response_model=Dict[str, Any])
 async def get_portfolio_kpis(
