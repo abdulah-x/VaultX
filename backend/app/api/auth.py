@@ -391,31 +391,22 @@ async def login_user(
         # guest restriction (writes, the AI advisor) on the one account every
         # visitor shares. Reject exactly like a wrong password so the account
         # isn't distinguishable from any other via this endpoint.
-        if user.email.lower() == settings.demo_user_email.lower():
-            redis_client.register_failed_login(rate_key, LOGIN_ATTEMPT_WINDOW_SECONDS)
+        if user.email.lower() == settings.demo_user_email.strip().lower():
             log_audit_event(db, user.id, "login", "Login rejected for demo account via password auth",
                              ip_address=client_ip, user_agent=user_agent, success=False, error_message="demo_account_login_blocked")
             raise AuthenticationError("Invalid username/email or password")
 
-        # Successful auth clears the throttle for this IP/username pair.
-        redis_client.clear_failed_logins(rate_key)
+        redis_client.clear_rate_limit(rate_key)
 
-        # Create access token
         token_data = {"sub": str(user.id), "username": user.username}
         access_token = auth_manager.create_access_token(token_data)
 
-        # Create user session
-        auth_manager.create_user_session(
-            db, user.id, user_agent, client_ip
-        )
-
-        # Update last login
-        user.last_login = datetime.utcnow()
-        db.commit()
+        _record_session(db, user, user_agent, client_ip)
 
         log_audit_event(db, user.id, "login", f"User '{user.username}' logged in",
                          entity_type="user", entity_id=user.id, ip_address=client_ip, user_agent=user_agent)
 
+        _no_store(response)
         return TokenResponse(
             access_token=access_token,
             token_type="bearer",
@@ -428,10 +419,32 @@ async def login_user(
             }
         )
 
-    except AuthenticationError:
+    except APIError:
         raise
-    except Exception as e:
-        raise DatabaseError(f"Login failed: {str(e)}")
+    except Exception:
+        db.rollback()
+        logger.exception("Login failed unexpectedly (ip=%s)", client_ip)
+        raise DatabaseError("Login failed")
+
+def _logout(request: Request, current_user: User, current_token: str, db: Session, method: str) -> Dict[str, Any]:
+    try:
+        token_invalidated = _blacklist_presented_token(current_token)
+    except Exception:
+        logger.exception("Logout failed for user %s", current_user.id)
+        raise DatabaseError("Logout failed")
+
+    log_audit_event(db, current_user.id, "logout", f"User '{current_user.username}' logged out ({method})",
+                     entity_type="user", entity_id=current_user.id,
+                     ip_address=get_client_ip(request), user_agent=_user_agent(request),
+                     success=token_invalidated,
+                     error_message=None if token_invalidated else "blacklist_unavailable")
+
+    return {
+        "message": "Successfully logged out" if token_invalidated
+        else "Logged out (token blacklisting unavailable)",
+        "method": method,
+        "token_invalidated": token_invalidated,
+    }
 
 @router.get("/auth/logout")
 async def logout_user_get(
