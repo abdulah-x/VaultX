@@ -83,10 +83,15 @@ def main() -> None:
                 continue
 
             already = _existing_dates(db, asset_id)
+            now = datetime.now(timezone.utc)
             new_rows = []
             for k in klines:
                 # kline: [open_time, open, high, low, close, volume, close_time, ...]
                 close_time = datetime.fromtimestamp(k[6] / 1000, tz=timezone.utc)
+                # The last kline is today's still-open candle: its close_time
+                # is in the future and its "close" is just the latest trade.
+                if close_time > now:
+                    continue
                 if close_time.date() in already:
                     continue
                 new_rows.append(
