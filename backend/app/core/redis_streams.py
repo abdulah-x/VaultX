@@ -135,9 +135,37 @@ class RedisStreamsClient:
         response = await client.xreadgroup(group, consumer_name, {stream: ">"}, count=count, block=block_ms)
         entries = []
         for _stream_name, messages in response or []:
-            for message_id, fields in messages:
-                entries.append((message_id, json.loads(fields["data"])))
+            entries.extend(await self._decode_entries(messages, stream, group))
         return entries
+
+    async def latest_id(self, stream: str = PRICE_TICKS_STREAM) -> str:
+        """Id of the newest entry, to start `read_new` at "new messages only".
+
+        Resolved once up front rather than passing "$" to every XREAD: "$" is
+        re-evaluated per call, so entries added between two calls would be lost.
+        """
+        client = await self.get_client()
+        newest = await client.xrevrange(stream, count=1)
+        return newest[0][0] if newest else "0-0"
+
+    async def read_new(
+        self,
+        last_id: str,
+        count: int = 100,
+        block_ms: int = 1000,
+        stream: str = PRICE_TICKS_STREAM,
+    ) -> tuple[list[tuple[str, dict]], str]:
+        """Fan-out side: plain XREAD of everything after `last_id`, with no
+        consumer group, so every caller sees every entry. Returns the entries
+        and the id to pass to the next call."""
+        client = await self.get_client()
+        response = await client.xread({stream: last_id}, count=count, block=block_ms)
+        entries = []
+        for _stream_name, messages in response or []:
+            if messages:
+                last_id = messages[-1][0]
+            entries.extend(await self._decode_entries(messages, stream, None))
+        return entries, last_id
 
     async def ack(
         self, message_ids: list[str], stream: str = PRICE_TICKS_STREAM, group: str = PRICE_WRITER_GROUP
@@ -164,12 +192,7 @@ class RedisStreamsClient:
         _next_cursor, messages, _deleted = await client.xautoclaim(
             stream, group, consumer_name, min_idle_time=min_idle_ms, start_id="0", count=count
         )
-        entries = []
-        for message_id, fields in messages:
-            if not fields:
-                continue  # message was deleted/trimmed from the stream since it was claimed
-            entries.append((message_id, json.loads(fields["data"])))
-        return entries
+        return await self._decode_entries(messages, stream, group)
 
 
 redis_streams = RedisStreamsClient()
