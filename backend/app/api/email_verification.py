@@ -117,28 +117,26 @@ async def verify_email(
     """
     Verify email with OTP code
     """
+    client_ip = get_client_ip(http_request)
+
+    retry_after = redis_client.hit_rate_limit(
+        f"verify_email:{client_ip}", VERIFICATION_ATTEMPTS_PER_IP, VERIFICATION_ATTEMPT_WINDOW_SECONDS
+    )
+    if retry_after:
+        raise RateLimitError(
+            "Too many verification attempts. Please try again later.",
+            retry_after=retry_after,
+        )
+
     try:
-        # Check if user exists. A distinct "user not found" response here (vs.
-        # the generic invalid-code message below) would let an attacker
-        # enumerate registered emails by submitting a bogus code and reading
-        # the response - so an unknown email falls through to the same
-        # invalid-code path as a real user with a wrong OTP.
-        user = db.query(User).filter(User.email == request.email).first()
+        user = _find_user_by_email(db, request.email)
 
-        if user and user.is_verified:
-            return {
-                "message": "Email is already verified",
-                "verified": True
-            }
-
-        # Verify OTP. Message text must match verify_otp's own "no OTP found"
-        # wording exactly for the unknown-email case below - any difference
-        # in wording (not just a shared 422 status) is still an enumeration
-        # oracle an attacker can diff against.
-        is_valid, message = email_service.verify_otp(request.email, request.otp) if user else (False, "No OTP found or it has expired")
+        is_valid = False
+        if user and not user.is_verified:
+            is_valid, _ = email_service.verify_otp(user.email.lower(), request.otp)
 
         if not is_valid:
-            raise ValidationError(message)
+            raise ValidationError(INVALID_CODE_MESSAGE)
 
         # Mark user as verified
         user.is_verified = True
@@ -147,7 +145,7 @@ async def verify_email(
 
         log_audit_event(db, user.id, "email_verified", f"Email verified for '{user.username}'",
                          entity_type="user", entity_id=user.id,
-                         ip_address=http_request.client.host if http_request.client else "unknown",
+                         ip_address=client_ip,
                          user_agent=http_request.headers.get("user-agent", "unknown"))
 
         return {
@@ -155,10 +153,12 @@ async def verify_email(
             "verified": True
         }
 
-    except (ValidationError, NotFoundError):
+    except APIError:
         raise
-    except Exception as e:
-        raise ValidationError(f"Failed to verify email: {str(e)}")
+    except Exception:
+        db.rollback()
+        logger.exception("verify-email failed (ip=%s)", client_ip)
+        raise ValidationError(INVALID_CODE_MESSAGE)
 
 
 @router.post("/auth/resend-verification")
@@ -169,34 +169,47 @@ async def resend_verification(
     """
     Resend verification OTP to current user's email
     """
-    try:
-        if current_user.is_verified:
-            return {
-                "message": "Email is already verified",
-                "already_verified": True
-            }
-
-        if redis_client.incr_rate_counter(
-            f"resend_verification:{current_user.id}", VERIFICATION_SEND_WINDOW_SECONDS
-        ) > VERIFICATION_SEND_MAX_PER_WINDOW:
-            raise AuthenticationError("Too many verification emails requested. Please try again later.")
-
-        # Generate and store OTP
-        otp = email_service.generate_otp()
-        email_service.store_otp(current_user.email, otp)
-        
-        # Send OTP email
-        email_sent = email_service.send_otp_email(current_user.email, otp)
-        
-        if not email_sent:
-            raise ValidationError("Failed to send verification email")
-        
+    if current_user.is_verified:
         return {
-            "message": "Verification code sent to your email",
-            "email": current_user.email
+            "message": "Email is already verified",
+            "already_verified": True
         }
 
-    except (ValidationError, AuthenticationError):
-        raise
-    except Exception as e:
-        raise ValidationError(f"Failed to send verification email: {str(e)}")
+    email = current_user.email.lower()
+
+    cooldown = email_service.verification_cooldown_remaining(email)
+    if cooldown:
+        raise RateLimitError(
+            "A verification code was sent moments ago. Please wait before requesting another.",
+            retry_after=cooldown,
+        )
+
+    retry_after = redis_client.hit_rate_limit(
+        f"resend_verification:{current_user.id}",
+        VERIFICATION_SEND_MAX_PER_WINDOW, VERIFICATION_SEND_WINDOW_SECONDS,
+    )
+    if retry_after:
+        raise RateLimitError(
+            "Too many verification emails requested. Please try again later.",
+            retry_after=retry_after,
+        )
+
+    try:
+        email_sent = await run_in_threadpool(email_service.issue_verification_code, email)
+    except Exception:
+        logger.exception("resend-verification failed for user %s", current_user.id)
+        email_sent = False
+
+    if not email_sent:
+        remaining = email_service.verification_cooldown_remaining(email) or OTP_RESEND_COOLDOWN_SECONDS
+        # The caller is the signed-in owner of the address, so saying the send
+        # failed discloses nothing; 503 because the request itself was fine.
+        raise ServiceUnavailableError(
+            "The verification email could not be sent. Please try again in a minute.",
+            details={"retry_after": remaining},
+        )
+
+    return {
+        "message": "Verification code sent to your email",
+        "email": current_user.email
+    }
