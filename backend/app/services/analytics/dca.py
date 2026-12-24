@@ -20,6 +20,8 @@ from typing import Any, Dict, List, Optional
 
 import pandas as pd
 
+from core.decimal_utils import percent
+
 logger = logging.getLogger(__name__)
 
 # Contribution cadence, in days between buys.
@@ -40,9 +42,7 @@ def _to_decimal(value: Any) -> Decimal:
 
 
 def _percent(numerator: Decimal, denominator: Decimal) -> Decimal:
-    if denominator == 0:
-        return Decimal("0")
-    return (numerator / denominator) * Decimal("100")
+    return percent(numerator, denominator)
 
 
 def simulate_dca(
