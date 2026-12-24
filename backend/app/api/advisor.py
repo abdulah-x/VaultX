@@ -10,15 +10,21 @@ import logging
 
 from fastapi import APIRouter, Depends
 from pydantic import BaseModel, Field
+from starlette.concurrency import run_in_threadpool
 
 from core.dependencies import get_db, require_not_guest
-from core.errors import ExternalAPIError, ValidationError
+from core.errors import ExternalAPIError, RateLimitError, ValidationError
+from core.redis_client import redis_client
 from database import User
 from services.ai.client import gemini_client, DISCLAIMER
 from services.ai.context import build_portfolio_context
 
 router = APIRouter()
 logger = logging.getLogger(__name__)
+
+# Every answer is a paid Gemini call, so each user gets a fixed hourly budget.
+ADVISOR_MAX_PER_HOUR = 20
+ADVISOR_WINDOW_SECONDS = 3600
 
 
 class ChatRequest(BaseModel):
@@ -48,7 +54,19 @@ async def chat(
             "The portfolio advisor is not configured (missing GEMINI_API_KEY)."
         )
 
-    context, referenced_symbols = build_portfolio_context(db, current_user.id)
+    used = redis_client.incr_rate_counter(f"advisor:{current_user.id}", ADVISOR_WINDOW_SECONDS)
+    if used > ADVISOR_MAX_PER_HOUR:
+        raise RateLimitError(
+            f"You have reached the advisor limit of {ADVISOR_MAX_PER_HOUR} questions per hour. "
+            "Please try again later.",
+            # Fixed window: the budget is back at most one window from now.
+            retry_after=ADVISOR_WINDOW_SECONDS,
+        )
+
+    # Price-history aggregation and pandas work; keep it off the event loop.
+    context, referenced_symbols = await run_in_threadpool(
+        build_portfolio_context, db, current_user.id
+    )
 
     try:
         answer = await gemini_client.generate(context=context, question=question)
