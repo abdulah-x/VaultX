@@ -21,28 +21,55 @@ branch_labels = None
 depends_on = None
 
 
+def _has_column(name: str) -> bool:
+    columns = sa.inspect(op.get_bind()).get_columns('price_history')
+    return any(column['name'] == name for column in columns)
+
+
+def _has_constraint(name: str) -> bool:
+    return op.get_bind().execute(
+        sa.text(
+            "SELECT 1 FROM pg_constraint "
+            "WHERE conname = :name AND conrelid = to_regclass('price_history')"
+        ),
+        {'name': name},
+    ).first() is not None
+
+
 def upgrade() -> None:
+    # Every step checks the current shape first: a database built from the
+    # models (rather than by the previous revision) already has it.
+    op.execute("CREATE EXTENSION IF NOT EXISTS timescaledb")
+
     # Drop the old daily-snapshot columns (table has zero rows, safe to reshape).
     op.execute("DROP INDEX IF EXISTS ix_price_history_snapshot_date")
-    op.drop_column('price_history', 'snapshot_date')
-    op.drop_column('price_history', 'snapshot_type')
+    op.execute("ALTER TABLE price_history DROP COLUMN IF EXISTS snapshot_date")
+    op.execute("ALTER TABLE price_history DROP COLUMN IF EXISTS snapshot_type")
 
     # Add the real event-time column that the ingestion pipeline will write.
-    op.add_column(
-        'price_history',
-        sa.Column('timestamp', sa.DateTime(timezone=True), nullable=False, server_default=sa.func.now()),
-    )
-    op.alter_column('price_history', 'timestamp', server_default=None)
+    if not _has_column('timestamp'):
+        op.add_column(
+            'price_history',
+            sa.Column('timestamp', sa.DateTime(timezone=True), nullable=False, server_default=sa.func.now()),
+        )
+        op.alter_column('price_history', 'timestamp', server_default=None)
 
     # TimescaleDB requires the partitioning column to be part of every
     # unique/primary-key constraint, so replace the id-only PK with a
     # composite (id, timestamp) PK.
-    op.execute("ALTER TABLE price_history DROP CONSTRAINT price_history_pkey")
-    op.execute("ALTER TABLE price_history ADD PRIMARY KEY (id, timestamp)")
+    primary_key = sa.inspect(op.get_bind()).get_pk_constraint('price_history')
+    if primary_key['constrained_columns'] != ['id', 'timestamp']:
+        if primary_key['name']:
+            op.execute(f'ALTER TABLE price_history DROP CONSTRAINT "{primary_key["name"]}"')
+        op.execute("ALTER TABLE price_history ADD PRIMARY KEY (id, timestamp)")
 
-    op.create_index(
-        'ix_price_history_asset_timestamp', 'price_history', ['asset_id', 'timestamp'], unique=False
-    )
+    # The unique constraint a later revision replaces this index with covers
+    # the same columns, so the index is not wanted next to it.
+    if not _has_constraint('uq_price_history_asset_timestamp'):
+        op.execute(
+            'CREATE INDEX IF NOT EXISTS ix_price_history_asset_timestamp '
+            'ON price_history (asset_id, "timestamp")'
+        )
 
     # Convert to a hypertable — not a native Alembic op, needs raw SQL.
     op.execute(
