@@ -1,76 +1,70 @@
-from .client import BinanceClientManager
-from datetime import datetime
+"""Trade-history reads on a caller-supplied client.
+
+Blocking: call via run_sync.
+"""
 from decimal import Decimal
+from typing import Any, Dict, List
 
-class BinanceTradingService:
-    def __init__(self):
-        self.client_manager = BinanceClientManager()
-    
-    # Common quote assets to pair candidate base assets with.
-    QUOTE_ASSETS = ['USDT', 'BUSD', 'FDUSD', 'USDC', 'BTC', 'ETH']
+from .client import utc_from_ms
 
-    def get_trade_history(self, symbol=None, limit=500):
-        """Get trade history for a specific symbol, or for the account's held assets.
+MY_TRADES_PAGE_LIMIT = 1000
 
-        When no symbol is given we ONLY probe trading pairs derived from assets the
-        account actually holds a balance in. The previous implementation iterated
-        every symbol on the exchange (thousands of blocking calls), which reliably
-        triggered a rate-limit ban.
-        """
-        client = self.client_manager.get_client()
 
-        try:
-            if symbol:
-                # Get trades for specific symbol
-                trades = client.get_my_trades(symbol=symbol, limit=limit)
-                return self._format_trades(trades)
+def fetch_my_trades(client, symbol: str, start_ms: int, end_ms: int,
+                    page_limit: int = MY_TRADES_PAGE_LIMIT) -> List[Dict[str, Any]]:
+    """Every account trade on `symbol` with start_ms <= time <= end_ms.
 
-            # Derive a bounded set of candidate symbols from account balances.
-            account = client.get_account()
-            candidate_symbols = set()
-            for balance in account.get('balances', []):
-                asset = balance['asset']
-                if float(balance.get('free', 0)) > 0 or float(balance.get('locked', 0)) > 0:
-                    for quote in self.QUOTE_ASSETS:
-                        if asset != quote:
-                            candidate_symbols.add(f"{asset}{quote}")
-
-            all_trades = []
-            print(f"🔄 Fetching trade history for {len(candidate_symbols)} candidate symbols...")
-            for candidate in candidate_symbols:
-                try:
-                    trades = client.get_my_trades(symbol=candidate, limit=100)
-                    if trades:
-                        all_trades.extend(self._format_trades(trades))
-                        print(f"📊 Found {len(trades)} trades for {candidate}")
-                except Exception:
-                    # Skip symbols with no trades or that aren't valid pairs
-                    continue
-
-            return all_trades
-
-        except Exception as e:
-            print(f"❌ Error getting trade history: {e}")
+    myTrades rejects a startTime+endTime span over 24 hours and returns at most
+    1000 rows per call, so a date range cannot be requested directly. The first
+    page is anchored with startTime alone; the rest are paged by trade id
+    (fromId cannot be combined with time filters), and rows are filtered by
+    time here. Trade ids ascend with time within a symbol.
+    """
+    page = client.get_my_trades(symbol=symbol, startTime=start_ms, limit=page_limit)
+    if not page:
+        # Either nothing traded since start_ms, or the venue only looked at a
+        # bounded window after startTime. The latest trade tells which.
+        latest = client.get_my_trades(symbol=symbol, limit=1)
+        if not latest or int(latest[-1]['time']) < start_ms:
             return []
-    
-    def _format_trades(self, trades):
-        """Format trades to match database schema"""
-        formatted_trades = []
-        
-        for trade in trades:
-            formatted_trade = {
-                'binance_order_id': trade['orderId'],
-                'binance_trade_id': trade['id'],
-                'symbol': trade['symbol'],
-                'side': 'BUY' if trade['isBuyer'] else 'SELL',
-                'quantity': Decimal(trade['qty']),
-                'price': Decimal(trade['price']),
-                'quote_quantity': Decimal(trade['quoteQty']),
-                'commission': Decimal(trade['commission']),
-                'commission_asset': trade['commissionAsset'],
-                'executed_at': datetime.fromtimestamp(trade['time'] / 1000),
-                'is_maker': trade['isMaker']
-            }
-            formatted_trades.append(formatted_trade)
-        
-        return formatted_trades
+        page = client.get_my_trades(symbol=symbol, fromId=0, limit=page_limit)
+
+    trades: List[Dict[str, Any]] = []
+    seen = set()
+    while page:
+        last_id = None
+        past_end = False
+        for trade in page:
+            trade_id = int(trade['id'])
+            last_id = trade_id if last_id is None else max(last_id, trade_id)
+            trade_time = int(trade['time'])
+            if trade_time > end_ms:
+                past_end = True
+                continue
+            if trade_time < start_ms or trade_id in seen:
+                continue
+            seen.add(trade_id)
+            trades.append(trade)
+        if past_end or len(page) < page_limit:
+            break
+        page = client.get_my_trades(symbol=symbol, fromId=last_id + 1, limit=page_limit)
+
+    trades.sort(key=lambda t: (int(t['time']), int(t['id'])))
+    return trades
+
+
+def format_trade(trade: Dict[str, Any], symbol: str) -> Dict[str, Any]:
+    """One raw myTrades row in the shape of the Trade model's columns."""
+    return {
+        'binance_order_id': str(trade.get('orderId', '')),
+        'binance_trade_id': str(trade['id']),
+        'symbol': symbol,
+        'side': 'BUY' if trade.get('isBuyer') else 'SELL',
+        'quantity': Decimal(str(trade['qty'])),
+        'price': Decimal(str(trade['price'])),
+        'quote_quantity': Decimal(str(trade['quoteQty'])),
+        'commission': Decimal(str(trade.get('commission') or '0')),
+        'commission_asset': trade.get('commissionAsset') or None,
+        'executed_at': utc_from_ms(trade['time']),
+        'is_maker': trade.get('isMaker'),
+    }
