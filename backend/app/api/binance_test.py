@@ -1,135 +1,159 @@
 """
-Binance API testing endpoints for testnet integration
-"""
-from fastapi import APIRouter, Depends, HTTPException
-from sqlalchemy.orm import Session
-from typing import Dict, Any, List
-from decimal import Decimal
+Binance connection status, account reads and operator controls.
 
-from core.dependencies import get_db, get_current_active_user, require_admin
-from core.errors import DatabaseError, ValidationError
+Account routes read the CALLING USER's own connected Binance account.
+"""
+from fastapi import APIRouter, Depends
+from typing import Dict, Any
+from decimal import Decimal
+import re
+
+from binance.exceptions import BinanceAPIException, BinanceRequestException
+from requests.exceptions import RequestException
+
+from core.dependencies import get_current_active_user, require_admin, require_not_guest
+from core.decimal_utils import stringify_decimals
+from core.errors import APIError, ExternalAPIError, NotFoundError, ValidationError
+from core.guest import is_guest_user
 from database.models import User
-from services.binance.client import BinanceClientManager
-from services.binance.account import BinanceAccountService
+from services.binance.client import (
+    BinanceUnavailableError,
+    get_public_client,
+    get_user_connection,
+    public_testnet,
+    read_control_flags,
+    run_sync,
+    set_emergency_disabled,
+    single_user_mode,
+    user_connection_state,
+)
+from services.binance.account import get_account_info, get_balances
 
 router = APIRouter()
+
+SYMBOL_PATTERN = re.compile(r"^[A-Z0-9]{5,20}$")
+
+
+async def _account_call(func, client):
+    """Run an account read, mapping Binance failures to structured errors."""
+    try:
+        return await run_sync(func, client)
+    except BinanceAPIException as e:
+        raise ExternalAPIError(f"Binance API error: {e.message}", {"binance_code": e.code})
+    except (BinanceRequestException, RequestException):
+        raise BinanceUnavailableError("Could not reach Binance. Try again shortly.")
+
 
 @router.get("/binance/status", response_model=Dict[str, Any])
 async def get_binance_status(
     current_user: User = Depends(get_current_active_user)
 ):
     """
-    Get Binance API connection status and configuration
+    The caller's own Binance connection state and the global switches.
+
+    `connected` is true only when the caller's stored key has been validated
+    against Binance (now, or within the client cache window). Guests have no
+    Binance account and are reported as not connected without any Binance call.
     """
-    try:
-        client_manager = BinanceClientManager()
-        status = client_manager.get_connection_status()
-        
-        return {
-            "success": True,
-            "status": status,
-            "message": "Binance status retrieved successfully"
-        }
-        
-    except Exception as e:
-        raise HTTPException(status_code=500, detail=f"Failed to get Binance status: {str(e)}")
+    flags = await run_sync(read_control_flags)
+    status = {
+        "connected": False,
+        "credentials_stored": False,
+        "testnet": None,
+        "emergency_disabled": flags["emergency_disabled"],
+        "maintenance_mode": flags["maintenance_mode"],
+        "single_user_mode": single_user_mode(),
+    }
+
+    if not is_guest_user(current_user):
+        state = user_connection_state(current_user)
+        status["credentials_stored"] = state["credentials_stored"]
+        status["testnet"] = state["testnet"]
+        if state["credentials_stored"]:
+            try:
+                connection = await get_user_connection(current_user)
+                status["connected"] = True
+                status["can_trade"] = connection.permissions["can_trade"]
+            except APIError as e:
+                status["error_code"] = e.error_code
+                status["error"] = e.message
+        elif state.get("reason"):
+            status["error_code"] = state["reason"]
+
+    return {
+        "success": True,
+        "status": status,
+        "message": "Binance status retrieved successfully"
+    }
 
 @router.post("/binance/test-connection", response_model=Dict[str, Any])
 async def test_binance_connection(
-    current_user: User = Depends(get_current_active_user)
+    current_user: User = Depends(require_not_guest)
 ):
     """
-    Test Binance API connection and validate permissions
+    Re-validate the caller's stored key against Binance right now.
+
+    A failed test is reported in the body (`connected: false` with `error_code`),
+    not as an HTTP error: the request itself succeeded.
     """
     try:
-        client_manager = BinanceClientManager()
-        
-        # Test connection
-        connected = client_manager.connect()
-        
-        if not connected:
-            return {
-                "success": False,
-                "message": "Failed to connect to Binance API",
-                "connected": False
-            }
-        
-        # Get client and test basic functionality
-        client = client_manager.get_client()
-        if not client:
-            return {
-                "success": False,
-                "message": "Failed to get Binance client",
-                "connected": False
-            }
-        
-        # Test account access
-        account_info = client.get_account()
-        
-        return {
-            "success": True,
-            "connected": True,
-            "testnet": client_manager.testnet,
-            "account_type": account_info.get('accountType'),
-            "permissions": {
-                "can_trade": account_info.get('canTrade', False),
-                "can_withdraw": account_info.get('canWithdraw', False),
-                "can_deposit": account_info.get('canDeposit', False)
-            },
-            "message": f"Successfully connected to Binance {'Testnet' if client_manager.testnet else 'Mainnet'}"
-        }
-        
-    except Exception as e:
+        connection = await get_user_connection(current_user, force_refresh=True)
+    except APIError as e:
         return {
             "success": False,
             "connected": False,
-            "error": str(e),
+            "error_code": e.error_code,
+            "error": e.message,
             "message": "Binance connection test failed"
         }
 
+    return {
+        "success": True,
+        "connected": True,
+        "testnet": connection.testnet,
+        "account_type": connection.account_type,
+        "permissions": {
+            "can_trade": connection.permissions["can_trade"],
+            "can_withdraw": connection.permissions["can_withdraw"],
+            "source": connection.permissions["source"],
+        },
+        "message": f"Successfully connected to Binance {'Testnet' if connection.testnet else 'Mainnet'}"
+    }
+
 @router.get("/binance/account", response_model=Dict[str, Any])
 async def get_binance_account_info(
-    current_user: User = Depends(get_current_active_user)
+    current_user: User = Depends(require_not_guest)
 ):
     """
-    Get Binance account information (testnet)
+    The caller's own Binance account information
     """
-    try:
-        account_service = BinanceAccountService()
-        account_info = account_service.get_account_info()
-        
-        if not account_info:
-            raise HTTPException(status_code=500, detail="Failed to get account information")
-        
-        return {
-            "success": True,
-            "account": account_info,
-            "message": "Account information retrieved successfully"
-        }
-        
-    except Exception as e:
-        raise HTTPException(status_code=500, detail=f"Failed to get account info: {str(e)}")
+    connection = await get_user_connection(current_user)
+    account_info = await _account_call(get_account_info, connection.client)
 
-@router.get("/binance/balances", response_model=Dict[str, Any]) 
+    return {
+        "success": True,
+        "account": account_info,
+        "testnet": connection.testnet,
+        "message": "Account information retrieved successfully"
+    }
+
+@router.get("/binance/balances", response_model=Dict[str, Any])
 async def get_binance_balances(
-    current_user: User = Depends(get_current_active_user)
+    current_user: User = Depends(require_not_guest)
 ):
     """
-    Get Binance account balances (testnet)
+    The caller's own non-zero Binance balances
     """
-    try:
-        account_service = BinanceAccountService()
-        balances = account_service.get_balances()
-        
-        return {
-            "success": True,
-            "balances": balances,
-            "total_assets": len(balances),
-            "message": "Balances retrieved successfully"
-        }
-        
-    except Exception as e:
-        raise HTTPException(status_code=500, detail=f"Failed to get balances: {str(e)}")
+    connection = await get_user_connection(current_user)
+    balances = await _account_call(get_balances, connection.client)
+
+    return stringify_decimals({
+        "success": True,
+        "balances": balances,
+        "total_assets": len(balances),
+        "testnet": connection.testnet,
+        "message": "Balances retrieved successfully"
+    })
 
 @router.get("/binance/test-data", response_model=Dict[str, Any])
 async def get_test_data_info(
@@ -146,13 +170,13 @@ async def get_test_data_info(
             "available_assets": ["BTC", "ETH", "BNB", "USDT", "ADA", "DOT"],
             "instructions": [
                 "1. Go to https://testnet.binance.vision/",
-                "2. Login with your testnet account", 
+                "2. Login with your testnet account",
                 "3. Navigate to 'Faucet' section",
                 "4. Request test funds for different cryptocurrencies",
                 "5. Use these funds to test portfolio tracking"
             ]
         },
-        "message": "Testnet information retrieved successfully" 
+        "message": "Testnet information retrieved successfully"
     }
 
 @router.post("/binance/emergency-disable", response_model=Dict[str, Any])
@@ -160,38 +184,37 @@ async def emergency_disable_binance(
     current_user: User = Depends(require_admin)
 ):
     """
-    Emergency disable Binance API access (admin only). Flips a class-level
-    flag shared by every BinanceClientManager instance app-wide, so it takes
-    effect immediately for all future calls without needing a restart.
+    Emergency disable Binance API access (admin only). Stored in Redis, so it
+    applies to every worker immediately and survives a restart.
     """
-    try:
-        BinanceClientManager.emergency_disable()
+    await run_sync(set_emergency_disabled, True)
 
-        return {
-            "success": True,
-            "message": "🚨 EMERGENCY: Binance API access has been DISABLED",
-            "disabled": True
-        }
-
-    except Exception as e:
-        raise HTTPException(status_code=500, detail=f"Emergency disable failed: {str(e)}")
+    return {
+        "success": True,
+        "message": "🚨 EMERGENCY: Binance API access has been DISABLED",
+        "disabled": True
+    }
 
 @router.post("/binance/emergency-enable", response_model=Dict[str, Any])
 async def emergency_enable_binance(
     current_user: User = Depends(require_admin)
 ):
-    """Re-enable Binance API access after an emergency disable (admin only)."""
-    try:
-        BinanceClientManager.emergency_enable()
+    """Re-enable Binance API access after an emergency disable (admin only).
 
-        return {
-            "success": True,
-            "message": "Binance API access has been RE-ENABLED",
-            "disabled": False
-        }
+    Cannot override EMERGENCY_DISABLE_BINANCE=true in the environment; `disabled`
+    reports the state actually in force.
+    """
+    await run_sync(set_emergency_disabled, False)
+    flags = await run_sync(read_control_flags)
 
-    except Exception as e:
-        raise HTTPException(status_code=500, detail=f"Emergency enable failed: {str(e)}")
+    return {
+        "success": True,
+        "message": (
+            "Binance API access is still disabled by EMERGENCY_DISABLE_BINANCE in the environment"
+            if flags["emergency_disabled"] else "Binance API access has been RE-ENABLED"
+        ),
+        "disabled": flags["emergency_disabled"]
+    }
 
 @router.get("/binance/prices/{symbol}", response_model=Dict[str, Any])
 async def get_symbol_price(
@@ -199,28 +222,29 @@ async def get_symbol_price(
     current_user: User = Depends(get_current_active_user)
 ):
     """
-    Get current price for a trading symbol (testnet)
+    Current price for a trading symbol (public data, no account involved)
     """
+    symbol = symbol.strip().upper()
+    if not SYMBOL_PATTERN.match(symbol):
+        raise ValidationError("symbol must be 5-20 letters or digits, e.g. BTCUSDT")
+
+    client = await get_public_client()
     try:
-        client_manager = BinanceClientManager()
-        client = client_manager.get_client()
-        
-        if not client:
-            raise HTTPException(status_code=500, detail="Binance client not available")
-        
-        # Get current price
-        ticker = client.get_symbol_ticker(symbol=symbol.upper())
-        
-        return {
-            "success": True,
-            "symbol": symbol.upper(),
-            "price": float(ticker['price']),
-            "testnet": client_manager.testnet,
-            "message": f"Price for {symbol.upper()} retrieved successfully"
-        }
-        
-    except Exception as e:
-        raise HTTPException(status_code=500, detail=f"Failed to get price: {str(e)}")
+        ticker = await run_sync(client.get_symbol_ticker, symbol=symbol)
+    except BinanceAPIException as e:
+        if e.code in (-1121, -1100):
+            raise NotFoundError(f"Unknown symbol: {symbol}")
+        raise ExternalAPIError(f"Binance API error: {e.message}", {"binance_code": e.code})
+    except (BinanceRequestException, RequestException):
+        raise BinanceUnavailableError("Could not reach Binance. Try again shortly.")
+
+    return {
+        "success": True,
+        "symbol": symbol,
+        "price": str(Decimal(str(ticker['price']))),
+        "testnet": public_testnet(),
+        "message": f"Price for {symbol} retrieved successfully"
+    }
 
 @router.get("/binance/test", response_model=Dict[str, Any])
 async def test_binance_api(
