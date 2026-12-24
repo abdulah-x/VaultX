@@ -29,6 +29,15 @@ logger = logging.getLogger(__name__)
 _fernet: Optional[Fernet] = None
 
 
+class EncryptionKeyMissingError(RuntimeError):
+    """CREDENTIAL_ENCRYPTION_KEY is not configured on this deployment."""
+
+
+def encryption_configured() -> bool:
+    """Whether a credential encryption key is set, without building the cipher."""
+    return bool((os.getenv("CREDENTIAL_ENCRYPTION_KEY") or "").strip())
+
+
 def _get_fernet() -> Fernet:
     """Lazily build the Fernet instance from the configured key.
 
@@ -39,9 +48,13 @@ def _get_fernet() -> Fernet:
     if _fernet is not None:
         return _fernet
 
-    raw = os.getenv("CREDENTIAL_ENCRYPTION_KEY")
+    raw = (os.getenv("CREDENTIAL_ENCRYPTION_KEY") or "").strip()
     if not raw:
-        raise RuntimeError(
+        logger.error(
+            "CREDENTIAL_ENCRYPTION_KEY is not set: per-user Binance credentials "
+            "cannot be stored or read until an operator configures it in backend/.env"
+        )
+        raise EncryptionKeyMissingError(
             "CREDENTIAL_ENCRYPTION_KEY is not set. Generate one with: "
             "python -c \"from cryptography.fernet import Fernet; "
             "print(Fernet.generate_key().decode())\""
@@ -70,6 +83,11 @@ def decrypt_secret(ciphertext: str) -> Optional[str]:
     Returns None rather than raising when the ciphertext doesn't match the
     current key — that happens after a key rotation, and callers should treat it
     as "no credentials configured" and prompt the user to reconnect, not crash.
+
+    A missing encryption key is different: nothing is wrong with the user's
+    stored credentials, the deployment is misconfigured. That raises
+    EncryptionKeyMissingError so callers can say so instead of telling the user
+    to reconnect (which would fail the same way).
     """
     if not ciphertext:
         return None
