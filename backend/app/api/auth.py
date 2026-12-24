@@ -4,23 +4,37 @@ Authentication API endpoints
 User registration, login, logout, profile management
 """
 
-from fastapi import APIRouter, Depends, Request, status
+from fastapi import APIRouter, Depends, Request, Response, status
 from fastapi.security import HTTPBearer, HTTPAuthorizationCredentials
+from sqlalchemy import func, or_
+from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
-from pydantic import BaseModel, EmailStr, validator
+from starlette.concurrency import run_in_threadpool
+from pydantic import BaseModel, EmailStr, Field, field_validator
 from typing import Optional, Dict, Any
 from datetime import datetime, timedelta
-import re
-import secrets
+import hashlib
+import logging
+import math
+import time
 
 from core.config import settings
-from core.dependencies import get_db, get_current_active_user, get_current_user
+from core.dependencies import (
+    ACCOUNT_DISABLED_MESSAGE,
+    get_db,
+    get_current_active_user,
+    get_current_user,
+)
 from core.auth import auth_manager
 from core.errors import (
+    APIError,
     AuthenticationError,
+    AuthorizationError,
     ValidationError,
     NotFoundError,
-    DatabaseError
+    DatabaseError,
+    RateLimitError,
+    ServiceUnavailableError,
 )
 from core.guest import (
     GUEST_CLAIM,
@@ -28,17 +42,41 @@ from core.guest import (
     GUEST_TOKEN_MINUTES,
     GUEST_WINDOW_SECONDS,
 )
-from database.models import User, UserSession
+from database.models import User
 from core.redis_client import redis_client
 from core.audit import log_audit_event
-from core.validators import validate_password_strength
+from core.validators import (
+    MAX_LOGIN_PASSWORD_LENGTH,
+    get_client_ip,
+    normalize_email,
+    validate_currency,
+    validate_login_identifier,
+    validate_password_strength,
+    validate_person_name,
+    validate_timezone,
+    validate_username,
+)
+from services.email_service import email_service, run_in_background
+
+logger = logging.getLogger(__name__)
 
 router = APIRouter()
 
-# Failed-login throttle. Counted per (IP, username) pair so neither a shared
-# egress IP nor a targeted username can be used to lock out a third party.
+# Login throttle. Counted per (client IP, account) so neither a shared egress
+# IP nor a targeted account can be used to lock out a third party. The account
+# part is the resolved user id, so guessing by username and by email draws on
+# the same budget; identifiers that match no account are counted under a hash,
+# which keeps the key a fixed size whatever was typed.
 MAX_LOGIN_ATTEMPTS = 10
 LOGIN_ATTEMPT_WINDOW_SECONDS = 900  # 15 minutes
+
+# Wrong current-password guesses on change-password, per account.
+MAX_PASSWORD_CHANGE_ATTEMPTS = 5
+PASSWORD_CHANGE_WINDOW_SECONDS = 900
+
+REVOCATION_UNAVAILABLE_MESSAGE = (
+    "Sessions cannot be revoked right now. Nothing was changed; please try again shortly."
+)
 
 # Security scheme for token extraction
 security = HTTPBearer()
@@ -46,6 +84,42 @@ security = HTTPBearer()
 async def get_current_token(credentials: HTTPAuthorizationCredentials = Depends(security)) -> str:
     """Extract the current JWT token"""
     return credentials.credentials
+
+def _no_store(response: Response) -> None:
+    """Keep a token-bearing response out of browser and proxy caches."""
+    response.headers["Cache-Control"] = "no-store"
+    response.headers["Pragma"] = "no-cache"
+
+def _user_agent(request: Request) -> str:
+    return request.headers.get("user-agent", "unknown")
+
+def _login_throttle_key(client_ip: str, user: Optional[User], identifier: str) -> str:
+    if user is not None:
+        subject = f"u{user.id}"
+    else:
+        subject = "x" + hashlib.sha256(identifier.lower().encode("utf-8", "surrogatepass")).hexdigest()[:32]
+    return f"login:{client_ip}:{subject}"
+
+def _record_session(db: Session, user: User, user_agent: str, client_ip: str) -> None:
+    """Bookkeeping after a successful sign-in. Never fails the sign-in itself.
+
+    UserSession rows are informational (nothing reads them to gate a request),
+    so expired ones are simply dropped here rather than by a separate job.
+    """
+    try:
+        auth_manager.cleanup_expired_sessions(db)
+        auth_manager.create_user_session(db, user.id, user_agent, client_ip)
+        user.last_login = datetime.utcnow()
+        db.commit()
+    except Exception:
+        db.rollback()
+        logger.exception("Could not record session for user %s", user.id)
+
+def _blacklist_presented_token(token: str) -> bool:
+    """Blacklist a token for its remaining lifetime; True only if it was recorded."""
+    payload = auth_manager.verify_token(token)
+    remaining_seconds = max(1, math.ceil(payload["exp"] - time.time()))
+    return redis_client.blacklist_token(token, remaining_seconds)
 
 # Pydantic models for requests and responses
 class UserRegistration(BaseModel):
@@ -56,23 +130,27 @@ class UserRegistration(BaseModel):
     last_name: Optional[str] = None
     timezone: Optional[str] = "UTC"
     preferred_currency: Optional[str] = "USD"
-    
-    @validator('username')
-    def validate_username(cls, v):
-        if len(v) < 3 or len(v) > 50:
-            raise ValueError('Username must be between 3 and 50 characters')
-        # Allow email format as username or alphanumeric with underscores
-        if not re.match(r'^[a-zA-Z0-9._@]+$', v):
-            raise ValueError('Username can only contain letters, numbers, underscores, dots, and @ symbol')
-        return v
-    
-    @validator('password')
-    def validate_password(cls, v):
-        return validate_password_strength(v)
+
+    _username = field_validator('username')(validate_username)
+    _email = field_validator('email')(normalize_email)
+    _password = field_validator('password')(validate_password_strength)
+    _names = field_validator('first_name', 'last_name')(validate_person_name)
+
+    @field_validator('timezone')
+    @classmethod
+    def _timezone(cls, v):
+        return validate_timezone(v) or "UTC"
+
+    @field_validator('preferred_currency')
+    @classmethod
+    def _currency(cls, v):
+        return validate_currency(v) or "USD"
 
 class UserLogin(BaseModel):
     username: str  # Can be username or email
-    password: str
+    password: str = Field(max_length=MAX_LOGIN_PASSWORD_LENGTH)
+
+    _username = field_validator('username')(validate_login_identifier)
 
 class TokenResponse(BaseModel):
     access_token: str
@@ -99,44 +177,50 @@ class UserProfileUpdate(BaseModel):
     timezone: Optional[str] = None
     preferred_currency: Optional[str] = None
 
+    _names = field_validator('first_name', 'last_name')(validate_person_name)
+    _timezone = field_validator('timezone')(validate_timezone)
+    _currency = field_validator('preferred_currency')(validate_currency)
+
 class PasswordChange(BaseModel):
-    current_password: str
+    current_password: str = Field(max_length=MAX_LOGIN_PASSWORD_LENGTH)
     new_password: str
-    
-    @validator('new_password')
-    def validate_new_password(cls, v):
-        return validate_password_strength(v)
+
+    _new_password = field_validator('new_password')(validate_password_strength)
 
 @router.post("/auth/register", response_model=TokenResponse, status_code=status.HTTP_201_CREATED)
 async def register_user(
     user_data: UserRegistration,
     request: Request,
+    response: Response,
     db: Session = Depends(get_db)
 ):
     """
     Register a new user account
     """
-    client_ip = request.client.host if request.client else "unknown"
-    user_agent = request.headers.get("user-agent", "unknown")
+    client_ip = get_client_ip(request)
+    user_agent = _user_agent(request)
     try:
-        # Check if username or email already exists
+        # Usernames and emails are unique regardless of case; the lower()
+        # comparison also catches rows stored before emails were normalized.
         existing_user = db.query(User).filter(
-            (User.username == user_data.username) | (User.email == user_data.email)
+            or_(
+                func.lower(User.username) == user_data.username.lower(),
+                func.lower(User.email) == user_data.email,
+            )
         ).first()
 
         if existing_user:
             # A username collision is safe to state plainly — usernames are public
             # and the user has to be told to pick another. An *email* collision is
             # not: saying "email already registered" confirms an address has an
-            # account here. Both cases therefore return the username wording, and
+            # account here. Both cases therefore return the same wording, and
             # the real reason is recorded only in the audit log.
-            reason = "username_taken" if existing_user.username == user_data.username else "email_taken"
+            reason = "username_taken" if existing_user.username.lower() == user_data.username.lower() else "email_taken"
             log_audit_event(db, None, "register", f"Registration failed: {reason}",
                              ip_address=client_ip, user_agent=user_agent, success=False, error_message=reason)
             raise ValidationError("Username or email is unavailable")
 
-        # Create new user
-        hashed_password = auth_manager.get_password_hash(user_data.password)
+        hashed_password = await run_in_threadpool(auth_manager.get_password_hash, user_data.password)
 
         new_user = User(
             username=user_data.username,
