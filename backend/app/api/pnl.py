@@ -186,125 +186,133 @@ async def get_pnl_details(
     """
     Get detailed P&L breakdown with all asset information
     """
-    try:
-        # Get the main P&L data with all details
-        full_pnl = await get_portfolio_pnl(current_user, include_zero, db)
-        
-        # Return detailed version with additional breakdown
-        return {
-            "success": True,
-            "user_id": current_user.id,
-            "timestamp": datetime.utcnow().isoformat(),
-            "summary": full_pnl["summary"],
-            "performance": full_pnl["performance"],
-            "assets": full_pnl["assets"],
-            "breakdown": {
-                "by_profit_loss": {
-                    "profitable": [a for a in full_pnl["assets"] if a['total_pnl'] > 0],
-                    "breakeven": [a for a in full_pnl["assets"] if a['total_pnl'] == 0],
-                    "losing": [a for a in full_pnl["assets"] if a['total_pnl'] < 0]
-                },
-                "by_allocation": {
-                    "top_holdings": sorted(full_pnl["assets"], key=lambda x: x['current_value'], reverse=True)[:5],
-                    "smallest_holdings": sorted(full_pnl["assets"], key=lambda x: x['current_value'])[:5]
-                }
-            }
+    full_pnl = _build_pnl(db, current_user.id, include_zero)
+    assets = full_pnl["assets"]
+    valued = [a for a in assets if a["total_pnl"] is not None]
+    by_value = sorted(
+        (a for a in assets if a["current_value"] is not None and a["quantity"] > 0),
+        key=lambda a: a["current_value"],
+        reverse=True,
+    )
+
+    return _stringify_decimals({
+        **full_pnl,
+        "breakdown": {
+            "by_profit_loss": {
+                "profitable": [a for a in valued if a["total_pnl"] > 0],
+                "breakeven": [a for a in valued if a["total_pnl"] == 0],
+                "losing": [a for a in valued if a["total_pnl"] < 0],
+                "unpriced": [a for a in assets if a["total_pnl"] is None],
+            },
+            "by_allocation": {
+                "top_holdings": by_value[:5],
+                "smallest_holdings": by_value[::-1][:5],
+            },
+        },
+    })
+
+
+def _realized_trade_stats(trades: List[Trade]) -> Dict[str, Any]:
+    """Win/loss statistics over trades that carry a realized P&L."""
+    realized = [t for t in trades if t.realized_pnl_usd is not None]
+    wins = [t.realized_pnl_usd for t in realized if t.realized_pnl_usd > 0]
+    losses = [t.realized_pnl_usd for t in realized if t.realized_pnl_usd < 0]
+    average_profit = sum(wins, ZERO) / len(wins) if wins else ZERO
+    average_loss = sum(losses, ZERO) / len(losses) if losses else ZERO
+    return {
+        "total_realized_pnl": sum((t.realized_pnl_usd for t in realized), ZERO),
+        "total_trades": len(realized),
+        "profitable_trades": len(wins),
+        "losing_trades": len(losses),
+        "breakeven_trades": len(realized) - len(wins) - len(losses),
+        "win_rate": percent(Decimal(len(wins)), Decimal(len(realized))),
+        "average_profit": average_profit,
+        "average_loss": average_loss,
+        # Null when there are no losses: the ratio is undefined, not zero.
+        "profit_loss_ratio": abs(average_profit / average_loss) if average_loss != 0 else None,
+    }
+
+
+def _realized_report(
+    db, user_id: int, days: int, symbol: Optional[str]
+) -> Dict[str, Any]:
+    end_date = datetime.utcnow()
+    start_date = end_date - timedelta(days=days)
+
+    resolved = resolve_symbol(db, symbol) if symbol else None
+    if resolved is not None and resolved.asset is None:
+        all_trades: List[Trade] = []
+    else:
+        all_trades = load_trades(db, user_id, asset_id=resolved.asset.id if resolved else None)
+        if resolved is not None and resolved.pair:
+            all_trades = [t for t in all_trades if t.symbol == resolved.pair]
+
+    in_period = [t for t in all_trades if start_date <= t.executed_at <= end_date]
+    all_time = realized_totals(all_trades)
+    period = realized_totals(in_period)
+
+    summary = _realized_trade_stats(in_period)
+    summary["all_time_realized_pnl"] = all_time.total
+    summary["unknown_realized_trades"] = period.unknown_realized_trades
+
+    trades_data = [
+        {
+            "id": t.id,
+            "symbol": t.symbol,
+            "side": t.side,
+            "quantity": t.quantity,
+            "price": t.price,
+            "realized_pnl": t.realized_pnl_usd,
+            "realized_pnl_percentage": t.realized_pnl_percentage,
+            "executed_at": t.executed_at.isoformat(),
+            "commission": t.commission,
+            "commission_asset": t.commission_asset,
         }
-        
-    except Exception as e:
-        raise DatabaseError(f"Error getting P&L details: {str(e)}")
+        for t in reversed(in_period)
+        if t.realized_pnl_usd is not None
+    ]
+
+    return _stringify_decimals({
+        "success": True,
+        "user_id": user_id,
+        "timestamp": end_date.isoformat(),
+        "period_days": days,
+        "period_start": start_date.isoformat(),
+        "period_end": end_date.isoformat(),
+        "symbol_filter": resolved.requested if resolved else None,
+        "summary": summary,
+        "trades": trades_data,
+    })
+
 
 @router.get("/pnl/realized", response_model=Dict[str, Any])
 async def get_realized_pnl(
     current_user: User = Depends(get_current_active_user),
-    symbol: Optional[str] = Query(None, description="Filter by specific symbol"),
+    symbol: Optional[str] = Query(None, description="Filter by asset or trading pair (BTC or BTCUSDT)"),
     days: int = Query(30, ge=1, le=365, description="Number of days to look back"),
     db = Depends(get_db)
 ):
     """
     Get realized P&L from completed trades
-    """
-    try:
-        # Build query for realized trades
-        query = db.query(Trade).filter(
-            Trade.user_id == current_user.id,
-            Trade.realized_pnl_usd.isnot(None),
-            Trade.executed_at >= datetime.utcnow() - timedelta(days=days)
-        )
-        
-        if symbol:
-            # Resolve the asset and match on base_asset_id for precision.
-            asset = db.query(Asset).filter(Asset.symbol == symbol.upper()).first()
-            if asset:
-                query = query.filter(Trade.base_asset_id == asset.id)
-            else:
-                query = query.filter(Trade.symbol == symbol.upper())
 
-        realized_trades = query.order_by(Trade.executed_at.desc()).all()
-        
-        if not realized_trades:
-            return {
-                "success": True,
-                "user_id": current_user.id,
-                "timestamp": datetime.utcnow().isoformat(),
-                "period_days": days,
-                "symbol_filter": symbol,
-                "summary": {
-                    "total_realized_pnl": 0.0,
-                    "profitable_trades": 0,
-                    "losing_trades": 0,
-                    "total_trades": 0,
-                    "win_rate": 0.0,
-                    "average_profit": 0.0,
-                    "average_loss": 0.0
-                },
-                "trades": []
-            }
-        
-        # Calculate statistics
-        total_realized = sum(trade.realized_pnl_usd for trade in realized_trades if trade.realized_pnl_usd)
-        profitable_trades = [t for t in realized_trades if t.realized_pnl_usd and t.realized_pnl_usd > 0]
-        losing_trades = [t for t in realized_trades if t.realized_pnl_usd and t.realized_pnl_usd < 0]
-        
-        win_rate = (len(profitable_trades) / len(realized_trades) * 100) if realized_trades else 0
-        avg_profit = sum(t.realized_pnl_usd for t in profitable_trades) / len(profitable_trades) if profitable_trades else 0
-        avg_loss = sum(t.realized_pnl_usd for t in losing_trades) / len(losing_trades) if losing_trades else 0
-        
-        # Format trade data
-        trades_data = []
-        for trade in realized_trades:
-            trades_data.append({
-                "id": trade.id,
-                "symbol": trade.symbol,
-                "side": trade.side,
-                "quantity": float(trade.quantity),
-                "price": float(trade.price),
-                "realized_pnl": float(trade.realized_pnl_usd) if trade.realized_pnl_usd else 0.0,
-                "executed_at": trade.executed_at.isoformat(),
-                "commission": float(trade.commission) if trade.commission else 0.0,
-                "commission_asset": trade.commission_asset
-            })
-        
-        return {
-            "success": True,
-            "user_id": current_user.id,
-            "timestamp": datetime.utcnow().isoformat(),
-            "period_days": days,
-            "symbol_filter": symbol,
-            "summary": {
-                "total_realized_pnl": float(total_realized),
-                "profitable_trades": len(profitable_trades),
-                "losing_trades": len(losing_trades),
-                "total_trades": len(realized_trades),
-                "win_rate": round(win_rate, 2),
-                "average_profit": round(float(avg_profit), 2),
-                "average_loss": round(float(avg_loss), 2)
-            },
-            "trades": trades_data
-        }
-        
-    except Exception as e:
-        raise DatabaseError(f"Error getting realized P&L: {str(e)}")
+    `summary.total_realized_pnl` covers the requested period;
+    `summary.all_time_realized_pnl` is the same figure /pnl and /portfolio/kpis report.
+    """
+    return _realized_report(db, current_user.id, days, symbol)
+
+
+# Declared before /pnl/{symbol}: a static path after the catch-all is unreachable.
+@router.get("/pnl/realized-summary", response_model=Dict[str, Any])
+async def get_realized_pnl_summary(
+    current_user: User = Depends(get_current_active_user),
+    days: int = Query(30, ge=1, le=365, description="Number of days to analyze"),
+    db = Depends(get_db)
+):
+    """
+    Get realized P&L from completed trades
+    """
+    return _realized_report(db, current_user.id, days, None)
+
 
 @router.get("/pnl/history", response_model=Dict[str, Any])
 async def get_pnl_history(
