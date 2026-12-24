@@ -2,22 +2,23 @@
 Advanced Portfolio Sync Service
 Automatically sync Binance portfolio data with local database
 """
-from fastapi import APIRouter, Depends, HTTPException, BackgroundTasks
+from fastapi import APIRouter, Depends
 from sqlalchemy.orm import Session
 from sqlalchemy.exc import IntegrityError
-from typing import Dict, Any, List
+from typing import Dict, Any, List, Optional
 from decimal import Decimal
-from datetime import datetime, timedelta
-import asyncio
 import logging
+import uuid
 
-from core.dependencies import get_db, get_current_active_user
-from core.errors import DatabaseError, ValidationError
+from binance.exceptions import BinanceAPIException
+
+from core.dependencies import get_db, get_current_active_user, require_not_guest
+from core.errors import APIError, DatabaseError, ExternalAPIError
 from core.audit import log_audit_event
 from core.decimal_utils import stringify_decimals
 from database.models import User, Holding, Asset
-from services.binance.client import BinanceClientManager, run_sync
-from services.binance.account import BinanceAccountService
+from services.binance.client import get_user_connection, raw_redis, run_sync, utcnow_naive
+from services.binance.account import get_balances
 
 router = APIRouter()
 logger = logging.getLogger(__name__)
@@ -69,69 +70,206 @@ def get_or_create_asset(db: Session, symbol: str) -> Asset:
     except IntegrityError:
         return db.query(Asset).filter(Asset.symbol == symbol).one()
 
-class AdvancedPortfolioSync:
-    """Advanced portfolio synchronization with Binance"""
-    
+USD_PRICE_QUOTES = ('USDT', 'USDC', 'FDUSD', 'BUSD', 'TUSD', 'DAI', 'USDP')
+BRIDGE_ASSETS = ('BTC', 'ETH', 'BNB')
+
+SYNC_LOCK_TTL_SECONDS = 300
+_RELEASE_LOCK_SCRIPT = (
+    "if redis.call('get', KEYS[1]) == ARGV[1] then return redis.call('del', KEYS[1]) else return 0 end"
+)
+# Used only when Redis is not in use at all; it cannot see other workers.
+_local_sync_locks: Dict[int, str] = {}
+
+
+class SyncInProgressError(APIError):
     def __init__(self):
-        self.binance_service = BinanceAccountService()
-        self.sync_in_progress = {}
-        
-    async def sync_user_portfolio(self, user_id: int, db: Session) -> Dict[str, Any]:
-        """
-        Comprehensive portfolio sync with enhanced features
-        """
+        super().__init__(
+            message="A portfolio sync is already in progress for this account.",
+            status_code=409,
+            error_code="SYNC_IN_PROGRESS",
+        )
+
+
+def usd_price(asset: str, tickers: Dict[str, Decimal]) -> Optional[Decimal]:
+    """USD price of an asset from one ticker snapshot, or None if it has no USD path.
+
+    Prefers a direct USD-stablecoin pair. Otherwise converts a BTC/ETH/BNB-quoted
+    price through that bridge asset's own USDT price from the same snapshot, so
+    a BTC-denominated price is never stored as dollars.
+    """
+    if asset in STABLECOINS:
+        return Decimal('1')
+    for quote in USD_PRICE_QUOTES:
+        price = tickers.get(f"{asset}{quote}")
+        if price is not None and price > 0:
+            return price
+    for bridge in BRIDGE_ASSETS:
+        if asset == bridge:
+            continue
+        price = tickers.get(f"{asset}{bridge}")
+        bridge_usd = tickers.get(f"{bridge}USDT")
+        if price is not None and price > 0 and bridge_usd is not None and bridge_usd > 0:
+            return price * bridge_usd
+    return None
+
+
+def apply_balance_to_holding(holding, total_qty: Decimal, free_qty: Decimal,
+                             locked_qty: Decimal, price: Optional[Decimal]) -> None:
+    """Set a holding to the balance Binance reports, keeping its cost basis coherent.
+
+    A balance sync sees quantities, not the trades or transfers behind them, so
+    the cost basis follows this rule:
+
+    - quantity fell: cost falls in proportion (average cost unchanged). Whatever
+      left the account took its share of the cost with it.
+    - quantity rose: the increase is added at the current USD price, i.e. treated
+      as acquired now at market. With no price available it is added at the
+      holding's existing average cost instead, which leaves the average unchanged.
+    - quantity is zero: cost is zero.
+    - a positive quantity carrying no cost at all (first seen without a price)
+      is given the current price as its basis once one is known.
+
+    Value and unrealized P&L are derived from the result; they are None when the
+    price is unknown rather than computed against a missing number.
+    """
+    zero = Decimal('0')
+    old_qty = holding.total_quantity or zero
+    old_cost = holding.total_cost_usd or zero
+
+    if total_qty <= 0:
+        total_qty = zero
+        new_cost = zero
+    elif old_qty > 0 and old_cost <= 0 and price is not None:
+        new_cost = total_qty * price
+    elif total_qty < old_qty:
+        new_cost = old_cost * total_qty / old_qty
+    elif total_qty > old_qty:
+        if price is not None:
+            unit_cost = price
+        else:
+            unit_cost = (old_cost / old_qty) if old_qty > 0 else zero
+        new_cost = old_cost + (total_qty - old_qty) * unit_cost
+    else:
+        new_cost = old_cost
+
+    holding.total_quantity = total_qty
+    holding.available_quantity = free_qty if total_qty > 0 else zero
+    holding.locked_quantity = locked_qty if total_qty > 0 else zero
+    holding.total_cost_usd = new_cost
+    holding.average_cost_usd = (new_cost / total_qty) if total_qty > 0 else zero
+    holding.current_price_usd = price
+
+    if total_qty == 0:
+        holding.current_value_usd = zero
+        holding.unrealized_pnl_usd = zero
+        holding.unrealized_pnl_percentage = None
+    elif price is None:
+        holding.current_value_usd = None
+        holding.unrealized_pnl_usd = None
+        holding.unrealized_pnl_percentage = None
+    else:
+        value = total_qty * price
+        unrealized = value - new_cost
+        holding.current_value_usd = value
+        holding.unrealized_pnl_usd = unrealized
+        percentage = (unrealized / new_cost * 100) if new_cost > 0 else None
+        # DECIMAL(10,4) column: a percentage it cannot hold is stored as unknown.
+        if percentage is not None and abs(percentage) >= Decimal('1000000'):
+            percentage = None
+        holding.unrealized_pnl_percentage = percentage
+
+
+def acquire_sync_lock(user_id: int) -> Optional[str]:
+    """Take the per-user sync lock; returns the owner token, or None if held.
+    Blocking (Redis): call via run_sync."""
+    token = uuid.uuid4().hex
+    conn = raw_redis()
+    if conn is not None:
         try:
-            if user_id in self.sync_in_progress:
-                return {
-                    "success": False,
-                    "message": "Sync already in progress for this user",
-                    "status": "in_progress"
-                }
-            
-            self.sync_in_progress[user_id] = True
-            sync_start_time = datetime.utcnow()
-            
+            return token if conn.set(f"sync_lock:{user_id}", token, nx=True, ex=SYNC_LOCK_TTL_SECONDS) else None
+        except Exception as e:
+            logger.warning("Sync lock unavailable in Redis, using a process-local lock: %s", e)
+    if user_id in _local_sync_locks:
+        return None
+    _local_sync_locks[user_id] = token
+    return token
+
+
+def release_sync_lock(user_id: int, token: str) -> None:
+    """Release the lock only if this token still owns it. Blocking: call via run_sync."""
+    if _local_sync_locks.get(user_id) == token:
+        _local_sync_locks.pop(user_id, None)
+        return
+    conn = raw_redis()
+    if conn is None:
+        return
+    try:
+        conn.eval(_RELEASE_LOCK_SCRIPT, 1, f"sync_lock:{user_id}", token)
+    except Exception as e:
+        logger.warning("Could not release sync lock for user %s (expires on its own): %s", user_id, e)
+
+
+def sync_lock_held(user_id: int) -> bool:
+    if user_id in _local_sync_locks:
+        return True
+    conn = raw_redis()
+    if conn is None:
+        return False
+    try:
+        return bool(conn.exists(f"sync_lock:{user_id}"))
+    except Exception:
+        return False
+
+
+class AdvancedPortfolioSync:
+    """Portfolio synchronization with the calling user's own Binance account"""
+
+    async def sync_user_portfolio(self, user: User, db: Session) -> Dict[str, Any]:
+        """Sync holdings to the account's balances.
+
+        Returns the result on success. On any failure the user's
+        last_sync_status / sync_error_message are recorded and an APIError is
+        raised, so a failed sync is never a 2xx.
+        """
+        user_id = user.id
+        token = await run_sync(acquire_sync_lock, user_id)
+        if token is None:
+            raise SyncInProgressError()
+
+        try:
+            sync_start_time = utcnow_naive()
             logger.info(f"🔄 Starting portfolio sync for user {user_id}")
-            
-            # Get Binance balances (blocking call offloaded to a thread)
-            binance_balances = await run_sync(self.binance_service.get_balances)
-            if not binance_balances:
-                return {
-                    "success": False,
-                    "message": "Failed to retrieve Binance balances",
-                    "error": "binance_connection_failed"
-                }
-            
-            # Get current prices for all assets
-            prices = await self._get_asset_prices(binance_balances)
-            
-            # Process and categorize assets
+
+            connection = await get_user_connection(user)
+            client = connection.client
+
+            # An empty list here is a real, empty account; errors raise.
+            binance_balances = await run_sync(get_balances, client)
+            all_tickers = await run_sync(client.get_all_tickers)
+            tickers = {t['symbol']: Decimal(str(t['price'])) for t in all_tickers}
+            prices = {b['asset']: usd_price(b['asset'], tickers) for b in binance_balances}
+
             processed_assets = self._process_assets(binance_balances, prices)
-            
-            # Update database
-            sync_results = await self._update_portfolio_database(
-                user_id, processed_assets, db
-            )
-            
-            sync_end_time = datetime.utcnow()
+            sync_results = self._update_portfolio_database(user_id, processed_assets, db)
+
+            sync_end_time = utcnow_naive()
             sync_duration = (sync_end_time - sync_start_time).total_seconds()
-            
-            # Update user's last sync information
-            user = db.query(User).filter(User.id == user_id).first()
-            if user:
-                user.last_sync_at = sync_end_time
-                user.last_sync_status = "success"
-                db.commit()
-            
+
+            user.last_sync_at = sync_end_time
+            user.last_sync_status = "success"
+            user.sync_error_message = None
+            db.commit()
+
             logger.info(f"✅ Portfolio sync completed for user {user_id} in {sync_duration:.2f}s")
-            
+
             return {
                 "success": True,
                 "message": "Portfolio sync completed successfully",
                 "sync_results": sync_results,
                 "duration_seconds": sync_duration,
-                "synced_at": sync_end_time.isoformat(),
+                "synced_at": sync_end_time.isoformat() + "Z",
                 "total_assets": len(processed_assets),
+                "unpriced_assets": [a["asset"] for a in processed_assets if a["price_usd"] is None],
                 "categories": {
                     "major_coins": len([a for a in processed_assets if a["category"] == "major"]),
                     "stablecoins": len([a for a in processed_assets if a["category"] == "stable"]),
