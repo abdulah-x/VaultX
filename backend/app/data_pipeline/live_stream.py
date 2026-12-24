@@ -20,8 +20,7 @@ from binance.client import AsyncClient
 from binance.streams import BinanceSocketManager
 from tenacity import retry, wait_exponential, retry_if_not_exception_type, before_sleep_log
 
-from core.config import settings
-from core.redis_streams import redis_streams
+from core.redis_streams import redis_streams, to_pair_symbol
 from database.connection import SessionLocal
 from database.models import Asset, Holding
 
@@ -30,6 +29,15 @@ logger = logging.getLogger(__name__)
 DEFAULT_WATCHLIST = ["BTCUSDT", "ETHUSDT", "SOLUSDT", "BNBUSDT"]
 RECONNECT_DELAY_SECONDS = 5
 MAX_RECONNECT_DELAY_SECONDS = 60
+HEARTBEAT_NAME = "price-ingest"
+# Every subscribed symbol emits a 24hrTicker message about once a second, so
+# this much silence means the connection is dead even if the socket looks open.
+STREAM_SILENCE_TIMEOUT_SECONDS = 30
+WATCHLIST_REFRESH_SECONDS = 180
+
+
+class StreamStalledError(Exception):
+    """The Binance stream ended or went silent; the caller should reconnect."""
 
 
 def _get_watch_symbols() -> list[str]:
@@ -43,17 +51,14 @@ def _get_watch_symbols() -> list[str]:
             .distinct()
             .all()
         )
-        held_symbols = {f"{symbol.upper()}USDT" for (symbol,) in held if symbol.upper() != "USDT"}
     finally:
         db.close()
+    held_symbols = {pair for (symbol,) in held if (pair := to_pair_symbol(symbol))}
     return sorted(held_symbols | set(DEFAULT_WATCHLIST))
 
 
 async def _handle_tick(symbol: str, msg: dict) -> None:
     """Parse one Binance 24hrTicker message and push it onto the Redis stream."""
-    if msg.get("e") == "error":
-        logger.warning("Binance stream error for %s: %s", symbol, msg)
-        return
     price = msg.get("c")  # 24hrTicker's last-traded price field
     event_time_ms = msg.get("E")
     if price is None or event_time_ms is None:
