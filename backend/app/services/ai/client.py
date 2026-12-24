@@ -85,8 +85,11 @@ class GeminiClientManager:
         result = await self._invoke_with_retry(chain, context, question)
         return result.content
 
+    # ChatGoogleGenerativeAI already makes up to 2 attempts per call on the same
+    # transient errors (hard-coded in langchain_google_genai.chat_models, not
+    # configurable), so 2 attempts here caps one request at 4 Gemini calls.
     @retry(
-        stop=stop_after_attempt(3),
+        stop=stop_after_attempt(2),
         wait=wait_exponential(multiplier=1, min=1, max=8),
         retry=retry_if_exception_type(GEMINI_RETRYABLE_EXCEPTIONS),
         reraise=True,
