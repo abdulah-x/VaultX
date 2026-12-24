@@ -14,8 +14,10 @@ from collections import defaultdict, deque
 from decimal import Decimal
 from typing import Dict, Optional
 
+from services.analytics.symbols import USD_QUOTE_ASSETS
+
 # Fees are charged in whatever asset Binance picked; these are treated as $1.
-STABLECOINS = {"USDT", "USDC", "BUSD", "DAI", "TUSD", "USDP"}
+STABLECOINS = USD_QUOTE_ASSETS
 
 # Binance discounts spot fees ~25% when they're paid in BNB.
 BNB_DISCOUNT_RATE = Decimal("0.25")
