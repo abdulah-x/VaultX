@@ -1,131 +1,204 @@
 """
 Google OAuth Authentication Endpoints
 """
-from fastapi import APIRouter, HTTPException, Depends, Request
-from pydantic import BaseModel
+from fastapi import APIRouter, Depends, Request, Response
+from pydantic import BaseModel, Field
 from typing import Dict, Any, Optional
 from datetime import datetime
-import os
-import requests
+import logging
+import re
+
+from google.auth import exceptions as google_exceptions
 from google.oauth2 import id_token
 from google.auth.transport import requests as google_requests
+from sqlalchemy import func
+from sqlalchemy.orm import Session
+from starlette.concurrency import run_in_threadpool
 
-
-from core.dependencies import get_db
+from core.dependencies import ACCOUNT_DISABLED_MESSAGE, get_db
 from database.models import User
 from core.auth import auth_manager
 from core.config import settings
 from core.audit import log_audit_event
-from sqlalchemy.orm import Session
+from core.errors import (
+    APIError,
+    AuthenticationError,
+    AuthorizationError,
+    DatabaseError,
+    ServiceUnavailableError,
+)
+from core.redis_client import redis_client
+from core.validators import (
+    MAX_EMAIL_LENGTH,
+    MAX_NAME_LENGTH,
+    get_client_ip,
+    strip_control_chars,
+)
+
+logger = logging.getLogger(__name__)
 
 router = APIRouter(prefix="/api/auth", tags=["Google OAuth"])
 
-# Environment variables
-GOOGLE_CLIENT_ID = settings.google_client_id
+INVALID_GOOGLE_TOKEN_MESSAGE = "Google sign-in failed. Please try again."
+
+_USERNAME_STRIP_RE = re.compile(r'[^A-Za-z0-9._]')
 
 
 # Pydantic models
 class GoogleLoginRequest(BaseModel):
-    token: str
-    context: str = "signup"  # "signup" or "login"
+    token: str = Field(min_length=1, max_length=8192)
+    context: str = Field(default="signup", max_length=20)  # "signup" or "login"
 
 class GoogleAuthResponse(BaseModel):
     success: bool
     message: str
     data: Optional[Dict[str, Any]] = None
 
+
+def _google_client_id() -> Optional[str]:
+    return (settings.google_client_id or "").strip() or None
+
+
+def _verify_google_token(token: str, client_id: str) -> Dict[str, Any]:
+    """Blocking: fetches Google's signing certificates over HTTPS."""
+    return id_token.verify_oauth2_token(
+        token,
+        google_requests.Request(),
+        client_id,
+        clock_skew_in_seconds=60
+    )
+
+
+def _clean_name(value: Any) -> Optional[str]:
+    if not isinstance(value, str):
+        return None
+    return strip_control_chars(value).strip()[:MAX_NAME_LENGTH] or None
+
+
+def _available_username(db: Session, email: str) -> str:
+    """A username derived from the email's local part that no account holds, in any case."""
+    base = _USERNAME_STRIP_RE.sub("", email.split("@")[0])[:40]
+    if len(base) < 3 or not any(ch.isalnum() for ch in base):
+        base = "user"
+    username = base
+    counter = 1
+    while db.query(User).filter(func.lower(User.username) == username.lower()).first():
+        username = f"{base}{counter}"
+        counter += 1
+    return username
+
+
+def _user_payload(user: User) -> Dict[str, Any]:
+    return {
+        "id": user.id,
+        "email": user.email,
+        "username": user.username,
+        "first_name": user.first_name,
+        "last_name": user.last_name,
+        "is_verified": bool(user.is_verified),
+        "created_at": user.created_at.isoformat() if user.created_at else None
+    }
+
+
 @router.post("/google/login", response_model=GoogleAuthResponse)
 async def google_login(
     request: GoogleLoginRequest,
     http_request: Request,
+    response: Response,
     db: Session = Depends(get_db)
 ):
     """
     Login or Signup with Google
-    Accepts an access token or ID token from the frontend
+    Accepts an ID token from the frontend
     """
+    # google-auth skips the audience check entirely when the audience is None,
+    # which would accept an ID token issued to any other Google OAuth client.
+    client_id = _google_client_id()
+    if not client_id:
+        raise ServiceUnavailableError("Google sign-in is not configured")
+
+    client_ip = get_client_ip(http_request)
+    user_agent = http_request.headers.get("user-agent", "unknown")
+
     try:
-        # Verify ID token
-        # Using GoogleLogin component returns an ID Token (in credential field)
         try:
-            token = request.token
-            id_info = id_token.verify_oauth2_token(
-                token, 
-                google_requests.Request(), 
-                GOOGLE_CLIENT_ID,
-                clock_skew_in_seconds=60
-            )
-        except ValueError as e:
-             print(f"Token Verification Error: {str(e)}")
-             raise HTTPException(status_code=400, detail=f"Invalid Google token: {str(e)}")
+            id_info = await run_in_threadpool(_verify_google_token, request.token, client_id)
+        except google_exceptions.TransportError as e:
+            logger.error("Could not reach Google to verify an ID token: %s", type(e).__name__)
+            raise ServiceUnavailableError("Google sign-in is temporarily unavailable")
+        except (ValueError, google_exceptions.GoogleAuthError) as e:
+            # The library message names what was wrong with the token and can
+            # echo the token itself; neither goes back to the caller.
+            logger.warning("Google ID token rejected: %s", type(e).__name__)
+            raise AuthenticationError(INVALID_GOOGLE_TOKEN_MESSAGE)
 
         email = id_info.get("email")
-        email_verified = id_info.get("email_verified")
         google_id = id_info.get("sub")
-        picture = id_info.get("picture")
-        given_name = id_info.get("given_name", "")
-        family_name = id_info.get("family_name", "")
-        
-        if not email_verified:
-            raise HTTPException(status_code=400, detail="Google email not verified")
 
-        # Check if user exists
-        existing_user = db.query(User).filter(User.email == email).first()
-        
+        if (
+            not isinstance(email, str)
+            or not google_id
+            or id_info.get("email_verified") is not True
+            or len(email) > MAX_EMAIL_LENGTH
+        ):
+            raise AuthenticationError(INVALID_GOOGLE_TOKEN_MESSAGE)
+
+        email = email.strip().lower()
+        google_id = str(google_id)
+
+        if email == settings.demo_user_email.strip().lower():
+            raise AuthenticationError(INVALID_GOOGLE_TOKEN_MESSAGE)
+
+        existing_user = db.query(User).filter(
+            func.lower(User.email) == email
+        ).order_by((User.email == email).desc(), User.id).first()
+
         if existing_user:
-            # Login
             if not existing_user.is_active:
-                raise HTTPException(status_code=403, detail="Account is disabled")
-            
-            # Update info if needed
+                raise AuthorizationError(ACCOUNT_DISABLED_MESSAGE)
+
+            if not existing_user.is_verified:
+                # Nobody has ever proven they own this address to us, so whoever
+                # registered the account may not be the person Google has just
+                # vouched for. Their password and sessions must not survive the
+                # hand-over, or they would keep access to the real owner's account.
+                if not redis_client.invalidate_tokens_before_now(existing_user.id):
+                    raise ServiceUnavailableError("Google sign-in is temporarily unavailable")
+                existing_user.hashed_password = await run_in_threadpool(
+                    auth_manager.unusable_password_hash
+                )
+                existing_user.is_verified = True
+                auth_manager.invalidate_user_sessions(db, existing_user.id)
+                log_audit_event(db, existing_user.id, "password_invalidated",
+                                 "Unverified account claimed via Google sign-in; password and sessions revoked",
+                                 entity_type="user", entity_id=existing_user.id,
+                                 ip_address=client_ip, user_agent=user_agent)
+
             existing_user.last_login = datetime.utcnow()
             if not existing_user.oauth_id:
                 existing_user.oauth_id = google_id
                 existing_user.oauth_provider = "google"
-                
-            db.commit()
 
-            # Generate token
-            access_token = auth_manager.create_access_token({"sub": str(existing_user.id)})
+            db.commit()
+            db.refresh(existing_user)
+
+            access_token = auth_manager.create_access_token(
+                {"sub": str(existing_user.id), "username": existing_user.username}
+            )
 
             log_audit_event(db, existing_user.id, "login", f"User '{existing_user.username}' logged in via Google",
                              entity_type="user", entity_id=existing_user.id,
-                             ip_address=http_request.client.host if http_request.client else "unknown",
-                             user_agent=http_request.headers.get("user-agent", "unknown"))
+                             ip_address=client_ip, user_agent=user_agent)
 
-            return GoogleAuthResponse(
-                success=True,
-                message="Login successful",
-                data={
-                    "access_token": access_token,
-                    "token_type": "bearer",
-                    "user": {
-                        "id": existing_user.id,
-                        "email": existing_user.email,
-                        "username": existing_user.username,
-                        "first_name": existing_user.first_name,
-                        "last_name": existing_user.last_name,
-                        "is_verified": True,
-                        "created_at": existing_user.created_at.isoformat() if existing_user.created_at else None
-                    }
-                }
-            )
+            message = "Login successful"
+            user = existing_user
         else:
-            # Signup
-            # Create unique username
-            base_username = email.split('@')[0]
-            username = base_username
-            counter = 1
-            while db.query(User).filter(User.username == username).first():
-                username = f"{base_username}{counter}"
-                counter += 1
-            
             new_user = User(
                 email=email,
-                username=username,
-                first_name=given_name,
-                last_name=family_name,
-                hashed_password=auth_manager.get_password_hash(os.urandom(32).hex()),
+                username=_available_username(db, email),
+                first_name=_clean_name(id_info.get("given_name")),
+                last_name=_clean_name(id_info.get("family_name")),
+                hashed_password=await run_in_threadpool(auth_manager.unusable_password_hash),
                 is_active=True,
                 is_verified=True,
                 oauth_provider="google",
@@ -133,38 +206,37 @@ async def google_login(
                 created_at=datetime.utcnow(),
                 updated_at=datetime.utcnow()
             )
-            
+
             db.add(new_user)
             db.commit()
             db.refresh(new_user)
 
-            access_token = auth_manager.create_access_token({"sub": str(new_user.id)})
+            access_token = auth_manager.create_access_token(
+                {"sub": str(new_user.id), "username": new_user.username}
+            )
 
             log_audit_event(db, new_user.id, "register", f"User '{new_user.username}' registered via Google",
                              entity_type="user", entity_id=new_user.id,
-                             ip_address=http_request.client.host if http_request.client else "unknown",
-                             user_agent=http_request.headers.get("user-agent", "unknown"))
+                             ip_address=client_ip, user_agent=user_agent)
 
-            return GoogleAuthResponse(
-                success=True,
-                message="Account created successfully",
-                data={
-                    "access_token": access_token,
-                    "token_type": "bearer",
-                    "user": {
-                        "id": new_user.id,
-                        "email": new_user.email,
-                        "username": new_user.username,
-                        "first_name": new_user.first_name,
-                        "last_name": new_user.last_name,
-                        "is_verified": True,
-                        "created_at": new_user.created_at.isoformat()
-                    }
-                }
-            )
+            message = "Account created successfully"
+            user = new_user
 
-    except HTTPException:
+        response.headers["Cache-Control"] = "no-store"
+        response.headers["Pragma"] = "no-cache"
+        return GoogleAuthResponse(
+            success=True,
+            message=message,
+            data={
+                "access_token": access_token,
+                "token_type": "bearer",
+                "user": _user_payload(user)
+            }
+        )
+
+    except APIError:
         raise
-    except Exception as e:
-        print(f"Google login error: {str(e)}")
-        raise HTTPException(status_code=500, detail="Internal authentication error")
+    except Exception:
+        db.rollback()
+        logger.exception("Google login failed (ip=%s)", client_ip)
+        raise DatabaseError("Internal authentication error")
