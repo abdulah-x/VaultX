@@ -300,10 +300,11 @@ if MARKET_DATA_AVAILABLE:
 
 if ORDERS_AVAILABLE:
     app.include_router(orders_router, prefix="/api", tags=["Orders"])
+    print("✅ Orders routes registered")
 
 if EXPORTS_AVAILABLE:
     app.include_router(exports_router, prefix="/api", tags=["Exports"])
-    print("✅ Orders routes registered")
+    print("✅ Exports routes registered")
 
 if PORTFOLIO_ANALYTICS_AVAILABLE:
     app.include_router(portfolio_analytics_router, prefix="/api", tags=["Portfolio Analytics"])
@@ -588,7 +589,7 @@ async def api_info():
     if ADVANCED_PNL_AVAILABLE:
         advanced_endpoints["advanced_pnl"] = {
             "comprehensive": "/api/pnl/comprehensive",
-            "summary": "/api/pnl/summary",
+            "summary": "/api/pnl/advanced-summary",
             "performance": "/api/pnl/performance"
         }
 
