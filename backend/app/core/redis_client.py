@@ -1,307 +1,380 @@
 """
-Redis client for token blacklisting and caching
+Redis client for token revocation, OTP storage and rate limiting.
+
+Behaviour when Redis is unreachable (decided once, applied everywhere here):
+
+* Revocation reads (`is_token_blacklisted`, `get_token_epoch`) fail CLOSED:
+  a token whose revocation state cannot be confirmed is treated as revoked.
+* Writes (`blacklist_token`, `invalidate_tokens_before_now`, `store_otp`,
+  `acquire_cooldown`) return False so the caller can refuse the operation
+  instead of reporting a revocation or a code that was never recorded.
+* Rate limits fall back to per-process counters. With several workers the
+  effective limit is multiplied by the worker count for the length of the
+  outage, but it never silently disappears.
+
+The connection is re-tried on use (at most once per RECONNECT_INTERVAL_SECONDS),
+so a worker that started while Redis was down picks it up again by itself.
 """
-import redis
+import hashlib
+import hmac
 import json
 import logging
-from typing import Optional, Any
-from datetime import datetime, timedelta
 import os
+import threading
+import time
+from typing import Any, Callable, Dict, List, Optional, Tuple
+
+import redis
 from dotenv import load_dotenv
 
 load_dotenv()
 
 logger = logging.getLogger(__name__)
 
+RECONNECT_INTERVAL_SECONDS = 5
+SOCKET_TIMEOUT_SECONDS = 2
+
+# Longest user-derived key suffix stored verbatim; anything longer (or holding
+# characters that don't belong in a key) is replaced by its SHA-256.
+_MAX_KEY_PART_LENGTH = 96
+_SAFE_KEY_CHARS = frozenset(
+    "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789:._@+-"
+)
+
+# Raw-token blacklist keys were written before keys were hashed; they are only
+# still consulted for tokens short enough to have been one of ours.
+_LEGACY_BLACKLIST_MAX_TOKEN_LENGTH = 2048
+
+_MEMORY_COUNTER_LIMIT = 10_000
+
+
+class _RedisUnavailable(Exception):
+    """Redis could not serve this command."""
+
+
+def now_us() -> int:
+    """Current UTC time in integer microseconds since the Unix epoch."""
+    return time.time_ns() // 1000
+
+
+def _sha256(value: str) -> str:
+    return hashlib.sha256(value.encode("utf-8", "surrogatepass")).hexdigest()
+
+
+def bounded_key_part(value: Any) -> str:
+    """A key suffix of bounded size built from caller-supplied text."""
+    text = str(value)
+    if len(text) <= _MAX_KEY_PART_LENGTH and all(ch in _SAFE_KEY_CHARS for ch in text):
+        return text
+    return f"h:{_sha256(text)}"
+
+
 class RedisClient:
-    """Redis client for token blacklisting and session management"""
-    
+    """Redis-backed token revocation, OTP storage and rate limiting"""
+
     def __init__(self):
-        # Use Redis URL from environment or default to local Redis
-        redis_url = os.getenv("REDIS_URL", "redis://localhost:6379/0")
-        
+        self._url = os.getenv("REDIS_URL", "redis://localhost:6379/0")
+        self.redis_client: Optional[redis.Redis] = None
+        self.connected = False
+        self._next_retry = 0.0
+        self._lock = threading.Lock()
+        self._memory_counters: Dict[str, List[float]] = {}
+        self._connect(startup=True)
+
+    # ---- Connection handling ----
+
+    def _connect(self, startup: bool = False) -> bool:
         try:
-            # Try to connect to Redis
-            self.redis_client = redis.from_url(redis_url, decode_responses=True)
-            # Test connection
-            self.redis_client.ping()
-            self.connected = True
-            print("✅ Redis connected for token blacklisting")
-        except (redis.ConnectionError, redis.TimeoutError) as e:
-            print(f"⚠️  Redis not available: {e}")
-            print("🔄 Falling back to in-memory token blacklist")
-            self.redis_client = None
-            self.connected = False
-            # Fallback to in-memory storage
-            self._memory_blacklist = set()
-    
-    def blacklist_token(self, token: str, expires_in_seconds: int) -> bool:
-        """
-        Add token to blacklist with expiration
-        
-        Args:
-            token: JWT token to blacklist
-            expires_in_seconds: How long to keep the token blacklisted
-            
-        Returns:
-            bool: True if successfully blacklisted
-        """
-        try:
-            if self.connected:
-                # Store in Redis with expiration
-                key = f"blacklist:{token}"
-                return self.redis_client.setex(key, expires_in_seconds, "blacklisted")
-            else:
-                # Fallback to in-memory storage
-                self._memory_blacklist.add(token)
-                return True
-        except Exception as e:
-            print(f"❌ Error blacklisting token: {e}")
+            client = redis.from_url(
+                self._url,
+                decode_responses=True,
+                socket_timeout=SOCKET_TIMEOUT_SECONDS,
+                socket_connect_timeout=SOCKET_TIMEOUT_SECONDS,
+            )
+            client.ping()
+        except redis.AuthenticationError:
+            message = (
+                "Redis rejected the credentials in REDIS_URL. Check that the password "
+                "matches the one Redis was started with (REDIS_PASSWORD)."
+            )
+            if startup:
+                # `from None`: the chained traceback adds nothing an operator
+                # needs and walks through frames holding the connection URL.
+                raise RuntimeError(message) from None
+            logger.error(message)
+            self._mark_down()
             return False
-    
-    def is_token_blacklisted(self, token: str) -> bool:
-        """
-        Check if token is blacklisted
-        
-        Args:
-            token: JWT token to check
-            
-        Returns:
-            bool: True if token is blacklisted
-        """
+        except (redis.RedisError, OSError, ValueError) as e:
+            if startup and isinstance(e, ValueError):
+                raise RuntimeError("REDIS_URL is not a valid Redis URL.") from None
+            logger.warning(
+                "Redis unavailable (%s); token checks fail closed and rate limits are "
+                "per-process until it returns", type(e).__name__
+            )
+            self._mark_down()
+            return False
+        self.redis_client = client
+        self.connected = True
+        logger.info("Redis connected")
+        return True
+
+    def _mark_down(self) -> None:
+        self.connected = False
+        self._next_retry = time.monotonic() + RECONNECT_INTERVAL_SECONDS
+
+    def _client(self) -> redis.Redis:
+        if self.connected and self.redis_client is not None:
+            return self.redis_client
+        if time.monotonic() >= self._next_retry:
+            with self._lock:
+                if self.connected and self.redis_client is not None:
+                    return self.redis_client
+                if time.monotonic() >= self._next_retry and self._connect():
+                    return self.redis_client
+        raise _RedisUnavailable()
+
+    def _run(self, fn: Callable[[redis.Redis], Any]) -> Any:
+        """Run one Redis operation, raising _RedisUnavailable if it cannot complete."""
+        client = self._client()
         try:
-            if self.connected:
-                key = f"blacklist:{token}"
-                return self.redis_client.exists(key) == 1
-            else:
-                # Check in-memory storage
-                return token in self._memory_blacklist
-        except Exception as e:
-            print(f"❌ Error checking token blacklist: {e}")
-            # Fail CLOSED: if we can't confirm a token is *not* revoked (e.g. Redis
-            # is briefly unreachable), treat it as blacklisted so a logged-out or
-            # revoked token can't be replayed during the outage. The caller turns
-            # this into a 401, forcing a fresh login rather than silently trusting
-            # a token whose revocation state is unknown.
+            return fn(client)
+        except (redis.ConnectionError, redis.TimeoutError, OSError) as e:
+            logger.warning("Redis connection lost (%s)", type(e).__name__)
+            self._mark_down()
+            raise _RedisUnavailable() from e
+        except redis.RedisError as e:
+            logger.error("Redis command failed: %s", type(e).__name__)
+            raise _RedisUnavailable() from e
+
+    # ---- Token blacklist ----
+
+    @staticmethod
+    def _blacklist_key(token: str) -> str:
+        return f"blacklist:{_sha256(token)}"
+
+    def blacklist_token(self, token: str, expires_in_seconds: int) -> bool:
+        """Blacklist a token for its remaining lifetime. False if it could not be recorded."""
+        if expires_in_seconds <= 0:
+            return False
+        try:
+            return bool(self._run(
+                lambda r: r.setex(self._blacklist_key(token), int(expires_in_seconds), "blacklisted")
+            ))
+        except _RedisUnavailable:
+            return False
+
+    def is_token_blacklisted(self, token: str) -> bool:
+        """True if the token is blacklisted, or if that cannot be ruled out."""
+        keys = [self._blacklist_key(token)]
+        if len(token) <= _LEGACY_BLACKLIST_MAX_TOKEN_LENGTH:
+            keys.append(f"blacklist:{token}")
+        try:
+            return self._run(lambda r: r.exists(*keys)) > 0
+        except _RedisUnavailable:
             return True
-    
+
     # ---- Per-user token revocation epoch ----
     #
-    # change_password / logout-all-devices used to only delete UserSession
-    # rows, but nothing ever reads that table to gate a request -- so a
-    # stolen JWT stayed fully valid until its own ~30min expiry regardless.
-    # This gives those flows a real effect: every token whose `iat` predates
-    # the stored epoch is rejected by get_current_user, without needing a
-    # DB/session lookup on every request.
+    # change_password / password reset / logout-all-devices revoke every
+    # outstanding token for a user by recording the instant it happened;
+    # resolve_user_from_token (core/dependencies.py) rejects any token issued
+    # at or before it. Both sides use integer microseconds (`iat_us` claim) so
+    # a login in the same second as the revocation is still ordered correctly.
 
     def invalidate_tokens_before_now(self, user_id: int, ttl_seconds: int = 30 * 24 * 3600) -> bool:
-        """Mark every token issued before this instant as revoked for this user."""
+        """Mark every token issued up to this instant as revoked for this user."""
         try:
-            epoch = datetime.utcnow().timestamp()
-            if self.connected:
-                return bool(self.redis_client.setex(f"token_epoch:{user_id}", ttl_seconds, epoch))
-            if not hasattr(self, "_memory_token_epoch"):
-                self._memory_token_epoch = {}
-            self._memory_token_epoch[user_id] = epoch
-            return True
-        except Exception as e:
-            logger.warning("Could not set token revocation epoch for user %s: %s", user_id, e)
+            return bool(self._run(
+                lambda r: r.setex(f"token_epoch:{int(user_id)}", ttl_seconds, now_us())
+            ))
+        except _RedisUnavailable:
+            logger.warning("Could not set token revocation epoch for user %s", user_id)
             return False
 
-    def get_token_epoch(self, user_id: int) -> Optional[float]:
-        """The revocation cutoff for a user, or None if nothing has ever revoked their tokens."""
+    def get_token_epoch(self, user_id: int) -> Optional[int]:
+        """The user's revocation cutoff in microseconds, or None if never revoked."""
         try:
-            if self.connected:
-                value = self.redis_client.get(f"token_epoch:{user_id}")
-                return float(value) if value is not None else None
-            return getattr(self, "_memory_token_epoch", {}).get(user_id)
-        except Exception as e:
-            logger.warning("Could not read token revocation epoch for user %s: %s", user_id, e)
-            # Fail closed, same as the blacklist: if we can't confirm a
-            # revocation is *not* in effect, treat every token as revoked
-            # rather than silently trusting one during a Redis outage.
-            return datetime.utcnow().timestamp()
+            value = self._run(lambda r: r.get(f"token_epoch:{int(user_id)}"))
+        except _RedisUnavailable:
+            return now_us()
+        if value is None:
+            return None
+        try:
+            epoch = float(value)
+        except ValueError:
+            return now_us()
+        # Epochs written before the microsecond format are float seconds.
+        if epoch < 1e12:
+            epoch *= 1_000_000
+        return int(epoch)
 
-    # ---- OTP storage (email verification / registration codes) ----
+    # ---- OTP storage (email verification codes) ----
 
     def store_otp(self, email: str, otp: str, expires_in_seconds: int = 600, max_attempts: int = 3) -> bool:
-        """Store an OTP for an email with an expiry and attempt counter.
+        """Store an OTP for an email with an expiry; resets its attempt counter.
 
         The attempt counter lives in its own key (see verify_otp) so it can be
-        incremented atomically via Redis INCR, rather than embedded in this
-        JSON payload and updated via a non-atomic GET-then-SETEX.
+        incremented atomically via INCR.
         """
+        part = bounded_key_part(email)
         payload = json.dumps({"otp": otp, "max_attempts": max_attempts})
+
+        def op(r: redis.Redis) -> bool:
+            pipe = r.pipeline(transaction=True)
+            pipe.delete(f"otp_attempts:{part}")
+            pipe.setex(f"otp:{part}", expires_in_seconds, payload)
+            return bool(pipe.execute()[1])
+
         try:
-            if self.connected:
-                # Clear any leftover attempt counter from a previous OTP for
-                # this email before the new one starts accumulating attempts.
-                self.redis_client.delete(f"otp_attempts:{email}")
-                return bool(self.redis_client.setex(f"otp:{email}", expires_in_seconds, payload))
-            # in-memory fallback
-            if not hasattr(self, "_memory_otp"):
-                self._memory_otp = {}
-            self._memory_otp[email] = {
-                "otp": otp,
-                "attempts": 0,
-                "max_attempts": max_attempts,
-                "expires_at": datetime.utcnow() + timedelta(seconds=expires_in_seconds),
-            }
-            return True
-        except Exception as e:
-            print(f"❌ Error storing OTP: {e}")
+            return self._run(op)
+        except _RedisUnavailable:
             return False
 
-    def verify_otp(self, email: str, otp: str) -> tuple[bool, str]:
-        """Verify an OTP, enforcing expiry and a max-attempts limit.
+    def verify_otp(self, email: str, otp: str) -> Tuple[bool, str]:
+        """Verify an OTP, enforcing expiry and a max-attempts limit."""
+        part = bounded_key_part(email)
+        key = f"otp:{part}"
+        attempts_key = f"otp_attempts:{part}"
 
-        The attempt count is tracked via Redis INCR (atomic even under
-        concurrent requests) instead of a read-modify-write on the OTP's own
-        JSON blob, which let concurrent guesses race past max_attempts.
-        """
-        try:
-            if self.connected:
-                key = f"otp:{email}"
-                attempts_key = f"otp_attempts:{email}"
-                raw = self.redis_client.get(key)
-                if not raw:
-                    return False, "No OTP found or it has expired"
-                data = json.loads(raw)
-                max_attempts = data["max_attempts"]
-
-                attempts = self.redis_client.incr(attempts_key)
-                if attempts == 1:
-                    ttl = self.redis_client.ttl(key)
-                    self.redis_client.expire(attempts_key, ttl if ttl and ttl > 0 else 600)
-                if attempts > max_attempts:
-                    self.redis_client.delete(key, attempts_key)
-                    return False, "Too many failed attempts"
-
-                if data["otp"] == otp:
-                    self.redis_client.delete(key, attempts_key)
-                    return True, "OTP verified successfully"
-                return False, f"Invalid OTP. {max_attempts - attempts} attempts remaining"
-
-            # in-memory fallback
-            store = getattr(self, "_memory_otp", {})
-            data = store.get(email)
-            if not data:
+        def op(r: redis.Redis) -> Tuple[bool, str]:
+            raw = r.get(key)
+            if not raw:
                 return False, "No OTP found or it has expired"
-            if datetime.utcnow() > data["expires_at"]:
-                store.pop(email, None)
-                return False, "OTP has expired"
-            if data["otp"] == otp:
-                store.pop(email, None)
-                return True, "OTP verified successfully"
-            data["attempts"] += 1
-            if data["attempts"] >= data["max_attempts"]:
-                store.pop(email, None)
+            data = json.loads(raw)
+            max_attempts = data["max_attempts"]
+
+            attempts = r.incr(attempts_key)
+            if attempts == 1:
+                ttl = r.ttl(key)
+                r.expire(attempts_key, ttl if ttl and ttl > 0 else 600)
+            if attempts > max_attempts:
+                r.delete(key, attempts_key)
                 return False, "Too many failed attempts"
-            return False, f"Invalid OTP. {data['max_attempts'] - data['attempts']} attempts remaining"
-        except Exception as e:
-            print(f"❌ Error verifying OTP: {e}")
+
+            if hmac.compare_digest(str(data["otp"]), str(otp)):
+                r.delete(key, attempts_key)
+                return True, "OTP verified successfully"
+            return False, f"Invalid OTP. {max_attempts - attempts} attempts remaining"
+
+        try:
+            return self._run(op)
+        except _RedisUnavailable:
             return False, "OTP verification error"
 
-    def register_failed_login(self, identifier: str, window_seconds: int = 900) -> int:
-        """Count one failed login attempt and return the running total.
-
-        Keyed by "<ip>:<username>" so a shared NAT egress can't lock out an
-        unrelated account, and one attacker can't lock out a victim by spamming
-        their username from many IPs.
-
-        Atomic INCR, with EXPIRE set only on first write so the window is a fixed
-        period after the first failure rather than sliding forward on every
-        attempt (which would never expire under sustained attack).
-        """
-        if not self.connected:
-            return 0
+    def acquire_cooldown(self, key: str, seconds: int) -> bool:
+        """Start a cooldown; False if one is already running (or Redis is down)."""
         try:
-            key = f"login_fail:{identifier}"
-            count = self.redis_client.incr(key)
-            if count == 1:
-                self.redis_client.expire(key, window_seconds)
-            return int(count)
-        except Exception as e:
-            # Availability over enforcement: a Redis outage must not block logins.
-            logger.warning("Failed-login counter unavailable: %s", e)
+            return bool(self._run(
+                lambda r: r.set(f"cooldown:{bounded_key_part(key)}", "1", ex=seconds, nx=True)
+            ))
+        except _RedisUnavailable:
+            return False
+
+    def cooldown_remaining(self, key: str) -> int:
+        """Seconds left on a cooldown, 0 if none."""
+        try:
+            ttl = self._run(lambda r: r.ttl(f"cooldown:{bounded_key_part(key)}"))
+        except _RedisUnavailable:
             return 0
+        return ttl if ttl and ttl > 0 else 0
+
+    # ---- Rate limiting ----
+
+    def _memory_count(self, key: str, window_seconds: int) -> Tuple[int, int]:
+        now = time.monotonic()
+        with self._lock:
+            entry = self._memory_counters.get(key)
+            if entry is None or entry[1] <= now:
+                if len(self._memory_counters) >= _MEMORY_COUNTER_LIMIT:
+                    for stale in [k for k, v in self._memory_counters.items() if v[1] <= now]:
+                        del self._memory_counters[stale]
+                    if len(self._memory_counters) >= _MEMORY_COUNTER_LIMIT:
+                        self._memory_counters.clear()
+                entry = self._memory_counters[key] = [0, now + window_seconds]
+            entry[0] += 1
+            return int(entry[0]), max(1, int(entry[1] - now))
+
+    def _count(self, full_key: str, window_seconds: int) -> Tuple[int, int]:
+        """Atomically count one event in a fixed window: (running total, seconds left)."""
+        def op(r: redis.Redis) -> Tuple[int, int]:
+            # SET NX + INCR in one MULTI: the expiry is attached when the key is
+            # created, so the window is fixed from the first event and a crash
+            # can never leave a counter without a TTL.
+            pipe = r.pipeline(transaction=True)
+            pipe.set(full_key, 0, ex=window_seconds, nx=True)
+            pipe.incr(full_key)
+            pipe.ttl(full_key)
+            _, count, ttl = pipe.execute()
+            if ttl is None or ttl < 0:
+                r.expire(full_key, window_seconds)
+                ttl = window_seconds
+            return int(count), max(1, int(ttl))
+
+        try:
+            return self._run(op)
+        except _RedisUnavailable:
+            return self._memory_count(full_key, window_seconds)
+
+    def hit_rate_limit(self, key: str, limit: int, window_seconds: int) -> int:
+        """Count one event against a fixed-window limit.
+
+        Returns 0 while the caller is within `limit` events per window, otherwise
+        the number of seconds until the window resets (use it as Retry-After).
+        Check and increment are a single atomic step, so concurrent requests
+        cannot all slip under the limit.
+        """
+        count, ttl = self._count(f"ratelimit:{bounded_key_part(key)}", window_seconds)
+        return ttl if count > limit else 0
+
+    def clear_rate_limit(self, key: str) -> None:
+        """Forget the events counted for a key (e.g. after a successful login)."""
+        full_key = f"ratelimit:{bounded_key_part(key)}"
+        with self._lock:
+            self._memory_counters.pop(full_key, None)
+        try:
+            self._run(lambda r: r.delete(full_key))
+        except _RedisUnavailable:
+            pass
+
+    def incr_rate_counter(self, key: str, window_seconds: int) -> int:
+        """Generic fixed-window counter; returns the running total."""
+        return self._count(f"ratelimit:{bounded_key_part(key)}", window_seconds)[0]
+
+    def register_failed_login(self, identifier: str, window_seconds: int = 900) -> int:
+        """Count one failed login attempt and return the running total."""
+        return self._count(f"login_fail:{bounded_key_part(identifier)}", window_seconds)[0]
 
     def get_failed_login_count(self, identifier: str) -> int:
         """Current failed-login count for an identifier, 0 if unknown."""
-        if not self.connected:
-            return 0
+        full_key = f"login_fail:{bounded_key_part(identifier)}"
         try:
-            value = self.redis_client.get(f"login_fail:{identifier}")
+            value = self._run(lambda r: r.get(full_key))
             return int(value) if value else 0
-        except Exception as e:
-            logger.warning("Failed-login lookup unavailable: %s", e)
-            return 0
+        except _RedisUnavailable:
+            with self._lock:
+                entry = self._memory_counters.get(full_key)
+                return int(entry[0]) if entry and entry[1] > time.monotonic() else 0
 
     def clear_failed_logins(self, identifier: str) -> None:
         """Reset the counter after a successful login."""
-        if not self.connected:
-            return
+        full_key = f"login_fail:{bounded_key_part(identifier)}"
+        with self._lock:
+            self._memory_counters.pop(full_key, None)
         try:
-            self.redis_client.delete(f"login_fail:{identifier}")
-        except Exception as e:
-            logger.warning("Failed-login reset unavailable: %s", e)
-
-    def incr_rate_counter(self, key: str, window_seconds: int) -> int:
-        """Generic fixed-window counter; returns the running total.
-
-        Same shape as `register_failed_login` (atomic INCR, EXPIRE only on the
-        first write so the window doesn't slide forward under sustained load),
-        but for throttles that aren't about credentials — currently guest-session
-        creation, which is unauthenticated and therefore open to anyone.
-
-        Fails open (returns 0) on a Redis outage, matching every other throttle
-        here: availability of the product beats enforcement of a soft limit.
-        """
-        if not self.connected:
-            return 0
-        try:
-            full_key = f"ratelimit:{key}"
-            count = self.redis_client.incr(full_key)
-            if count == 1:
-                self.redis_client.expire(full_key, window_seconds)
-            return int(count)
-        except Exception as e:
-            logger.warning("Rate counter unavailable for %s: %s", key, e)
-            return 0
+            self._run(lambda r: r.delete(full_key))
+        except _RedisUnavailable:
+            pass
 
     def cleanup_expired_tokens(self):
-        """
-        Clean up expired tokens (Redis handles this automatically)
-        For in-memory storage, we rely on token natural expiration
-        """
-        if not self.connected:
-            # For in-memory storage, we could implement cleanup here
-            # but for simplicity, we'll rely on application restart
-            pass
-    
+        """Nothing to do: every key written here carries its own expiry."""
+
     def get_blacklist_stats(self) -> dict:
         """Get statistics about blacklisted tokens"""
         try:
-            if self.connected:
-                blacklist_keys = self.redis_client.keys("blacklist:*")
-                return {
-                    "blacklisted_tokens": len(blacklist_keys),
-                    "storage": "redis",
-                    "connected": True
-                }
-            else:
-                return {
-                    "blacklisted_tokens": len(self._memory_blacklist),
-                    "storage": "memory",
-                    "connected": False
-                }
-        except Exception as e:
-            return {
-                "error": str(e),
-                "blacklisted_tokens": 0,
-                "storage": "unknown",
-                "connected": False
-            }
+            count = self._run(lambda r: sum(1 for _ in r.scan_iter("blacklist:*", count=500)))
+            return {"blacklisted_tokens": count, "storage": "redis", "connected": True}
+        except _RedisUnavailable:
+            return {"blacklisted_tokens": 0, "storage": "unavailable", "connected": False}
 
 # Global Redis client instance
 redis_client = RedisClient()
