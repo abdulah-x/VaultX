@@ -78,6 +78,8 @@ VaultX/
 
 ## 🏗️ Architecture
 
+Diagrams: [frontend workflow](docs/frontend-workflow.png) · [backend request path](docs/backend-request-path.png) · [ingestion pipeline](docs/backend-ingestion-pipeline.png)
+
 **Frontend**: Next.js 15.5.4 + TypeScript, TailwindCSS, Inter & JetBrains Mono
 **Backend**: FastAPI (Python 3.11+)
 **Database**: PostgreSQL / TimescaleDB with SQLAlchemy ORM + Alembic migrations
