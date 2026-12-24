@@ -17,7 +17,9 @@ services:
     volumes:
       - postgres_data:/var/lib/postgresql/data
     ports:
-      - "5433:5432"
+      # Bound to localhost only, like Redis below: the database must not be
+      # reachable from the LAN/internet, least of all with the dev password.
+      - "127.0.0.1:5433:5432"
     networks:
       - vaultx_network
     restart: unless-stopped
