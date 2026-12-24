@@ -9,7 +9,6 @@ split maker vs taker fees. Nullable because order-endpoint fills and pre-existin
 rows don't carry it — they read as "unknown" until re-imported from trade history.
 """
 from alembic import op
-import sqlalchemy as sa
 
 # revision identifiers, used by Alembic.
 revision = 'c3e4f5a6b7d8'
@@ -19,7 +18,7 @@ depends_on = None
 
 
 def upgrade() -> None:
-    op.add_column('trades', sa.Column('is_maker', sa.Boolean(), nullable=True))
+    op.execute('ALTER TABLE trades ADD COLUMN IF NOT EXISTS is_maker BOOLEAN')
 
 
 def downgrade() -> None:
