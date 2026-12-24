@@ -33,7 +33,24 @@ services:
   redis:
     image: redis:7-alpine
     container_name: VaultX-Redis
-    command: ["redis-server", "--requirepass", "${REDIS_PASSWORD:-changeme_dev_redis_password}"]
+    # noeviction, not an LRU policy: this instance holds the JWT blacklist and
+    # revocation epochs next to the price stream, and evicting one of those keys
+    # would quietly make a revoked token valid again. At the cap writes are
+    # refused instead, which the API treats as "could not revoke" / fails closed.
+    # appendonly + the redis_data volume keep revocations across a restart or
+    # recreate of the container.
+    command:
+      - redis-server
+      - --requirepass
+      - ${REDIS_PASSWORD:-changeme_dev_redis_password}
+      - --maxmemory
+      - ${REDIS_MAXMEMORY:-256mb}
+      - --maxmemory-policy
+      - noeviction
+      - --appendonly
+      - "yes"
+    volumes:
+      - redis_data:/data
     ports:
       # Bound to localhost only — Redis holds the JWT blacklist and OTP codes,
       # so it must not be reachable from the LAN/internet.
@@ -237,6 +254,8 @@ volumes:
   backend_data:
     driver: local
   postgres_data:
+    driver: local
+  redis_data:
     driver: local
   backup_data:
     driver: local
