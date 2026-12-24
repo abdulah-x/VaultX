@@ -229,154 +229,83 @@ async def get_portfolio_kpis(
     the whole top-of-page card row to.
 
     Returns:
-    - portfolio_value_usd: current market value of held positions (qty x live price)
-    - invested_usd: cost basis of those held positions
+    - portfolio_value_usd: current market value of priced positions (qty x price)
+    - invested_usd: remaining cost basis of those positions
+    - invested_capital_usd: USD cost of every BUY, all-time (the base for total %)
     - capital_gain: total gain (realized + unrealized) in USD and %, the
       unrealized/realized split, and the 24h ("today") change in USD and %.
+    - growth_rate: money-weighted annualized return, or null with a `note`.
 
-    Definitions (crypto-appropriate; no IRR, no dividends):
-    - unrealized = current value - cost basis of current holdings
-    - realized   = sum of Trade.realized_pnl_usd across the user's closed/partial sells
-    - total gain = unrealized + realized; percent is total gain / cost basis
+    Definitions:
+    - unrealized = current value - cost basis of priced holdings; its percent
+      is over that cost basis
+    - realized   = sum of Trade.realized_pnl_usd across ALL of the user's trades
+    - total gain = unrealized + realized; its percent is over invested capital
     - today's change compares current value to the value of the SAME current
-      holdings priced at their close ~24h ago (from the price_history hypertable),
-      i.e. a pure price move on today's positions.
+      holdings priced at their close ~24h ago (from price_history), i.e. a pure
+      price move on today's positions.
+    - growth rate: see `services/analytics/irr.py` for the cash-flow model.
     """
-    try:
-        rows = (
-            db.query(Holding, Asset, CurrentPrice)
-            .join(Asset, Holding.asset_id == Asset.id)
-            .outerjoin(CurrentPrice, Asset.id == CurrentPrice.asset_id)
-            .filter(Holding.user_id == current_user.id)
-            .filter(Holding.total_quantity > 0)
-            .all()
-        )
+    account = load_account_pnl(db, current_user.id)
+    totals = account.totals
+    priced = [p for p in account.positions if p.is_priced]
 
-        total_value = Decimal('0')
-        total_cost = Decimal('0')
-        qty_by_asset: Dict[int, Decimal] = {}
-        current_price_by_asset: Dict[int, Decimal] = {}
-        holdings_list = []
+    holdings_list = [
+        {
+            "asset_symbol": p.symbol,
+            "asset_name": p.name,
+            "quantity": p.quantity,
+            "average_cost_usd": p.average_cost,
+            "current_price_usd": p.price,
+            "price_available": p.price_available,
+            "cost_basis_usd": p.cost_basis,
+            "current_value_usd": p.value,
+            "unrealized_pnl_usd": p.unrealized,
+            "unrealized_pnl_percent": p.unrealized_pct,
+            # Each position's share of current portfolio value.
+            "allocation_percent": percent(p.value, totals.total_value) if p.is_priced else None,
+        }
+        for p in account.positions
+    ]
+    # Biggest-first so the frontend holdings table renders in a sane order;
+    # unpriced positions have no value to rank by and go last.
+    holdings_list.sort(
+        key=lambda h: h["current_value_usd"] if h["current_value_usd"] is not None else Decimal("-1"),
+        reverse=True,
+    )
 
-        for holding, asset, current_price in rows:
-            price = current_price.price_usd if (current_price and current_price.price_usd is not None) else Decimal('0')
-            qty = holding.total_quantity or Decimal('0')
-            cost_basis = holding.total_cost_usd or Decimal('0')
-            value = qty * price
-            asset_unrealized = value - cost_basis
-            asset_unrealized_pct = (asset_unrealized / cost_basis * 100) if cost_basis > 0 else Decimal('0')
+    # Today's change: value of the SAME holdings priced ~24h ago.
+    cutoff = datetime.now(timezone.utc) - timedelta(hours=24)
+    prior_price = load_prices_at(db, [p.asset_id for p in priced], cutoff, PRIOR_PRICE_MAX_AGE)
+    # No 24h-ago history for an asset -> fall back to its current price so it
+    # contributes 0 to the change rather than skewing it.
+    value_24h_ago = sum(
+        (p.quantity * prior_price.get(p.asset_id, p.price) for p in priced), ZERO
+    )
+    today_usd = (totals.total_value - value_24h_ago) if value_24h_ago > 0 else ZERO
 
-            total_value += value
-            total_cost += cost_basis
-            qty_by_asset[asset.id] = qty
-            current_price_by_asset[asset.id] = price
-
-            holdings_list.append({
-                "asset_symbol": asset.symbol,
-                "asset_name": asset.name,
-                "quantity": qty,
-                "average_cost_usd": holding.average_cost_usd or Decimal('0'),
-                "current_price_usd": price,
-                "cost_basis_usd": cost_basis,
-                "current_value_usd": value,
-                "unrealized_pnl_usd": asset_unrealized,
-                "unrealized_pnl_percent": asset_unrealized_pct,
-                "allocation_percent": Decimal('0'),  # filled in once total_value is known
-            })
-
-        # Allocation is each position's share of current portfolio value; sort
-        # biggest-first so the frontend holdings table renders in a sane order.
-        for item in holdings_list:
-            if total_value > 0:
-                item["allocation_percent"] = item["current_value_usd"] / total_value * 100
-        holdings_list.sort(key=lambda h: h["current_value_usd"], reverse=True)
-
-        unrealized = total_value - total_cost
-
-        # Realized P&L across all of this user's sells (same source pnl.py uses).
-        realized_raw = (
-            db.query(func.coalesce(func.sum(Trade.realized_pnl_usd), 0))
-            .filter(Trade.user_id == current_user.id, Trade.realized_pnl_usd.isnot(None))
-            .scalar()
-        )
-        realized = Decimal(str(realized_raw)) if realized_raw is not None else Decimal('0')
-
-        capital_gain_total = unrealized + realized
-        capital_gain_pct = (capital_gain_total / total_cost * 100) if total_cost > 0 else Decimal('0')
-
-        # Today's change: value of the SAME holdings priced ~24h ago, from
-        # price_history (last close at or before the 24h cutoff, per asset).
-        value_24h_ago = Decimal('0')
-        asset_ids = list(qty_by_asset.keys())
-        if asset_ids:
-            cutoff = datetime.now(timezone.utc) - timedelta(hours=24)
-            prior_rows = (
-                db.query(PriceHistory.asset_id, PriceHistory.price_usd)
-                .filter(PriceHistory.asset_id.in_(asset_ids), PriceHistory.timestamp <= cutoff)
-                .order_by(PriceHistory.asset_id, PriceHistory.timestamp.desc())
-                .distinct(PriceHistory.asset_id)
-                .all()
-            )
-            prior_price = {asset_id: price for asset_id, price in prior_rows}
-            for asset_id, qty in qty_by_asset.items():
-                # No 24h-ago history for this asset -> fall back to its current
-                # price so it contributes 0 to the change rather than skewing it.
-                price = prior_price.get(asset_id) or current_price_by_asset.get(asset_id) or Decimal('0')
-                value_24h_ago += qty * price
-
-        today_usd = (total_value - value_24h_ago) if value_24h_ago > 0 else Decimal('0')
-        today_pct = (today_usd / value_24h_ago * 100) if value_24h_ago > 0 else Decimal('0')
-
-        # Growth Rate (IRR): money-weighted annualized return. Each trade is a
-        # dated cash flow — a BUY is money out (negative), a SELL is money in
-        # (positive) — and the current portfolio value is a final synthetic
-        # inflow at "today". quote_quantity is the quote-asset amount, which is
-        # USD for the USDT-quoted pairs VaultX records. Returns null when it
-        # can't be solved (e.g. no trades, or zero current value).
-        irr_percent = None
-        if total_value > 0:
-            trade_rows = (
-                db.query(Trade.side, Trade.quote_quantity, Trade.executed_at)
-                .filter(Trade.user_id == current_user.id)
-                .order_by(Trade.executed_at)
-                .all()
-            )
-            cashflows = []
-            for side, quote_qty, executed_at in trade_rows:
-                if quote_qty is None or executed_at is None:
-                    continue
-                amount = float(quote_qty)
-                if side == "BUY":
-                    cashflows.append((executed_at, -amount))
-                elif side == "SELL":
-                    cashflows.append((executed_at, amount))
-            cashflows.append((datetime.utcnow(), float(total_value)))
-            irr = annualized_xirr(cashflows)
-            if irr is not None:
-                irr_percent = Decimal(str(round(irr * 100, 4)))
-
-        return stringify_decimals({
-            "success": True,
-            "user_id": current_user.id,
-            "timestamp": datetime.utcnow().isoformat(),
-            "kpis": {
-                "portfolio_value_usd": total_value,
-                "invested_usd": total_cost,
-                "capital_gain": {
-                    "total_usd": capital_gain_total,
-                    "total_percent": capital_gain_pct,
-                    "unrealized_usd": unrealized,
-                    "realized_usd": realized,
-                    "today_usd": today_usd,
-                    "today_percent": today_pct,
-                },
-                "growth_rate": {
-                    # Annualized money-weighted return (XIRR); null if not computable.
-                    "irr_percent": irr_percent,
-                },
+    return stringify_decimals({
+        "success": True,
+        "user_id": current_user.id,
+        "timestamp": datetime.utcnow().isoformat(),
+        "kpis": {
+            "portfolio_value_usd": totals.total_value,
+            "invested_usd": totals.cost_basis,
+            "invested_capital_usd": account.invested_capital,
+            "asset_count": totals.asset_count,
+            "capital_gain": {
+                "total_usd": account.total_pnl,
+                "total_percent": account.total_pnl_pct,
+                "unrealized_usd": totals.unrealized,
+                "unrealized_percent": totals.unrealized_pct,
+                "realized_usd": account.realized.total,
+                "today_usd": today_usd,
+                "today_percent": percent(today_usd, value_24h_ago),
             },
-            "holdings": holdings_list,
-        })
-
-    except Exception as e:
-        raise DatabaseError(f"Error building portfolio KPIs: {str(e)}")
+            "growth_rate": portfolio_growth(account.trades, account.positions, account.converter),
+            "unknown_realized_trades": account.realized.unknown_realized_trades,
+            "non_usd_trades_excluded": account.capital.non_usd_trades_excluded,
+            **unpriced_fields(totals),
+        },
+        "holdings": holdings_list,
+    })
