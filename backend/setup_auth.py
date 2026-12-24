@@ -124,7 +124,7 @@ def setup_auth_system():
         print("\n📝 Next Steps:")
         print("  1. Start the FastAPI server: python -m uvicorn app.main:app --reload")
         print("  2. Visit http://127.0.0.1:8000/docs for API documentation")
-        print("  3. Test authentication: python test_auth_api.py")
+        print("  3. Sign in through POST /api/auth/login with one of the accounts above")
         
     except Exception as e:
         print(f"❌ Error setting up authentication: {e}")
