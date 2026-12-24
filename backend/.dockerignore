@@ -1,0 +1,30 @@
+# Secrets and local configuration. The compose services bind-mount ./backend,
+# so the running containers still see .env; it just is not baked into the image.
+.env
+.env.*
+!.env.example
+
+# Runtime data, mounted as volumes
+data/
+backups/
+logs/
+**/*.log
+**/*.db
+**/*.sqlite3
+
+# Python and tooling artefacts
+**/__pycache__/
+**/*.py[cod]
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+.coverage
+htmlcov/
+.venv/
+venv/
+
+# VCS and editor files
+.git
+.gitignore
+.vscode/
+.idea/
