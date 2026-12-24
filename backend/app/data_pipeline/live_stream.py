@@ -80,10 +80,14 @@ async def _handle_tick(symbol: str, msg: dict) -> None:
     reraise=True,
 )
 async def _connect_and_stream() -> None:
-    """One connect-subscribe-consume attempt; raises on any drop so tenacity reconnects with backoff."""
+    """One connect-subscribe-consume attempt.
+
+    Raises on any drop so tenacity reconnects with backoff; returns normally
+    when the watch list has changed and the caller should resubscribe.
+    """
     client = None
     try:
-        symbols = _get_watch_symbols()
+        symbols = await asyncio.to_thread(_get_watch_symbols)
         logger.info("Connecting to Binance WS for symbols: %s", symbols)
         # Market-data ticks always come from mainnet, regardless of
         # BINANCE_TESTNET (which only controls where *orders* execute,
@@ -96,31 +100,52 @@ async def _connect_and_stream() -> None:
         client = await AsyncClient.create()
         bsm = BinanceSocketManager(client)
         streams = [f"{s.lower()}@ticker" for s in symbols]
+        loop = asyncio.get_running_loop()
+        next_watchlist_check = loop.time() + WATCHLIST_REFRESH_SECONDS
         async with bsm.multiplex_socket(streams) as stream:
             while True:
-                msg = await stream.recv()
+                # python-binance's recv() never raises or returns on a dead
+                # connection: it swallows its own timeouts and, once its
+                # reconnect budget is spent, queues one {'e': 'error'} message
+                # and then blocks forever. Both cases have to be turned into
+                # an exception here for the retry above to reconnect.
+                try:
+                    msg = await asyncio.wait_for(stream.recv(), timeout=STREAM_SILENCE_TIMEOUT_SECONDS)
+                except asyncio.TimeoutError:
+                    raise StreamStalledError(
+                        f"no message from Binance for {STREAM_SILENCE_TIMEOUT_SECONDS}s"
+                    ) from None
+                if msg.get("e") == "error":
+                    raise StreamStalledError(f"Binance stream error: {msg.get('m', msg)}")
+
                 data = msg.get("data", msg)
                 symbol = data.get("s")
                 if symbol:
                     await _handle_tick(symbol, data)
+                    await redis_streams.heartbeat(HEARTBEAT_NAME)
                 else:
                     logger.warning("Received a stream message with no symbol field: %s", data)
+
+                if loop.time() >= next_watchlist_check:
+                    next_watchlist_check = loop.time() + WATCHLIST_REFRESH_SECONDS
+                    try:
+                        current = await asyncio.to_thread(_get_watch_symbols)
+                    except Exception as e:
+                        # A database blip must not interrupt a healthy stream.
+                        logger.warning("Watch list refresh failed, keeping current subscriptions: %s", e)
+                        continue
+                    if current != symbols:
+                        logger.info("Watch list changed (%s -> %s), resubscribing", symbols, current)
+                        return
     finally:
         if client is not None:
             await client.close_connection()
 
 
 async def stream_binance_ticks() -> None:
-    """Long-running task: connect to Binance, resubscribe on drop, forever."""
-    # The WS client itself needs no keys (ticker data is public mainnet data),
-    # but this doubles as the "is Binance configured for this deployment at
-    # all" feature flag, matching every other Binance-backed feature.
-    if not settings.binance_api_key or not settings.binance_secret_key:
-        logger.warning("BINANCE_API_KEY/SECRET not configured - live price ingestion disabled")
-        return
-
-    await redis_streams.ensure_group()
-    await _connect_and_stream()
+    """Long-running task: connect to Binance, resubscribe on drop or watch-list change, forever."""
+    while True:
+        await _connect_and_stream()
 
 
 if __name__ == "__main__":
