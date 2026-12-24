@@ -1,3 +1,7 @@
+-- SUPERSEDED: Alembic (backend/alembic/versions) now creates these columns.
+-- Kept for reference only; do not run it, `alembic upgrade head` is the only
+-- supported way to change the schema.
+
 -- Migration: Add OAuth columns to users table
 -- Date: 2024
 -- Description: Adds oauth_provider and oauth_id columns to support Google OAuth authentication
