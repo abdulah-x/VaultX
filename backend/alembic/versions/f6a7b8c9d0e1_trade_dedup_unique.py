@@ -22,6 +22,7 @@ have a null binance_trade_id when no fill data was returned) are
 unaffected. Confirmed zero existing violating rows before adding this.
 """
 from alembic import op
+import sqlalchemy as sa
 
 # revision identifiers, used by Alembic.
 revision = 'f6a7b8c9d0e1'
@@ -31,11 +32,19 @@ depends_on = None
 
 
 def upgrade() -> None:
-    op.create_unique_constraint(
-        'uq_trades_user_symbol_binance_trade_id',
-        'trades',
-        ['user_id', 'symbol', 'binance_trade_id'],
-    )
+    exists = op.get_bind().execute(
+        sa.text(
+            "SELECT 1 FROM pg_constraint "
+            "WHERE conname = 'uq_trades_user_symbol_binance_trade_id' "
+            "AND conrelid = to_regclass('trades')"
+        )
+    ).first()
+    if exists is None:
+        op.create_unique_constraint(
+            'uq_trades_user_symbol_binance_trade_id',
+            'trades',
+            ['user_id', 'symbol', 'binance_trade_id'],
+        )
 
 
 def downgrade() -> None:
