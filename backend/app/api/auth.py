@@ -235,44 +235,50 @@ async def register_user(
         )
 
         db.add(new_user)
-        db.commit()
+        try:
+            db.commit()
+        except IntegrityError:
+            # Lost a race with a concurrent registration of the same name/email.
+            db.rollback()
+            raise ValidationError("Username or email is unavailable")
         db.refresh(new_user)
 
-        # Create access token
-        token_data = {"sub": str(new_user.id), "username": new_user.username}
-        access_token = auth_manager.create_access_token(token_data)
-
-        # Create user session
-        auth_manager.create_user_session(
-            db, new_user.id, user_agent, client_ip
-        )
-
-        # Update last login
-        new_user.last_login = datetime.utcnow()
-        db.commit()
-
-        log_audit_event(db, new_user.id, "register", f"User '{new_user.username}' registered",
-                         entity_type="user", entity_id=new_user.id, ip_address=client_ip, user_agent=user_agent)
-
-        return TokenResponse(
-            access_token=access_token,
-            token_type="bearer",
-            expires_in=auth_manager.access_token_expire_minutes * 60,
-            user={
-                "id": new_user.id,
-                "username": new_user.username,
-                "email": new_user.email,
-                "is_verified": new_user.is_verified
-            }
-        )
-
-    except ValidationError:
+    except APIError:
         raise
-    except Exception as e:
-        raise DatabaseError(f"Failed to create user account: {str(e)}")
+    except Exception:
+        db.rollback()
+        logger.exception("Registration failed (ip=%s)", client_ip)
+        raise DatabaseError("Failed to create user account")
+
+    # The account exists from here on, so nothing below may turn this request
+    # into an error: the client would retry and find the username taken.
+    token_data = {"sub": str(new_user.id), "username": new_user.username}
+    access_token = auth_manager.create_access_token(token_data)
+
+    _record_session(db, new_user, user_agent, client_ip)
+
+    log_audit_event(db, new_user.id, "register", f"User '{new_user.username}' registered",
+                     entity_type="user", entity_id=new_user.id, ip_address=client_ip, user_agent=user_agent)
+
+    # First verification code. SMTP is slow and can fail, so it goes out after
+    # the response; /auth/resend-verification covers a send that did not arrive.
+    run_in_background(email_service.issue_verification_code, new_user.email)
+
+    _no_store(response)
+    return TokenResponse(
+        access_token=access_token,
+        token_type="bearer",
+        expires_in=auth_manager.access_token_expire_minutes * 60,
+        user={
+            "id": new_user.id,
+            "username": new_user.username,
+            "email": new_user.email,
+            "is_verified": new_user.is_verified
+        }
+    )
 
 @router.post("/auth/guest", response_model=TokenResponse)
-async def guest_login(request: Request, db: Session = Depends(get_db)):
+async def guest_login(request: Request, response: Response, db: Session = Depends(get_db)):
     """Start a read-only demo session — no signup, no credentials.
 
     Every guest is issued a short-lived token pointing at the *same* seeded demo
@@ -287,17 +293,21 @@ async def guest_login(request: Request, db: Session = Depends(get_db)):
     if not settings.guest_mode_enabled:
         raise NotFoundError("Demo mode is not available")
 
-    client_ip = request.client.host if request.client else "unknown"
+    client_ip = get_client_ip(request)
 
     # This endpoint takes no credentials, so the IP is the only thing to throttle
     # on. Without it, anyone could mint tokens in a loop and drive traffic to the
     # market-data and export endpoints on our Binance rate limit.
-    if redis_client.incr_rate_counter(f"guest:{client_ip}", GUEST_WINDOW_SECONDS) > GUEST_MAX_PER_IP:
-        raise AuthenticationError(
-            "Too many demo sessions from this address. Please try again later."
+    retry_after = redis_client.hit_rate_limit(f"guest:{client_ip}", GUEST_MAX_PER_IP, GUEST_WINDOW_SECONDS)
+    if retry_after:
+        raise RateLimitError(
+            "Too many demo sessions from this address. Please try again later.",
+            retry_after=retry_after,
         )
 
-    demo_user = db.query(User).filter(User.email == settings.demo_user_email).first()
+    demo_user = db.query(User).filter(
+        func.lower(User.email) == settings.demo_user_email.strip().lower()
+    ).order_by(User.id).first()
     if not demo_user or not demo_user.is_active:
         # Misconfiguration (seeder never run), not a client error — but don't
         # advertise which of the two it is.
@@ -308,12 +318,6 @@ async def guest_login(request: Request, db: Session = Depends(get_db)):
             "sub": str(demo_user.id),
             "username": demo_user.username,
             GUEST_CLAIM: True,
-            # Every guest token shares the same subject and claims, so without a
-            # unique id two guests starting in the same second would receive
-            # byte-identical JWTs — and one of them logging out would blacklist
-            # the other's session. Regular logins don't hit this because their
-            # subjects differ.
-            "jti": secrets.token_urlsafe(16),
         },
         expires_delta=timedelta(minutes=GUEST_TOKEN_MINUTES),
     )
@@ -321,6 +325,7 @@ async def guest_login(request: Request, db: Session = Depends(get_db)):
     # Deliberately no UserSession row and no audit entry: guests are anonymous
     # and share one user_id, so both would accumulate thousands of identical
     # rows that identify nobody.
+    _no_store(response)
     return TokenResponse(
         access_token=access_token,
         expires_in=GUEST_TOKEN_MINUTES * 60,
@@ -341,37 +346,42 @@ async def guest_login(request: Request, db: Session = Depends(get_db)):
 async def login_user(
     login_data: UserLogin,
     request: Request,
+    response: Response,
     db: Session = Depends(get_db)
 ):
     """
     Authenticate user and return access token
     """
-    client_ip = request.client.host if request.client else "unknown"
-    user_agent = request.headers.get("user-agent", "unknown")
-    rate_key = f"{client_ip}:{login_data.username}"
+    client_ip = get_client_ip(request)
+    user_agent = _user_agent(request)
+    identifier = login_data.username
     try:
-        # Throttle before doing any password work, so a locked-out attacker
-        # can't keep consuming bcrypt CPU.
-        if redis_client.get_failed_login_count(rate_key) >= MAX_LOGIN_ATTEMPTS:
-            log_audit_event(db, None, "login", f"Login blocked for '{login_data.username}': too many attempts",
+        user = auth_manager.find_user_by_identifier(db, identifier)
+        rate_key = _login_throttle_key(client_ip, user, identifier)
+
+        # Every attempt is counted before any password work (one atomic step,
+        # so parallel guesses cannot all pass the check first), and a locked-out
+        # attacker can't keep consuming bcrypt CPU. A success clears the count.
+        retry_after = redis_client.hit_rate_limit(rate_key, MAX_LOGIN_ATTEMPTS, LOGIN_ATTEMPT_WINDOW_SECONDS)
+        if retry_after:
+            log_audit_event(db, None, "login", f"Login blocked for '{identifier}': too many attempts",
                              ip_address=client_ip, user_agent=user_agent, success=False, error_message="rate_limited")
-            raise AuthenticationError(
-                "Too many failed login attempts. Please try again later."
+            raise RateLimitError(
+                "Too many failed login attempts. Please try again later.",
+                retry_after=retry_after,
             )
 
-        # Authenticate user
-        user = auth_manager.authenticate_user(db, login_data.username, login_data.password)
+        password_ok = await run_in_threadpool(auth_manager.check_password, user, login_data.password)
 
-        if not user:
-            redis_client.register_failed_login(rate_key, LOGIN_ATTEMPT_WINDOW_SECONDS)
-            log_audit_event(db, None, "login", f"Login failed for '{login_data.username}': invalid credentials",
+        if not password_ok:
+            log_audit_event(db, None, "login", f"Login failed for '{identifier}': invalid credentials",
                              ip_address=client_ip, user_agent=user_agent, success=False, error_message="invalid_credentials")
             raise AuthenticationError("Invalid username/email or password")
 
         if not user.is_active:
             log_audit_event(db, user.id, "login", f"Login failed for '{user.username}': account disabled",
                              ip_address=client_ip, user_agent=user_agent, success=False, error_message="account_disabled")
-            raise AuthenticationError("Account is disabled")
+            raise AuthorizationError(ACCOUNT_DISABLED_MESSAGE)
 
         # The seeded demo account has only a random, discarded password
         # (create_demo_account.py) and must only be reachable through
