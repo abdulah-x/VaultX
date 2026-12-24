@@ -277,76 +277,32 @@ class AdvancedPortfolioSync:
                     "others": len([a for a in processed_assets if a["category"] == "other"])
                 }
             }
-            
+
         except Exception as e:
-            logger.error(f"❌ Portfolio sync failed for user {user_id}: {e}")
-            
-            # Update sync status as failed
-            user = db.query(User).filter(User.id == user_id).first()
-            if user:
+            db.rollback()
+            if isinstance(e, BinanceAPIException):
+                error: APIError = ExternalAPIError(
+                    f"Binance API error: {e.message}", {"binance_code": e.code}
+                )
+            elif isinstance(e, APIError):
+                error = e
+            else:
+                error = APIError("Portfolio sync failed", error_code="SYNC_FAILED")
+            logger.error(f"❌ Portfolio sync failed for user {user_id}: {type(e).__name__}: {e}")
+
+            try:
                 user.last_sync_status = "failed"
-                user.sync_error_message = str(e)[:500]
+                user.sync_error_message = error.message[:500]
                 db.commit()
-            
-            return {
-                "success": False,
-                "message": f"Portfolio sync failed: {str(e)}",
-                "error": "sync_failed"
-            }
+            except Exception:
+                db.rollback()
+            raise error from e
         finally:
-            # Remove from in-progress tracking
-            self.sync_in_progress.pop(user_id, None)
-    
-    async def _get_asset_prices(self, balances: List[Dict]) -> Dict[str, float]:
-        """Get current prices for all assets"""
-        prices = {}
-        client_manager = BinanceClientManager()
-        client = await run_sync(client_manager.get_client)
+            await run_sync(release_sync_lock, user_id, token)
 
-        if not client:
-            logger.warning("⚠️ Binance client not available for price fetching")
-            return prices
-
-        # Get all tickers at once (blocking call offloaded to a thread)
-        try:
-            all_tickers = await run_sync(client.get_all_tickers)
-            # Keep Decimal from the Binance string straight through - going via
-            # float() here and Decimal(str(float)) later double-rounds the value
-            # before it's ever stored.
-            ticker_dict = {ticker['symbol']: Decimal(str(ticker['price'])) for ticker in all_tickers}
-
-            for balance in balances:
-                asset = balance['asset']
-
-                # Try different symbol combinations
-                potential_symbols = [
-                    f"{asset}USDT",
-                    f"{asset}BUSD",
-                    f"{asset}BTC",
-                    f"{asset}ETH"
-                ]
-
-                for symbol in potential_symbols:
-                    if symbol in ticker_dict:
-                        prices[asset] = ticker_dict[symbol]
-                        break
-
-                # For stablecoins, assume $1
-                if asset in ['USDT', 'USDC', 'BUSD', 'DAI', 'TUSD', 'USDP']:
-                    prices[asset] = Decimal('1')
-
-        except Exception as e:
-            logger.warning(f"⚠️ Failed to get prices: {e}")
-
-        return prices
-
-    def _process_assets(self, balances: List[Dict], prices: Dict[str, Decimal]) -> List[Dict]:
-        """Process and categorize assets with enhanced metadata"""
+    def _process_assets(self, balances: List[Dict], prices: Dict[str, Optional[Decimal]]) -> List[Dict]:
+        """Attach category, USD price (None when unknown) and value to each balance"""
         processed = []
-
-        # Asset categories
-        major_coins = ['BTC', 'ETH', 'BNB', 'ADA', 'DOT', 'SOL', 'MATIC', 'AVAX', 'LINK']
-        stablecoins = ['USDT', 'USDC', 'BUSD', 'DAI', 'TUSD', 'USDP', 'FDUSD']
 
         for balance in balances:
             asset = balance['asset']
@@ -354,19 +310,17 @@ class AdvancedPortfolioSync:
             free_amount = Decimal(str(balance['free']))
             locked_amount = Decimal(str(balance['locked']))
 
-            # Determine category
-            if asset in major_coins:
+            if asset in MAJOR_COINS:
                 category = "major"
-            elif asset in stablecoins:
+            elif asset in STABLECOINS:
                 category = "stable"
             elif total_amount > 0:
-                category = "altcoin" if asset not in ['BTC', 'ETH'] else "major"
+                category = "altcoin"
             else:
                 category = "other"
 
-            # Calculate USD value
-            price = prices.get(asset, Decimal('0'))
-            usd_value = total_amount * price
+            price = prices.get(asset)
+            usd_value = (total_amount * price) if price is not None else None
 
             processed.append({
                 "asset": asset,
@@ -377,152 +331,124 @@ class AdvancedPortfolioSync:
                 "price_usd": price,
                 "value_usd": usd_value,
                 "percentage_locked": (locked_amount / total_amount * 100) if total_amount > 0 else Decimal('0'),
-                "last_updated": datetime.utcnow().isoformat()
             })
 
-        # Sort by USD value (descending)
-        processed.sort(key=lambda x: x['value_usd'], reverse=True)
+        processed.sort(key=lambda x: x['value_usd'] or Decimal('0'), reverse=True)
 
         return processed
-    
-    async def _update_portfolio_database(self, user_id: int, assets: List[Dict], db: Session) -> Dict[str, Any]:
-        """Update portfolio in database with sync results"""
+
+    def _update_portfolio_database(self, user_id: int, assets: List[Dict], db: Session) -> Dict[str, Any]:
+        """Apply the synced balances to the user's holdings (see apply_balance_to_holding)."""
         try:
             updated_count = 0
             created_count = 0
+            zeroed_count = 0
 
-            # Batch-resolve assets: one query for all known symbols, instead of
-            # one query per asset in the loop below.
             symbols = [asset_data['asset'] for asset_data in assets]
-            existing_assets = db.query(Asset).filter(Asset.symbol.in_(symbols)).all()
+            existing_assets = db.query(Asset).filter(Asset.symbol.in_(symbols)).all() if symbols else []
             asset_by_symbol = {a.symbol: a for a in existing_assets}
             for symbol in symbols:
                 if symbol not in asset_by_symbol:
-                    # Rare path: first time this symbol is seen, still needs its
-                    # own insert to get an id.
                     asset_by_symbol[symbol] = get_or_create_asset(db, symbol)
 
-            # Batch-resolve existing holdings for this user across all synced
-            # assets in one query, instead of one query per asset in the loop.
-            asset_ids = [a.id for a in asset_by_symbol.values()]
-            # with_for_update() locks every matched row for the rest of this
-            # transaction, so a concurrent order fill (orders.py::_record_fill,
-            # which now takes the same lock) updating one of these same
-            # holdings blocks here instead of both this sync and that fill
-            # reading the same pre-update row and one silently discarding the
-            # other's write on commit.
+            # Every holding of the user, not only the synced assets: one that is
+            # no longer in the account has to be zeroed. with_for_update() makes
+            # a concurrent order fill (orders.py::_record_fill takes the same
+            # lock) wait instead of both reading the same pre-update row.
             existing_holdings = db.query(Holding).filter(
-                Holding.user_id == user_id,
-                Holding.asset_id.in_(asset_ids)
+                Holding.user_id == user_id
             ).with_for_update().all()
             holding_by_asset_id = {h.asset_id: h for h in existing_holdings}
+            synced_asset_ids = set()
 
             for asset_data in assets:
                 asset = asset_by_symbol[asset_data['asset']]
-
-                total_qty = asset_data['total_amount']
-                free_qty = asset_data['free_amount']
-                locked_qty = asset_data['locked_amount']
-                price = asset_data['price_usd'] if asset_data['price_usd'] > 0 else None
-                value = asset_data['value_usd'] if asset_data['value_usd'] > 0 else None
+                synced_asset_ids.add(asset.id)
+                balance = (
+                    asset_data['total_amount'], asset_data['free_amount'],
+                    asset_data['locked_amount'], asset_data['price_usd'],
+                )
 
                 existing = holding_by_asset_id.get(asset.id)
-
                 if existing:
-                    # Update market-facing fields; preserve cost basis, which a
-                    # balance sync cannot recompute (that comes from trade history).
-                    existing.total_quantity = total_qty
-                    existing.available_quantity = free_qty
-                    existing.locked_quantity = locked_qty
-                    existing.current_price_usd = price
-                    existing.current_value_usd = value
-                    if price is not None and existing.total_cost_usd is not None:
-                        existing.unrealized_pnl_usd = (value or Decimal('0')) - existing.total_cost_usd
+                    apply_balance_to_holding(existing, *balance)
                     updated_count += 1
-                else:
-                    # New holding: seed cost basis from current value so initial
-                    # unrealized P&L is zero until real trades are imported.
-                    #
-                    # with_for_update() above only locks rows that already
-                    # exist, so it can't prevent this sync and a concurrent
-                    # order fill (orders.py::_record_fill) both finding no
-                    # holding for a brand-new asset and both trying to insert
-                    # one. The UNIQUE(user_id, asset_id) constraint turns the
-                    # loser into an IntegrityError instead of a silent
-                    # duplicate row; a SAVEPOINT catches just that insert and
-                    # falls through to updating the row the other transaction
-                    # already created, rather than aborting the whole sync.
-                    new_holding = Holding(
-                        user_id=user_id,
-                        asset_id=asset.id,
-                        total_quantity=total_qty,
-                        available_quantity=free_qty,
-                        locked_quantity=locked_qty,
-                        average_cost_usd=price or Decimal('0'),
-                        total_cost_usd=value or Decimal('0'),
-                        current_price_usd=price,
-                        current_value_usd=value,
-                        unrealized_pnl_usd=Decimal('0'),
+                    continue
+
+                # with_for_update() only locks rows that exist, so this sync and
+                # a concurrent order fill can both try to insert the first
+                # holding for an asset. UNIQUE(user_id, asset_id) turns the
+                # loser into an IntegrityError; the SAVEPOINT confines it to
+                # this insert and the winner's row is updated instead.
+                new_holding = Holding(
+                    user_id=user_id,
+                    asset_id=asset.id,
+                    total_quantity=Decimal('0'),
+                    available_quantity=Decimal('0'),
+                    locked_quantity=Decimal('0'),
+                    average_cost_usd=Decimal('0'),
+                    total_cost_usd=Decimal('0'),
+                )
+                apply_balance_to_holding(new_holding, *balance)
+                try:
+                    with db.begin_nested():
+                        db.add(new_holding)
+                        db.flush()
+                except IntegrityError:
+                    winner = (
+                        db.query(Holding)
+                        .filter(Holding.user_id == user_id, Holding.asset_id == asset.id)
+                        .with_for_update()
+                        .first()
                     )
-                    try:
-                        with db.begin_nested():
-                            db.add(new_holding)
-                            db.flush()
-                    except IntegrityError:
-                        winner = (
-                            db.query(Holding)
-                            .filter(Holding.user_id == user_id, Holding.asset_id == asset.id)
-                            .with_for_update()
-                            .first()
-                        )
-                        winner.total_quantity = total_qty
-                        winner.available_quantity = free_qty
-                        winner.locked_quantity = locked_qty
-                        winner.current_price_usd = price
-                        winner.current_value_usd = value
-                        if price is not None and winner.total_cost_usd is not None:
-                            winner.unrealized_pnl_usd = (value or Decimal('0')) - winner.total_cost_usd
-                    created_count += 1
+                    apply_balance_to_holding(winner, *balance)
+                created_count += 1
+
+            for holding in existing_holdings:
+                if holding.asset_id in synced_asset_ids:
+                    continue
+                if (holding.total_quantity or Decimal('0')) != 0:
+                    apply_balance_to_holding(holding, Decimal('0'), Decimal('0'), Decimal('0'), None)
+                    zeroed_count += 1
 
             db.commit()
-            
+
             return {
                 "updated_assets": updated_count,
                 "created_assets": created_count,
+                "zeroed_assets": zeroed_count,
                 "total_processed": len(assets),
-                "total_value_usd": str(sum((asset['value_usd'] for asset in assets), Decimal('0')))
+                "total_value_usd": str(sum((a['value_usd'] for a in assets if a['value_usd'] is not None), Decimal('0')))
             }
-            
+
         except Exception as e:
             db.rollback()
             raise e
 
-# Global sync service instance
+# Global sync service instance (stateless: the client is resolved per call)
 portfolio_sync_service = AdvancedPortfolioSync()
 
 @router.post("/portfolio/sync", response_model=Dict[str, Any])
 async def sync_portfolio(
-    background_tasks: BackgroundTasks,
-    current_user: User = Depends(get_current_active_user),
+    current_user: User = Depends(require_not_guest),
     db: Session = Depends(get_db)
 ):
     """
-    Trigger comprehensive portfolio sync with Binance
+    Sync holdings with the caller's own Binance account
     """
+    username = current_user.username
+    user_id = current_user.id
     try:
-        result = await portfolio_sync_service.sync_user_portfolio(current_user.id, db)
-        log_audit_event(db, current_user.id, "portfolio_sync",
-                         f"Portfolio sync for '{current_user.username}': {result.get('message', '')}",
-                         entity_type="user", entity_id=current_user.id,
-                         success=bool(result.get("success", False)),
-                         error_message=None if result.get("success") else str(result.get("message")))
-        return result
+        result = await portfolio_sync_service.sync_user_portfolio(current_user, db)
+    except APIError as e:
+        log_audit_event(db, user_id, "portfolio_sync", f"Portfolio sync failed for '{username}'",
+                         entity_type="user", entity_id=user_id, success=False, error_message=e.message)
+        raise
 
-    except Exception as e:
-        logger.error(f"Portfolio sync failed: {str(e)}")
-        log_audit_event(db, current_user.id, "portfolio_sync", f"Portfolio sync failed for '{current_user.username}'",
-                         entity_type="user", entity_id=current_user.id, success=False, error_message=str(e))
-        raise DatabaseError(f"Portfolio sync failed: {str(e)}")
+    log_audit_event(db, user_id, "portfolio_sync",
+                     f"Portfolio sync for '{username}': {result.get('message', '')}",
+                     entity_type="user", entity_id=user_id, success=True)
+    return result
 
 @router.get("/portfolio/sync/status", response_model=Dict[str, Any])
 async def get_sync_status(
@@ -531,8 +457,8 @@ async def get_sync_status(
     """
     Get current sync status for user
     """
-    is_syncing = current_user.id in portfolio_sync_service.sync_in_progress
-    
+    is_syncing = await run_sync(sync_lock_held, current_user.id)
+
     return {
         "success": True,
         "user_id": current_user.id,
