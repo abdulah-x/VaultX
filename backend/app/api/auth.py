@@ -538,20 +538,22 @@ async def update_user_profile(
     Update current user's profile information
     """
     try:
-        # Update only provided fields
-        if profile_data.first_name is not None:
-            current_user.first_name = profile_data.first_name
-        if profile_data.last_name is not None:
-            current_user.last_name = profile_data.last_name
-        if profile_data.timezone is not None:
-            current_user.timezone = profile_data.timezone
-        if profile_data.preferred_currency is not None:
-            current_user.preferred_currency = profile_data.preferred_currency
-        
+        # Only fields present in the request change. A name sent as "" clears
+        # it; timezone and currency always keep a value.
+        updates = profile_data.model_dump(exclude_unset=True)
+        if "first_name" in updates:
+            current_user.first_name = updates["first_name"]
+        if "last_name" in updates:
+            current_user.last_name = updates["last_name"]
+        if updates.get("timezone") is not None:
+            current_user.timezone = updates["timezone"]
+        if updates.get("preferred_currency") is not None:
+            current_user.preferred_currency = updates["preferred_currency"]
+
         current_user.updated_at = datetime.utcnow()
         db.commit()
         db.refresh(current_user)
-        
+
         return UserProfile(
             id=current_user.id,
             username=current_user.username,
@@ -565,44 +567,83 @@ async def update_user_profile(
             created_at=current_user.created_at,
             last_login=current_user.last_login
         )
-        
-    except Exception as e:
-        raise DatabaseError(f"Failed to update profile: {str(e)}")
+
+    except Exception:
+        db.rollback()
+        logger.exception("Profile update failed for user %s", current_user.id)
+        raise DatabaseError("Failed to update profile")
 
 @router.post("/auth/change-password")
 async def change_password(
     password_data: PasswordChange,
+    request: Request,
     current_user: User = Depends(get_current_active_user),
     db: Session = Depends(get_db)
 ):
     """
     Change user's password
     """
+    client_ip = get_client_ip(request)
+    user_agent = _user_agent(request)
+    rate_key = f"change_password:{current_user.id}"
     try:
-        # Verify current password
-        if not auth_manager.verify_password(password_data.current_password, current_user.hashed_password):
-            raise AuthenticationError("Current password is incorrect")
-        
-        # Hash new password
-        new_hashed_password = auth_manager.get_password_hash(password_data.new_password)
-        
-        # Update password
+        # A stolen session must not be a free oracle for the account password.
+        retry_after = redis_client.hit_rate_limit(
+            rate_key, MAX_PASSWORD_CHANGE_ATTEMPTS, PASSWORD_CHANGE_WINDOW_SECONDS
+        )
+        if retry_after:
+            log_audit_event(db, current_user.id, "password_change", "Password change blocked: too many attempts",
+                             entity_type="user", entity_id=current_user.id, ip_address=client_ip,
+                             user_agent=user_agent, success=False, error_message="rate_limited")
+            raise RateLimitError(
+                "Too many incorrect password attempts. Please try again later.",
+                retry_after=retry_after,
+            )
+
+        current_ok = await run_in_threadpool(
+            auth_manager.verify_password, password_data.current_password, current_user.hashed_password
+        )
+        if not current_ok:
+            log_audit_event(db, current_user.id, "password_change", "Password change failed: wrong current password",
+                             entity_type="user", entity_id=current_user.id, ip_address=client_ip,
+                             user_agent=user_agent, success=False, error_message="invalid_current_password")
+            # 422, not 401: the session is fine, and a 401 makes clients drop it.
+            raise ValidationError("Current password is incorrect")
+
+        redis_client.clear_rate_limit(rate_key)
+
+        if password_data.new_password == password_data.current_password:
+            raise ValidationError("New password must be different from the current password")
+
+        new_hashed_password = await run_in_threadpool(
+            auth_manager.get_password_hash, password_data.new_password
+        )
+
+        # Revoke first: every outstanding token (this request's included) must
+        # stop working with the old password. If that cannot be recorded the
+        # password is left unchanged rather than changed with live sessions.
+        if not redis_client.invalidate_tokens_before_now(current_user.id):
+            raise ServiceUnavailableError(REVOCATION_UNAVAILABLE_MESSAGE)
+
         current_user.hashed_password = new_hashed_password
         current_user.updated_at = datetime.utcnow()
         db.commit()
-        
-        # Invalidate all sessions (force re-login on all devices). The DB rows
-        # deleted here are informational only; the epoch below is what actually
-        # revokes every outstanding token, including this request's own.
+
         auth_manager.invalidate_user_sessions(db, current_user.id)
-        redis_client.invalidate_tokens_before_now(current_user.id)
+
+        log_audit_event(db, current_user.id, "password_change",
+                         f"Password changed for '{current_user.username}'",
+                         entity_type="user", entity_id=current_user.id,
+                         ip_address=client_ip, user_agent=user_agent)
 
         return {"message": "Password changed successfully. Please log in again on all devices."}
-        
-    except AuthenticationError:
+
+    except APIError:
         raise
-    except Exception as e:
-        raise DatabaseError(f"Failed to change password: {str(e)}")
+    except Exception:
+        db.rollback()
+        logger.exception("Password change failed for user %s", current_user.id)
+        raise DatabaseError("Failed to change password")
 
 @router.get("/auth/verify-token")
 async def verify_token(
