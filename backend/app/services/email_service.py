@@ -130,7 +130,7 @@ class EmailService:
             # Create message
             message = MIMEMultipart("alternative")
             message["Subject"] = "VaultX - Your Verification Code"
-            message["From"] = self.sender_email
+            message["From"] = formataddr((self.sender_name, self.sender_email or ""))
             message["To"] = recipient_email
             
             # Email body
@@ -198,35 +198,12 @@ class EmailService:
             message.attach(part1)
             message.attach(part2)
             
-            # Send email
-            if self.sender_password:  # Only send if password is configured
-                smtp_username = os.getenv("SMTP_USERNAME", self.sender_email)
-                with smtplib.SMTP(self.smtp_server, self.smtp_port) as server:
-                    server.starttls()
-                    server.login(smtp_username, self.sender_password)
-                    server.send_message(message)
-                print(f"✅ Email sent successfully to {recipient_email}")
-                return True
-            else:
-                # Development mode - print OTP to console
-                print(f"\n{'='*50}")
-                print(f"📧 [DEV MODE] OTP Email for {recipient_email}")
-                print(f"{'='*50}")
-                print(f"OTP Code: {otp}")
-                print(f"Expires: 10 minutes")
-                print(f"{'='*50}\n")
-                return True
-                
+            return self._deliver(message, recipient_email, "verification code", otp)
+
         except Exception as e:
-            print(f"Error sending email: {str(e)}")
-            # In development, print OTP anyway
-            print(f"\n{'='*50}")
-            print(f"📧 [DEV MODE - EMAIL FAILED] OTP for {recipient_email}")
-            print(f"{'='*50}")
-            print(f"OTP Code: {otp}")
-            print(f"{'='*50}\n")
-            return True  # Return True in dev mode so registration can continue
-    
+            logger.error("Building verification email failed: %s", type(e).__name__)
+            return False
+
     def send_password_reset_email(self, recipient_email: str, reset_token: str, reset_url: str) -> bool:
         """
         Send password reset email with reset link
@@ -235,7 +212,7 @@ class EmailService:
             # Create message
             message = MIMEMultipart("alternative")
             message["Subject"] = "VaultX - Password Reset Request"
-            message["From"] = self.sender_email
+            message["From"] = formataddr((self.sender_name, self.sender_email or ""))
             message["To"] = recipient_email
             
             # Full reset link
@@ -318,34 +295,11 @@ class EmailService:
             message.attach(part1)
             message.attach(part2)
             
-            # Send email
-            if self.sender_password:  # Only send if password is configured
-                smtp_username = os.getenv("SMTP_USERNAME", self.sender_email)
-                with smtplib.SMTP(self.smtp_server, self.smtp_port) as server:
-                    server.starttls()
-                    server.login(smtp_username, self.sender_password)
-                    server.send_message(message)
-                print(f"✅ Password reset email sent successfully to {recipient_email}")
-                return True
-            else:
-                # Development mode - print link to console
-                print(f"\n{'='*50}")
-                print(f"📧 [DEV MODE] Password Reset Email for {recipient_email}")
-                print(f"{'='*50}")
-                print(f"Reset Link: {full_reset_url}")
-                print(f"Expires: 1 hour")
-                print(f"{'='*50}\n")
-                return True
-                
+            return self._deliver(message, recipient_email, "password reset link", full_reset_url)
+
         except Exception as e:
-            print(f"Error sending password reset email: {str(e)}")
-            # In development, print link anyway
-            print(f"\n{'='*50}")
-            print(f"📧 [DEV MODE - EMAIL FAILED] Password Reset for {recipient_email}")
-            print(f"{'='*50}")
-            print(f"Reset Link: {full_reset_url}")
-            print(f"{'='*50}\n")
-            return True  # Return True in dev mode
+            logger.error("Building password reset email failed: %s", type(e).__name__)
+            return False
 
 # Singleton instance
 email_service = EmailService()
