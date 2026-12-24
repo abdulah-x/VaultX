@@ -233,177 +233,210 @@ def _record_fill(db: Session, user_id: int, order_result: Dict[str, Any],
 
     symbol = order_result["symbol"]
     side = order_result.get("side", "BUY")
-    base_symbol, quote_symbol = split_symbol(symbol)
+    base_symbol, quote_symbol = pair or split_symbol(symbol)
+    if quote_symbol in USD_QUOTE_ASSETS:
+        quote_usd_rate = Decimal("1")
     cummulative_quote = Decimal(str(order_result.get("cummulativeQuoteQty", "0")))
-    avg_price = (cummulative_quote / executed_qty) if executed_qty > 0 else Decimal("0")
-
-    fills = order_result.get("fills") or []
-    total_commission = sum((Decimal(str(f.get("commission", "0"))) for f in fills), Decimal("0"))
-    commission_asset = fills[0].get("commissionAsset") if fills else None
-    first_trade_id = str(fills[0].get("tradeId")) if fills and fills[0].get("tradeId") is not None else None
+    avg_price = cummulative_quote / executed_qty
 
     transact_ms = order_result.get("transactTime") or order_result.get("workingTime")
-    executed_at = datetime.utcfromtimestamp(transact_ms / 1000) if transact_ms else datetime.utcnow()
+    executed_at = utc_from_ms(transact_ms) if transact_ms else utcnow_naive()
 
     base_asset = get_or_create_asset(db, base_symbol)
     quote_asset = get_or_create_asset(db, quote_symbol)
 
-    # with_for_update() locks the matched row (Postgres SELECT ... FOR UPDATE)
-    # for the rest of this transaction, so a second concurrent fill for the
-    # same user+asset blocks here instead of reading the same pre-update
-    # quantity/cost this transaction is about to overwrite. Without it, two
-    # near-simultaneous fills (two quick orders, or a fill racing
-    # portfolio_sync) both read the same old_qty/old_cost, compute
-    # independently, and the second commit silently discards the first's
-    # update -- a lost-update race with no error raised anywhere.
+    # with_for_update() locks the matched row for the rest of this transaction,
+    # so a second concurrent fill (or portfolio_sync) for the same user+asset
+    # waits here instead of reading the same pre-update quantity/cost.
     holding = (
         db.query(Holding)
         .filter(Holding.user_id == user_id, Holding.asset_id == base_asset.id)
         .with_for_update()
         .first()
     )
-    realized_pnl = None
 
-    if side == "BUY":
-        if holding is None:
-            # with_for_update() above can only lock a row that already exists --
-            # it does nothing to prevent two concurrent first-ever-buy fills for
-            # the same user+asset both finding no row and both trying to insert
-            # one. The UNIQUE(user_id, asset_id) constraint on holdings (added
-            # after this exact race was flagged) turns the second insert into an
-            # IntegrityError instead of a silent duplicate row; a SAVEPOINT lets
-            # us catch just that and fall through to updating the row the other
-            # transaction just created, rather than 500ing an order that already
-            # executed on Binance.
-            try:
-                with db.begin_nested():
-                    holding = Holding(
-                        user_id=user_id, asset_id=base_asset.id,
-                        total_quantity=Decimal("0"), available_quantity=Decimal("0"),
-                        locked_quantity=Decimal("0"), average_cost_usd=Decimal("0"),
-                        total_cost_usd=Decimal("0"),
-                    )
-                    db.add(holding)
-                    db.flush()
-            except IntegrityError:
-                holding = (
-                    db.query(Holding)
-                    .filter(Holding.user_id == user_id, Holding.asset_id == base_asset.id)
-                    .with_for_update()
-                    .first()
+    if side == "BUY" and holding is None:
+        # with_for_update() cannot lock a row that does not exist yet, so two
+        # concurrent first-ever buys can both try to insert one. The
+        # UNIQUE(user_id, asset_id) constraint turns the loser into an
+        # IntegrityError; the SAVEPOINT confines it and the winner's row is
+        # updated instead of failing an order that already executed.
+        try:
+            with db.begin_nested():
+                holding = Holding(
+                    user_id=user_id, asset_id=base_asset.id,
+                    total_quantity=Decimal("0"), available_quantity=Decimal("0"),
+                    locked_quantity=Decimal("0"), average_cost_usd=Decimal("0"),
+                    total_cost_usd=Decimal("0"),
                 )
-            if holding.first_acquired_at is None:
-                holding.first_acquired_at = executed_at
-        old_qty = holding.total_quantity or Decimal("0")
-        old_cost = holding.total_cost_usd or Decimal("0")
-        new_qty = old_qty + executed_qty
-        new_cost = old_cost + cummulative_quote
-        holding.total_quantity = new_qty
-        holding.available_quantity = new_qty
-        holding.total_cost_usd = new_cost
-        holding.average_cost_usd = (new_cost / new_qty) if new_qty > 0 else Decimal("0")
-    else:  # SELL
-        if holding is None:
-            # A SELL fill with no local Holding at all means this app never
-            # saw a cost basis for the position (an external buy, a sync gap,
-            # or a race with portfolio_sync). Defaulting avg_cost to 0 here
-            # used to book the *entire* sale proceeds as pure profit -- e.g.
-            # a $500 sell of an untracked position reported as +$500 realized
-            # gain, when the true P&L is simply unknown. Leaving it null (the
-            # same "not computable" value BUY trades already carry) is honest;
-            # a wrong number would silently corrupt every realized-P&L
-            # consumer that trusts this field.
-            logger.warning(
-                "SELL fill for %s (user %s) with no existing Holding -- "
-                "realized_pnl_usd left null, cost basis unknown",
-                symbol, user_id,
+                db.add(holding)
+                db.flush()
+        except IntegrityError:
+            holding = (
+                db.query(Holding)
+                .filter(Holding.user_id == user_id, Holding.asset_id == base_asset.id)
+                .with_for_update()
+                .first()
             )
-            realized_pnl = None
-        else:
-            avg_cost = holding.average_cost_usd or Decimal("0")
-            realized_pnl = (avg_price - avg_cost) * executed_qty
-            old_qty = holding.total_quantity or Decimal("0")
-            new_qty = old_qty - executed_qty
-            if new_qty < 0:
-                new_qty = Decimal("0")
+        if holding.first_acquired_at is None:
+            holding.first_acquired_at = executed_at
+
+    if side == "SELL" and holding is None:
+        logger.warning(
+            "SELL fill for %s (user %s) with no existing Holding -- "
+            "realized_pnl_usd left null, cost basis unknown",
+            symbol, user_id,
+        )
+
+    zero = Decimal("0")
+    total_realized = None
+    trades = []
+
+    for leg in _fill_legs(order_result, executed_qty, cummulative_quote):
+        qty = leg["quantity"]
+        # A fee charged in the base asset comes out of the base balance itself.
+        base_fee = leg["commission"] if leg["commission_asset"] == base_symbol else zero
+        leg_usd = (leg["quote_quantity"] * quote_usd_rate) if quote_usd_rate is not None else None
+        realized = None
+
+        if holding is not None:
+            old_qty = holding.total_quantity or zero
+            old_cost = holding.total_cost_usd or zero
+            available = holding.available_quantity or zero
+
+            if side == "BUY":
+                net_qty = max(qty - base_fee, zero)
+                new_qty = old_qty + net_qty
+                if leg_usd is not None:
+                    new_cost = old_cost + leg_usd
+                else:
+                    new_cost = old_cost + ((old_cost / old_qty) * net_qty if old_qty > 0 else zero)
+                holding.available_quantity = available + net_qty
+            else:
+                realized, _, _ = realize_sell(old_qty, old_cost, qty, leg_usd)
+                new_qty = max(old_qty - qty - base_fee, zero)
+                # The remainder keeps its average cost.
+                new_cost = (old_cost * new_qty / old_qty) if old_qty > 0 else zero
+                holding.available_quantity = min(max(available - qty - base_fee, zero), new_qty)
+                if realized is not None:
+                    holding.realized_pnl_usd = (holding.realized_pnl_usd or zero) + realized
+                    total_realized = (total_realized or zero) + realized
+
             holding.total_quantity = new_qty
-            holding.available_quantity = new_qty
-            # Cost basis follows the remaining quantity at the unchanged avg cost.
-            holding.total_cost_usd = avg_cost * new_qty
-            holding.realized_pnl_usd = (holding.realized_pnl_usd or Decimal("0")) + realized_pnl
+            holding.total_cost_usd = new_cost
+            holding.average_cost_usd = (new_cost / new_qty) if new_qty > 0 else zero
+            holding.last_transaction_at = executed_at
 
-    if holding is not None:
-        holding.last_transaction_at = executed_at
+        trade = Trade(
+            user_id=user_id,
+            binance_order_id=str(order_result.get("orderId", "")),
+            binance_trade_id=leg["trade_id"],
+            symbol=symbol,
+            base_asset_id=base_asset.id,
+            quote_asset_id=quote_asset.id,
+            side=side,
+            order_type=order_result.get("type", "MARKET"),
+            quantity=qty,
+            price=leg["price"],
+            quote_quantity=leg["quote_quantity"],
+            commission=leg["commission"],
+            commission_asset=leg["commission_asset"],
+            status=order_result.get("status", "FILLED"),
+            executed_at=executed_at,
+            realized_pnl_usd=realized,
+            import_source="order_endpoint",
+        )
+        db.add(trade)
+        trades.append(trade)
 
-    trade = Trade(
-        user_id=user_id,
-        binance_order_id=str(order_result.get("orderId", "")),
-        binance_trade_id=first_trade_id,
-        symbol=symbol,
-        base_asset_id=base_asset.id,
-        quote_asset_id=quote_asset.id,
-        side=side,
-        order_type=order_result.get("type", "MARKET"),
-        quantity=executed_qty,
-        price=avg_price,
-        quote_quantity=cummulative_quote,
-        commission=total_commission,
-        commission_asset=commission_asset,
-        status=order_result.get("status", "FILLED"),
-        executed_at=executed_at,
-        realized_pnl_usd=realized_pnl,
-        import_source="order_endpoint",
-    )
-    db.add(trade)
     db.commit()
 
     return {
         "recorded": True,
-        "trade_id": trade.id,
-        "executed_qty": str(executed_qty),
-        "avg_price": str(avg_price),
-        "realized_pnl_usd": str(realized_pnl) if realized_pnl is not None else None,
+        "trade_id": trades[0].id,
+        "trade_ids": [t.id for t in trades],
+        "executed_qty": format_decimal(executed_qty),
+        "avg_price": format_decimal(avg_price),
+        "quote_asset": quote_symbol,
+        "quote_usd_rate": format_decimal(quote_usd_rate) if quote_usd_rate is not None else None,
+        "realized_pnl_usd": format_decimal(total_realized) if total_realized is not None else None,
     }
+
+
+async def _quote_usd_rate(client, quote_symbol: str) -> Optional[Decimal]:
+    """Current USD price of the quote asset, or None if it cannot be priced."""
+    if quote_symbol in USD_QUOTE_ASSETS:
+        return Decimal("1")
+    try:
+        ticker = await run_sync(client.get_symbol_ticker, symbol=f"{quote_symbol}USDT")
+        rate = Decimal(str(ticker["price"]))
+        return rate if rate > 0 else None
+    except Exception as e:
+        logger.warning("No USD rate for quote asset %s: %s", quote_symbol, type(e).__name__)
+        return None
 
 
 @router.post("/orders/test", response_model=Dict[str, Any])
 async def validate_order(
     payload: OrderRequest,
-    current_user: User = Depends(get_current_active_user),
+    current_user: User = Depends(require_not_guest),
 ):
     """Dry-run order validation -- checks the order against exchange rules without executing it."""
-    client = _get_client()
-    await run_sync(client.create_test_order, **_order_kwargs(payload))
+    connection = await get_user_connection(current_user)
+    await _symbol_rules(connection, payload)
+    try:
+        await run_sync(connection.client.create_test_order, **_order_kwargs(payload))
+    except BinanceAPIException as e:
+        raise _order_error(e)
     return {
         "success": True,
         "valid": True,
         "message": "Order passes exchange validation (not executed).",
-        "order": payload.dict(),
+        "order": stringify_decimals(payload.dict()),
     }
 
 
 @router.post("/orders", response_model=Dict[str, Any])
 async def place_order(
     payload: OrderRequest,
-    current_user: User = Depends(get_current_active_user),
+    current_user: User = Depends(require_not_guest),
     db: Session = Depends(get_db),
 ):
-    """Place a real order against the configured Binance account (testnet by default).
+    """Place a real order on the caller's own Binance account.
 
     On a fill, the trade is also recorded into VaultX's own Trade/Holding tables
     so the app's portfolio view stays in sync. Recording is best-effort: the
     order has already executed on Binance, so a bookkeeping error is reported in
     `portfolio_update` rather than raised (which would wrongly imply the order failed).
     """
-    client = _get_client()
-    result = await run_sync(client.create_order, **_order_kwargs(payload))
+    user_id = current_user.id
+    connection = await get_user_connection(current_user, for_trading=True)
+    client = connection.client
+    pair = await _symbol_rules(connection, payload)
+
+    # Sent exactly once: an order is not idempotent, so there is no retry here
+    # and a lost response is reported as unknown rather than re-sent.
+    try:
+        result = await run_sync(client.create_order, **_order_kwargs(payload))
+    except BinanceAPIException as e:
+        raise _order_error(e)
+    except (BinanceRequestException, RequestException) as e:
+        logger.error("Order outcome unknown for user %s: %s", user_id, type(e).__name__)
+        raise ExternalAPIError(
+            "No usable response from Binance. The order may or may not have been placed: "
+            "check your open orders before trying again.",
+            {"outcome": "unknown"},
+        )
 
     try:
-        portfolio_update = _record_fill(db, current_user.id, result)
+        if pair is None:
+            pair = split_symbol(payload.symbol)
+        rate = await _quote_usd_rate(client, pair[1])
+        portfolio_update = _record_fill(db, user_id, result, rate, pair)
     except Exception as e:
         db.rollback()
-        logger.error("Failed to record order fill for user %s: %s", current_user.id, e)
-        portfolio_update = {"recorded": False, "error": str(e)}
+        logger.error("Failed to record order fill for user %s: %s", user_id, e)
+        portfolio_update = {"recorded": False, "error": "The order executed but could not be recorded; run a trade import."}
 
     return {
         "success": True,
