@@ -12,6 +12,16 @@ sys.path.append(str(Path(__file__).parent / "app"))
 
 from database import SessionLocal, User
 from core.auth import auth_manager
+from core.config import settings
+
+
+def _require_debug():
+    """This script creates an account with a published password, so it only
+    runs against a development configuration (DEBUG=true)."""
+    if not settings.debug:
+        print("❌ Refusing to run: this script creates a verified account with a "
+              "well-known password and is for local development only. Set DEBUG=true to use it.")
+        sys.exit(1)
 
 def create_test_user():
     """Create a fresh test user"""
@@ -20,31 +30,33 @@ def create_test_user():
     try:
         print("👤 Creating fresh test user...")
         
-        # Delete existing test user if exists
-        existing_user = db.query(User).filter(User.email == "test@test.com").first()
-        if existing_user:
-            db.delete(existing_user)
-            db.commit()
-            print("🗑️ Removed existing test user")
-        
-        # Create new test user with simple password
         simple_password = "test123"
         hashed_password = auth_manager.get_password_hash(simple_password)
-        
-        test_user = User(
-            username="testuser",
-            email="test@test.com",
-            hashed_password=hashed_password,
-            first_name="Test",
-            last_name="User",
-            timezone="UTC",
-            preferred_currency="USD",
-            is_active=True,
-            is_verified=True,
-            created_at=datetime.utcnow()
-        )
-        
-        db.add(test_user)
+
+        # Reset the existing test user in place rather than deleting it: its
+        # audit_logs rows reference users.id without ON DELETE CASCADE, so a
+        # delete fails as soon as the account has ever logged in.
+        test_user = db.query(User).filter(User.email == "test@test.com").first()
+        if test_user:
+            test_user.hashed_password = hashed_password
+            test_user.is_active = True
+            test_user.is_verified = True
+            print("♻️ Reset existing test user")
+        else:
+            test_user = User(
+                username="testuser",
+                email="test@test.com",
+                hashed_password=hashed_password,
+                first_name="Test",
+                last_name="User",
+                timezone="UTC",
+                preferred_currency="USD",
+                is_active=True,
+                is_verified=True,
+                created_at=datetime.utcnow()
+            )
+            db.add(test_user)
+
         db.commit()
         
         print("✅ Fresh test user created successfully!")
@@ -62,4 +74,5 @@ def create_test_user():
         db.close()
 
 if __name__ == "__main__":
+    _require_debug()
     create_test_user()
