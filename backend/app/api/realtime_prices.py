@@ -2,146 +2,194 @@
 Real-time Price Updates Service
 WebSocket-based real-time price streaming, backed by the Phase 6 pipeline:
 Binance WS (`data_pipeline/live_stream.py`) -> Redis Stream `price_ticks` ->
-this router's consumer -> connected WebSocket clients. Also written into
+this router's reader -> connected WebSocket clients. Also written into
 `price_history`/`CurrentPrice` by `data_pipeline/stream_writer.py`.
 
-State (subscriptions, latest prices) used to live only in this process's
-in-memory dicts, which broke under multiple workers and reset on restart.
-Ticks now arrive from Redis, which is shared — each worker runs its own
-consumer-group member and fans ticks out to its own local WebSocket
-connections; only the connection list itself stays per-process (a WebSocket
-is inherently tied to the worker that accepted it).
+Ticks arrive from Redis, which is shared: each worker reads the whole stream
+itself (plain XREAD, no consumer group, so no worker takes ticks away from
+another) and fans them out to its own local WebSocket connections. Only the
+connection registry stays per-process (a WebSocket is inherently tied to the
+worker that accepted it).
 """
 from fastapi import APIRouter, Depends, HTTPException, WebSocket, WebSocketDisconnect
+from fastapi.concurrency import run_in_threadpool
 from sqlalchemy.orm import Session
-from typing import Dict, Any, List, Set
+from typing import Dict, Any, Iterable, List, Optional, Set
 import asyncio
 import json
 import logging
-import os
+import re
+import uuid
 from datetime import datetime
 
-from core.dependencies import get_db, get_current_active_user
-from core.auth import auth_manager
-from core.redis_streams import redis_streams, PRICE_REALTIME_GROUP
+from core.dependencies import get_db, get_current_active_user, resolve_user_from_token
+from core.errors import AuthenticationError
+from core.redis_streams import redis_streams, to_pair_symbol
+from database.connection import SessionLocal
 from database.models import User, Holding, Asset, CurrentPrice
 
 router = APIRouter()
 logger = logging.getLogger(__name__)
 
+MAX_SUBSCRIPTIONS_PER_CONNECTION = 100
+MAX_CLIENT_MESSAGE_CHARS = 16_384
+# A client that stops reading must not stall the fan-out to everyone else.
+SEND_TIMEOUT_SECONDS = 5
+_PAIR_SYMBOL_RE = re.compile(r"[A-Z0-9]{2,24}")
+
+
+def normalize_symbols(raw: Any) -> List[str]:
+    """Client-supplied symbols -> unique, uppercased, well-formed pair symbols."""
+    if not isinstance(raw, (list, tuple, set)):
+        return []
+    symbols = []
+    for item in raw:
+        if not isinstance(item, str):
+            continue
+        symbol = item.strip().upper()
+        if _PAIR_SYMBOL_RE.fullmatch(symbol) and symbol not in symbols:
+            symbols.append(symbol)
+    return symbols
+
+
+def _query_portfolio_symbols(user_id: int, db: Session) -> List[str]:
+    holdings = (
+        db.query(Asset.symbol)
+        .join(Holding, Holding.asset_id == Asset.id)
+        .filter(
+            Holding.user_id == user_id,
+            Holding.total_quantity > 0,
+        )
+        .all()
+    )
+    return sorted({pair for (asset_symbol,) in holdings if (pair := to_pair_symbol(asset_symbol))})
+
+
+def _authenticate_stream_user(token: str) -> tuple:
+    """Validate a WebSocket token and load that user's portfolio symbols.
+
+    Synchronous and self-contained so it can run in the threadpool with a
+    session that is returned to the pool before the socket's long-lived loop
+    starts; a socket must not hold a pooled DB connection for its lifetime.
+    """
+    db = SessionLocal()
+    try:
+        user = resolve_user_from_token(token, db)
+        if not user.is_active:
+            raise AuthenticationError("User account is disabled")
+        if not user.is_verified and not getattr(user, "is_guest", False):
+            raise AuthenticationError("Email address not verified")
+        return user.id, _query_portfolio_symbols(user.id, db)
+    finally:
+        db.close()
+
 
 class RealTimePriceManager:
-    """Manage real-time price updates and WebSocket connections for this worker."""
+    """Manage real-time price updates and WebSocket connections for this worker.
+
+    Everything is keyed by a per-socket connection id: one user can hold many
+    sockets at once (several tabs, and every demo session shares the one guest
+    user), each with its own subscriptions.
+    """
 
     def __init__(self):
         self.active_connections: Dict[str, WebSocket] = {}
-        self.user_subscriptions: Dict[int, Set[str]] = {}
+        self.connection_users: Dict[str, int] = {}
+        self.connection_subscriptions: Dict[str, Set[str]] = {}
         self.price_cache: Dict[str, Dict] = {}
-        self.redis_listener_task: asyncio.Task = None
+        self.redis_listener_task: Optional[asyncio.Task] = None
 
-    async def connect_user(self, websocket: WebSocket, user_id: int, user_token: str):
-        """Connect a user to real-time price updates"""
+    async def connect_user(self, websocket: WebSocket, user_id: int) -> str:
+        """Accept a socket and register it under a new unique connection id."""
         await websocket.accept()
-        connection_id = f"{user_id}_{user_token[:8]}"
-
-        # The same user reconnecting with the same token (a second tab, or a
-        # client that reconnects before the old socket is torn down) reuses
-        # this same connection_id. Overwriting the dict entry without closing
-        # the previous socket left it unreachable from active_connections/
-        # broadcast but still open server-side, lingering until its own
-        # receive_text() eventually errored out on its own.
-        existing = self.active_connections.get(connection_id)
-        if existing is not None and existing is not websocket:
-            try:
-                await existing.close(code=1000)
-            except Exception:
-                pass  # already closed/erroring - fine, we're replacing it anyway
-
+        connection_id = uuid.uuid4().hex
         self.active_connections[connection_id] = websocket
-
-        if user_id not in self.user_subscriptions:
-            self.user_subscriptions[user_id] = set()
+        self.connection_users[connection_id] = user_id
+        self.connection_subscriptions[connection_id] = set()
 
         logger.info(f"✅ User {user_id} connected for real-time prices")
-
         return connection_id
 
-    async def disconnect_user(self, connection_id: str, user_id: int):
-        """Disconnect a user from real-time updates"""
-        if connection_id in self.active_connections:
-            del self.active_connections[connection_id]
+    async def disconnect_user(self, connection_id: str) -> None:
+        """Forget one connection. Safe to call more than once."""
+        self.connection_subscriptions.pop(connection_id, None)
+        user_id = self.connection_users.pop(connection_id, None)
+        if self.active_connections.pop(connection_id, None) is not None:
+            logger.info(f"❌ User {user_id} disconnected from real-time prices")
 
-        if user_id in self.user_subscriptions and len(self.user_subscriptions[user_id]) == 0:
-            del self.user_subscriptions[user_id]
+    def subscribe(self, connection_id: str, symbols: Any) -> List[str]:
+        """Add symbols to one connection, up to the per-connection cap. `symbols`
+        may be raw client input; anything malformed is ignored.
 
-        logger.info(f"❌ User {user_id} disconnected from real-time prices")
+        Returns the symbols the connection is subscribed to as a result of this
+        call (already-subscribed ones included, over-the-cap ones left out).
+        """
+        subscriptions = self.connection_subscriptions.get(connection_id)
+        if subscriptions is None:
+            return []
+        accepted = []
+        for symbol in normalize_symbols(symbols):
+            if symbol not in subscriptions:
+                if len(subscriptions) >= MAX_SUBSCRIPTIONS_PER_CONNECTION:
+                    continue
+                subscriptions.add(symbol)
+            accepted.append(symbol)
+        return accepted
 
-    async def subscribe_to_symbols(self, user_id: int, symbols: List[str]):
-        """Subscribe user to specific symbols for price updates"""
-        if user_id not in self.user_subscriptions:
-            self.user_subscriptions[user_id] = set()
+    def subscribe_user(self, user_id: int, symbols: Iterable[str]) -> int:
+        """Add symbols to every connection this user has on this worker."""
+        symbols = list(symbols)
+        connection_ids = [cid for cid, uid in self.connection_users.items() if uid == user_id]
+        for connection_id in connection_ids:
+            self.subscribe(connection_id, symbols)
+        return len(connection_ids)
 
-        for symbol in symbols:
-            self.user_subscriptions[user_id].add(symbol.upper())
-
-        logger.info(f"📈 User {user_id} subscribed to {len(symbols)} symbols")
+    def user_symbols(self, user_id: int) -> Set[str]:
+        """Union of the symbols subscribed across this user's local connections."""
+        symbols: Set[str] = set()
+        for connection_id, uid in self.connection_users.items():
+            if uid == user_id:
+                symbols |= self.connection_subscriptions.get(connection_id, set())
+        return symbols
 
     async def get_portfolio_symbols(self, user_id: int, db: Session) -> List[str]:
         """Get symbols from user's portfolio for automatic subscription"""
-        # Join Asset to read the ticker symbol; filter on the real quantity column.
-        holdings = (
-            db.query(Asset.symbol)
-            .join(Holding, Holding.asset_id == Asset.id)
-            .filter(
-                Holding.user_id == user_id,
-                Holding.total_quantity > 0,
-            )
-            .all()
-        )
-
-        symbols = []
-        for (asset_symbol,) in holdings:
-            symbols.append(f"{asset_symbol}USDT")
-
-        return list(set(symbols))  # Remove duplicates
+        return _query_portfolio_symbols(user_id, db)
 
     def start_redis_listener(self):
-        """Start this worker's Redis Streams consumer, once."""
+        """Start this worker's Redis Streams reader, once."""
         if self.redis_listener_task is None or self.redis_listener_task.done():
             self.redis_listener_task = asyncio.create_task(self._redis_listener_loop())
 
     async def _redis_listener_loop(self):
-        """Consume price_ticks and fan matching updates out to local WebSocket clients."""
-        consumer_name = f"realtime-prices-{os.getpid()}"
-        # Own consumer group, not the writer's: a Streams consumer group hands
-        # each message to exactly one member, so sharing PRICE_WRITER_GROUP
-        # with stream_writer.py silently split ticks between the DB writer and
-        # this broadcaster instead of each seeing the full stream.
-        await redis_streams.ensure_group(group=PRICE_REALTIME_GROUP)
-        logger.info(f"🔌 Started Redis tick listener as consumer '{consumer_name}'")
+        """Read price_ticks and fan matching updates out to local WebSocket clients."""
+        logger.info("🔌 Started Redis tick listener")
+        # Only ticks published from now on are "live": the stream also holds
+        # hours of backlog for the DB writer, which must not be replayed to
+        # clients as current prices.
+        last_id = None
 
         while True:
             try:
-                entries = await redis_streams.read_batch(
-                    consumer_name, count=100, block_ms=2000, group=PRICE_REALTIME_GROUP
-                )
-                acked_ids = []
-                for message_id, payload in entries:
-                    symbol = payload.get("symbol")
-                    if not symbol:
-                        acked_ids.append(message_id)
+                if last_id is None:
+                    last_id = await redis_streams.latest_id()
+                entries, last_id = await redis_streams.read_new(last_id, count=100, block_ms=2000)
+                for _message_id, payload in entries:
+                    try:
+                        symbol = payload["symbol"]
+                        price = float(payload["price"])
+                    except (KeyError, TypeError, ValueError):
+                        continue
+                    if not symbol or not isinstance(symbol, str):
                         continue
 
                     price_data = {
                         "symbol": symbol,
-                        "price": float(payload["price"]),
-                        "timestamp": payload.get("timestamp", datetime.utcnow().isoformat()),
+                        "price": price,
+                        "timestamp": payload.get("timestamp") or datetime.utcnow().isoformat(),
                     }
                     self.price_cache[symbol] = price_data
                     await self._broadcast_price_update(symbol, price_data)
-                    acked_ids.append(message_id)
-
-                await redis_streams.ack(acked_ids, group=PRICE_REALTIME_GROUP)
             except asyncio.CancelledError:
                 raise
             except Exception as e:
@@ -150,28 +198,26 @@ class RealTimePriceManager:
 
     async def _broadcast_price_update(self, symbol: str, price_data: Dict):
         """Broadcast price update to this worker's subscribed connections"""
-        message = {
+        text = json.dumps({
             "type": "price_update",
             "data": price_data
-        }
+        })
 
-        disconnected_connections = []
-
-        for connection_id, websocket in self.active_connections.items():
+        # Snapshot: sockets connect and disconnect while the sends below await.
+        for connection_id, websocket in list(self.active_connections.items()):
+            if symbol not in self.connection_subscriptions.get(connection_id, ()):
+                continue
             try:
-                # Check if any user is subscribed to this symbol
-                user_id = int(connection_id.split('_')[0])
-                if user_id in self.user_subscriptions and symbol in self.user_subscriptions[user_id]:
-                    await websocket.send_text(json.dumps(message))
-
+                await asyncio.wait_for(websocket.send_text(text), timeout=SEND_TIMEOUT_SECONDS)
+            except asyncio.CancelledError:
+                raise
             except Exception as e:
-                logger.warning(f"⚠️ Failed to send price update to {connection_id}: {e}")
-                disconnected_connections.append(connection_id)
-
-        # Clean up disconnected connections
-        for conn_id in disconnected_connections:
-            if conn_id in self.active_connections:
-                del self.active_connections[conn_id]
+                logger.warning(f"⚠️ Dropping price-stream connection {connection_id}: send failed ({e!r})")
+                await self.disconnect_user(connection_id)
+                try:
+                    await websocket.close(code=1011)
+                except Exception:
+                    pass  # already closed
 
     async def get_current_prices(self, symbols: List[str], db: Session) -> Dict[str, Dict]:
         """Get current prices for symbols — from the in-memory tick cache first,
@@ -216,73 +262,76 @@ price_manager = RealTimePriceManager()
 async def websocket_price_stream(
     websocket: WebSocket,
     token: str,
-    db: Session = Depends(get_db)
 ):
     """
     WebSocket endpoint for real-time price streaming
     Usage: ws://localhost:8000/api/prices/stream?token=YOUR_JWT_TOKEN
+
+    The token travels in the query string because browsers cannot set headers
+    on a WebSocket; it gets the same checks as an HTTP bearer token.
     """
     connection_id = None
-    user_id = None
 
-    # Authenticate the connection from the JWT before accepting it. An invalid,
-    # expired, wrong-type, or missing-subject token is rejected with policy-violation.
+    # Authenticate before accepting. A rejected token closes with policy-violation.
     try:
-        payload = auth_manager.verify_token(token)
-        if payload.get("type") and payload.get("type") != "access":
-            raise ValueError("non-access token")
-        user_id = int(payload["sub"])
+        user_id, portfolio_symbols = await run_in_threadpool(_authenticate_stream_user, token)
+    except AuthenticationError as e:
+        logger.warning(f"⚠️ Rejected price-stream WebSocket: {e.message}")
+        await websocket.close(code=1008)
+        return
     except Exception as e:
-        logger.warning(f"⚠️ Rejected price-stream WebSocket: {e}")
-        await websocket.close(code=1008)  # policy violation
+        logger.error(f"❌ Price-stream WebSocket authentication failed: {type(e).__name__}: {e}")
+        await websocket.close(code=1011)
         return
 
     try:
         price_manager.start_redis_listener()
-        connection_id = await price_manager.connect_user(websocket, user_id, token)
-
-        # Get user's portfolio symbols and subscribe
-        portfolio_symbols = await price_manager.get_portfolio_symbols(user_id, db)
-        if portfolio_symbols:
-            await price_manager.subscribe_to_symbols(user_id, portfolio_symbols)
+        connection_id = await price_manager.connect_user(websocket, user_id)
+        subscribed = price_manager.subscribe(connection_id, portfolio_symbols)
 
         # Send initial connection confirmation
         await websocket.send_text(json.dumps({
             "type": "connection_established",
             "message": "Connected to real-time price stream",
-            "subscribed_symbols": portfolio_symbols
+            "subscribed_symbols": subscribed
         }))
 
         # Keep connection alive and handle client messages
         while True:
             try:
                 data = await websocket.receive_text()
-                message = json.loads(data)
-
-                if message.get("type") == "subscribe":
-                    symbols = message.get("symbols", [])
-                    await price_manager.subscribe_to_symbols(user_id, symbols)
-
-                    await websocket.send_text(json.dumps({
-                        "type": "subscription_confirmed",
-                        "symbols": symbols
-                    }))
-
-                elif message.get("type") == "ping":
-                    await websocket.send_text(json.dumps({"type": "pong"}))
-
             except WebSocketDisconnect:
                 break
-            except Exception as e:
-                logger.error(f"❌ WebSocket message error: {e}")
-                break
 
+            if len(data) > MAX_CLIENT_MESSAGE_CHARS:
+                await websocket.close(code=1009)  # message too big
+                break
+            try:
+                message = json.loads(data)
+            except ValueError:
+                message = None
+            if not isinstance(message, dict):
+                await websocket.send_text(json.dumps({"type": "error", "message": "Invalid message"}))
+                continue
+
+            if message.get("type") == "subscribe":
+                symbols = price_manager.subscribe(connection_id, message.get("symbols"))
+                await websocket.send_text(json.dumps({
+                    "type": "subscription_confirmed",
+                    "symbols": symbols
+                }))
+
+            elif message.get("type") == "ping":
+                await websocket.send_text(json.dumps({"type": "pong"}))
+
+    except WebSocketDisconnect:
+        pass
     except Exception as e:
         logger.error(f"❌ WebSocket connection error: {e}")
 
     finally:
-        if connection_id and user_id:
-            await price_manager.disconnect_user(connection_id, user_id)
+        if connection_id:
+            await price_manager.disconnect_user(connection_id)
 
 @router.get("/prices/current", response_model=Dict[str, Any])
 async def get_current_prices(
