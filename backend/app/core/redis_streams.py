@@ -7,10 +7,16 @@ This client is async (redis.asyncio, already shipped by redis>=4.2 — no new
 dependency) and is shared by the WebSocket ingestion producer
 (`data_pipeline/live_stream.py`) and the TimescaleDB stream writer
 (`data_pipeline/stream_writer.py`). It exists to decouple ingestion rate from
-DB write rate (backpressure) via a Redis Stream consumer group.
+DB write rate (backpressure) via a Redis Stream consumer group. The WebSocket
+fan-out (`api/realtime_prices.py`) reads the same stream without a group: a
+group delivers each entry to exactly one member, and every API worker must see
+every tick.
 """
 import json
 import logging
+import os
+import re
+import time
 from typing import Optional
 
 import redis.asyncio as aioredis
@@ -21,12 +27,39 @@ logger = logging.getLogger(__name__)
 
 PRICE_TICKS_STREAM = "price_ticks"
 PRICE_WRITER_GROUP = "price_writer_group"
-# A Redis Streams consumer group delivers each message to exactly one member,
-# so the WebSocket broadcaster (realtime_prices.py) must read as its own
-# group rather than defaulting to the writer's -- sharing PRICE_WRITER_GROUP
-# would silently split ticks between the two consumers instead of each
-# seeing the full stream.
-PRICE_REALTIME_GROUP = "price_realtime_group"
+
+# Approximate cap on the stream length (XADD MAXLEN ~). One 24hrTicker message
+# arrives per watched symbol per second, so 200k entries is roughly five hours
+# at ten symbols - enough for the writer to catch up after an outage without
+# letting Redis memory grow without bound.
+PRICE_TICKS_MAXLEN = int(os.getenv("PRICE_TICKS_MAXLEN", "200000"))
+
+# Liveness keys checked by the compose healthchecks of the two pipeline
+# processes. The TTL is what makes a stalled process turn unhealthy.
+HEARTBEAT_KEY_PREFIX = "vaultx:heartbeat:"
+HEARTBEAT_TTL_SECONDS = 120
+HEARTBEAT_MIN_INTERVAL_SECONDS = 10
+
+QUOTE_ASSET = "USDT"
+# USD-pegged assets are valued at par rather than streamed as <SYMBOL>USDT.
+USD_STABLECOINS = frozenset(
+    {"USDT", "USDC", "BUSD", "DAI", "TUSD", "FDUSD", "USDP", "USDD", "PYUSD", "GUSD"}
+)
+_ASSET_SYMBOL_RE = re.compile(r"[A-Z0-9]{1,20}")
+
+
+def to_pair_symbol(asset_symbol: Optional[str]) -> Optional[str]:
+    """Asset symbol -> Binance USDT pair ("btc" -> "BTCUSDT").
+
+    Returns None for symbols that have no such pair: USD stablecoins and
+    anything that is not plain alphanumeric. Every component that turns
+    holdings into stream symbols must use this, so the producer subscribes to
+    exactly the pairs the WebSocket API later looks up.
+    """
+    symbol = (asset_symbol or "").strip().upper()
+    if symbol in USD_STABLECOINS or not _ASSET_SYMBOL_RE.fullmatch(symbol):
+        return None
+    return f"{symbol}{QUOTE_ASSET}"
 
 
 class RedisStreamsClient:
@@ -34,6 +67,7 @@ class RedisStreamsClient:
 
     def __init__(self):
         self._client: Optional[aioredis.Redis] = None
+        self._last_heartbeat: dict[str, float] = {}
 
     async def get_client(self) -> aioredis.Redis:
         if self._client is None:
