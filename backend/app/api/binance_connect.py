@@ -9,99 +9,134 @@ user supplies their own API key pair rather than a login provider.
 Credentials are validated against Binance before being stored, encrypted at rest
 via `core.crypto`, and never returned to the client — only a masked preview.
 
-Read-only keys are strongly recommended and enforced by default: a key with
-withdrawal permission enabled is rejected unless the caller explicitly opts in,
-because a stored key that can move funds turns a database leak into a theft.
+VaultX is non-custodial: a key that can withdraw is always refused, with no
+override, because a stored key that can move funds turns a database leak into a
+theft. On mainnet the key's own permissions are read; if they cannot be
+determined the key is refused.
 """
 import logging
-from typing import Any, Dict, Optional
+from typing import Any, Dict
 
 from fastapi import APIRouter, Depends
 from pydantic import BaseModel, Field
 from sqlalchemy.orm import Session
 
 from core.audit import log_audit_event
-from core.crypto import encrypt_secret, decrypt_secret, mask_key
-from core.dependencies import get_current_active_user, get_db
-from core.errors import ValidationError
+from core.crypto import (
+    EncryptionKeyMissingError,
+    decrypt_secret,
+    encrypt_secret,
+    encryption_configured,
+    mask_key,
+)
+from core.dependencies import get_current_active_user, get_db, require_not_guest
+from core.errors import APIError, ValidationError
 from database.models import User
-from services.binance.client import BinanceClientManager, run_sync
+from services.binance.client import (
+    BinanceClientManager,
+    BinanceCredentialsRejectedError,
+    BinanceKeyPermissionError,
+    CredentialStoreUnavailableError,
+    assert_binance_enabled,
+    cache_connection,
+    invalidate_user_clients,
+    run_sync,
+)
 
 router = APIRouter()
 logger = logging.getLogger(__name__)
 
 
+def withdrawal_check_source(testnet: bool) -> str:
+    """How the no-withdrawal rule is verified for a key of this environment."""
+    return "account_flag_testnet" if testnet else "api_key_permissions"
+
+
 class BinanceConnectRequest(BaseModel):
-    api_key: str = Field(..., min_length=16, description="Binance API key")
-    api_secret: str = Field(..., min_length=16, description="Binance API secret")
+    api_key: str = Field(..., min_length=16, max_length=256, description="Binance API key")
+    api_secret: str = Field(..., min_length=16, max_length=256, description="Binance API secret")
     testnet: bool = Field(True, description="Whether these are testnet keys")
-    allow_withdrawals: bool = Field(
-        False,
-        description="Permit storing a key that has withdrawal rights (not recommended)",
-    )
 
 
 @router.post("/binance/connect", response_model=Dict[str, Any])
 async def connect_binance(
     payload: BinanceConnectRequest,
-    current_user: User = Depends(get_current_active_user),
+    current_user: User = Depends(require_not_guest),
     db: Session = Depends(get_db),
 ):
     """Validate and store the caller's own Binance API credentials."""
-    manager = BinanceClientManager(
-        api_key=payload.api_key, secret_key=payload.api_secret, testnet=payload.testnet
-    )
-    client = manager.get_client()
-    if not client:
-        raise ValidationError("Could not initialise a Binance client with those credentials.")
+    user_id = current_user.id
 
-    # Prove the keys work before persisting them — storing credentials we've
-    # never successfully used just defers the error to the first sync.
+    # Checked before anything else: validating a key we then cannot store
+    # would only tell the user their key works and lose it.
+    if not encryption_configured():
+        logger.error(
+            "Binance connect refused for user %s: CREDENTIAL_ENCRYPTION_KEY is not set", user_id
+        )
+        raise CredentialStoreUnavailableError()
+
+    await run_sync(assert_binance_enabled)
+
+    manager = BinanceClientManager(
+        api_key=payload.api_key.strip(), secret_key=payload.api_secret.strip(), testnet=payload.testnet
+    )
+
+    # Prove the keys work, and that they cannot withdraw, before persisting them.
     try:
-        account = await run_sync(client.get_account)
-    except Exception as e:
-        logger.warning("Binance connect failed for user %s: %s", current_user.id, e)
+        connection = await run_sync(manager.connect)
+    except BinanceCredentialsRejectedError as e:
         log_audit_event(
-            db, current_user.id, "binance_connect", "Binance connect failed: credentials rejected",
-            entity_type="user", entity_id=current_user.id, success=False, error_message=str(e),
+            db, user_id, "binance_connect", "Binance connect failed: credentials rejected",
+            entity_type="user", entity_id=user_id, success=False,
+            error_message=f"binance_code={e.details.get('binance_code')}",
         )
         raise ValidationError(
             "Binance rejected those credentials. Check the key, the secret, and "
-            "whether the testnet setting matches where the key was created."
+            "whether the testnet setting matches where the key was created.",
+            {"reason": e.error_code},
         )
-
-    permissions = account.get("permissions") or []
-    can_withdraw = bool(account.get("canWithdraw"))
-
-    if can_withdraw and not payload.allow_withdrawals:
+    except BinanceKeyPermissionError as e:
         log_audit_event(
-            db, current_user.id, "binance_connect", "Binance connect refused: key allows withdrawals",
-            entity_type="user", entity_id=current_user.id, success=False, error_message="withdrawal_enabled",
+            db, user_id, "binance_connect", "Binance connect refused: key permissions",
+            entity_type="user", entity_id=user_id, success=False, error_message=e.error_code,
         )
-        raise ValidationError(
-            "That API key has withdrawal permissions enabled. Create a read-only "
-            "key instead, or resend with allow_withdrawals=true if you understand "
-            "the risk."
+        raise ValidationError(e.message, {"reason": e.error_code})
+    except APIError as e:
+        log_audit_event(
+            db, user_id, "binance_connect", "Binance connect failed",
+            entity_type="user", entity_id=user_id, success=False, error_message=e.error_code,
         )
+        raise
 
-    current_user.encrypted_api_key = encrypt_secret(payload.api_key)
-    current_user.encrypted_api_secret = encrypt_secret(payload.api_secret)
+    try:
+        current_user.encrypted_api_key = encrypt_secret(manager.api_key)
+        current_user.encrypted_api_secret = encrypt_secret(manager.secret_key)
+    except EncryptionKeyMissingError:
+        db.rollback()
+        raise CredentialStoreUnavailableError()
     current_user.binance_testnet = payload.testnet
     db.commit()
 
+    invalidate_user_clients(user_id)
+    cache_connection(user_id, manager, connection)
+
+    permissions = connection.permissions
     log_audit_event(
-        db, current_user.id, "binance_connect", "Binance account connected",
-        entity_type="user", entity_id=current_user.id,
+        db, user_id, "binance_connect",
+        f"Binance account connected ({'testnet' if payload.testnet else 'mainnet'}, "
+        f"withdrawal check: {permissions['source']})",
+        entity_type="user", entity_id=user_id,
     )
 
     return {
         "success": True,
         "connected": True,
         "testnet": payload.testnet,
-        "api_key_preview": mask_key(payload.api_key),
-        "permissions": permissions,
-        "can_trade": bool(account.get("canTrade")),
-        "can_withdraw": can_withdraw,
+        "api_key_preview": mask_key(manager.api_key),
+        "account_type": connection.account_type,
+        "can_trade": permissions["can_trade"],
+        "can_withdraw": False,
+        "withdrawal_check": permissions["source"],
     }
 
 
@@ -114,25 +149,30 @@ async def get_binance_connection(
     Never returns the key or secret themselves — only enough to let the user
     recognise which key is stored.
     """
-    if not current_user.encrypted_api_key:
-        return {"success": True, "connected": False, "testnet": bool(current_user.binance_testnet)}
+    testnet = bool(current_user.binance_testnet)
+    if getattr(current_user, "is_guest", False) or not current_user.encrypted_api_key:
+        return {"success": True, "connected": False, "testnet": testnet}
 
-    api_key = decrypt_secret(current_user.encrypted_api_key)
+    try:
+        api_key = decrypt_secret(current_user.encrypted_api_key)
+    except EncryptionKeyMissingError:
+        raise CredentialStoreUnavailableError()
     if api_key is None:
         # Stored under a previous encryption key — treat as disconnected so the
         # user is prompted to reconnect rather than shown a broken state.
         return {
             "success": True,
             "connected": False,
-            "testnet": bool(current_user.binance_testnet),
+            "testnet": testnet,
             "note": "Stored credentials could not be read; please reconnect.",
         }
 
     return {
         "success": True,
         "connected": True,
-        "testnet": bool(current_user.binance_testnet),
+        "testnet": testnet,
         "api_key_preview": mask_key(api_key),
+        "withdrawal_check": withdrawal_check_source(testnet),
         "last_sync_at": current_user.last_sync_at.isoformat() if current_user.last_sync_at else None,
         "last_sync_status": current_user.last_sync_status,
     }
@@ -140,7 +180,7 @@ async def get_binance_connection(
 
 @router.delete("/binance/connection", response_model=Dict[str, Any])
 async def disconnect_binance(
-    current_user: User = Depends(get_current_active_user),
+    current_user: User = Depends(require_not_guest),
     db: Session = Depends(get_db),
 ):
     """Remove the caller's stored Binance credentials.
@@ -153,6 +193,7 @@ async def disconnect_binance(
     current_user.encrypted_api_key = None
     current_user.encrypted_api_secret = None
     db.commit()
+    invalidate_user_clients(current_user.id)
 
     log_audit_event(
         db, current_user.id, "binance_disconnect", "Binance account disconnected",
