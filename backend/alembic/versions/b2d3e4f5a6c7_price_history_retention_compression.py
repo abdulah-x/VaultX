@@ -28,6 +28,8 @@ depends_on = None
 
 
 def upgrade() -> None:
+    # Safe to repeat: re-applying the same settings is accepted even when
+    # chunks are already compressed, and both policies use if_not_exists.
     op.execute(
         "ALTER TABLE price_history SET ("
         "  timescaledb.compress, "
