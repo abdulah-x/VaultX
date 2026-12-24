@@ -16,14 +16,20 @@ from decimal import Decimal
 from typing import Any, Dict
 
 from fastapi import APIRouter, Depends, Query
+from starlette.concurrency import run_in_threadpool
 
 from core.decimal_utils import stringify_decimals
 from core.dependencies import get_current_active_user, get_db
 from core.errors import ValidationError
-from database.models import Asset, Holding, User
+from database.models import User
 from services.analytics import dca, mpt
+from services.analytics.symbols import resolve_symbol
+from services.analytics.valuation import load_positions
 
 router = APIRouter()
+
+# Upper bound on a single recurring buy; keeps the simulated totals inside DECIMAL(20,8).
+MAX_CONTRIBUTION = Decimal("1000000")
 
 DISCLAIMER = (
     "This is a backtest over historical price data, not a prediction. Past performance "
@@ -39,63 +45,99 @@ def _insufficient_note(days: int) -> str:
     )
 
 
+def _closes_for(prices, symbol: str):
+    """One asset's daily closes (gaps dropped), or None when it has no history."""
+    if prices.empty or symbol not in prices.columns:
+        return None
+    return prices[symbol].dropna()
+
+
+def _backtest(db, symbol: str, asset_id: int, contribution: Decimal, frequency: str, lookback_days: int):
+    prices = mpt.get_daily_prices(db, [asset_id], lookback_days=lookback_days)
+    series = _closes_for(prices, symbol)
+    days = int(len(series)) if series is not None else 0
+
+    dca_result = (
+        dca.simulate_dca(series, contribution, frequency) if days >= mpt.MIN_TRADING_DAYS else None
+    )
+    # Capital-matched baseline: the same total the DCA plan actually deployed.
+    lump_sum_result = (
+        dca.simulate_lump_sum(series, dca_result["total_invested"]) if dca_result else None
+    )
+
+    return stringify_decimals({
+        "success": True,
+        "symbol": symbol,
+        "based_on_days": days,
+        "lookback_days": lookback_days,
+        "frequency": frequency,
+        "dca": dca_result,
+        "lump_sum": lump_sum_result,
+        "note": None if dca_result else _insufficient_note(days),
+        "disclaimer": DISCLAIMER,
+    })
+
+
 @router.get("/strategy/dca-backtest", response_model=Dict[str, Any])
 async def dca_backtest(
-    symbol: str = Query(..., description="Trading symbol, e.g. BTCUSDT"),
-    contribution: Decimal = Query(Decimal("100"), gt=0, description="USD amount per recurring buy"),
+    symbol: str = Query(..., description="Asset or trading pair, e.g. BTC or BTCUSDT"),
+    contribution: Decimal = Query(
+        Decimal("100"), gt=0, le=MAX_CONTRIBUTION, description="USD amount per recurring buy"
+    ),
     frequency: str = Query("weekly", description="daily | weekly | biweekly | monthly"),
     lookback_days: int = Query(90, ge=7, le=365, description="Days of price history to simulate over"),
     current_user: User = Depends(get_current_active_user),
     db=Depends(get_db),
 ):
     """Backtest a recurring-buy plan for one symbol, vs. a lump-sum baseline."""
+    frequency = frequency.strip().lower()
     if frequency not in dca.FREQUENCIES:
         raise ValidationError(
-            f"Unknown frequency '{frequency}'. Valid options: {', '.join(dca.FREQUENCIES)}"
+            f"Unknown frequency. Valid options: {', '.join(dca.FREQUENCIES)}"
         )
 
-    symbol = symbol.upper()
-    asset = db.query(Asset).filter(Asset.symbol == symbol).first()
-    if not asset:
-        raise ValidationError(f"Unknown symbol: {symbol}")
+    resolved = resolve_symbol(db, symbol, required=True)
+    return await run_in_threadpool(
+        _backtest, db, resolved.base, resolved.asset.id, contribution, frequency, lookback_days
+    )
 
-    prices = mpt.get_daily_prices(db, [asset.id], lookback_days=lookback_days)
 
-    if prices.empty or symbol not in prices.columns or len(prices) < mpt.MIN_TRADING_DAYS:
-        return {
+def _presets(db, user_id: int, contribution: Decimal, lookback_days: int):
+    positions = load_positions(db, user_id)
+    if not positions:
+        return stringify_decimals({
             "success": True,
-            "symbol": symbol,
-            "based_on_days": int(len(prices)),
-            "dca": None,
-            "lump_sum": None,
-            "note": _insufficient_note(int(len(prices))),
+            "based_on_days": 0,
+            "lookback_days": lookback_days,
+            "contribution_per_buy": contribution,
+            "assets": [],
+            "note": "No holdings to build a plan for.",
             "disclaimer": DISCLAIMER,
-        }
+        })
 
-    series = prices[symbol]
-    dca_result = dca.simulate_dca(series, contribution, frequency)
+    prices = mpt.get_daily_prices(db, [p.asset_id for p in positions], lookback_days=lookback_days)
 
-    if not dca_result:
-        return {
-            "success": True,
-            "symbol": symbol,
-            "based_on_days": int(len(prices)),
-            "dca": None,
-            "lump_sum": None,
-            "note": _insufficient_note(int(len(prices))),
-            "disclaimer": DISCLAIMER,
-        }
-
-    # Capital-matched baseline: the same total the DCA plan actually deployed.
-    lump_sum_result = dca.simulate_lump_sum(series, dca_result["total_invested"])
+    assets = []
+    longest = 0
+    for position in positions:
+        series = _closes_for(prices, position.symbol)
+        days = int(len(series)) if series is not None else 0
+        longest = max(longest, days)
+        ranked = dca.rank_presets(series, contribution) if days >= mpt.MIN_TRADING_DAYS else []
+        assets.append({
+            "symbol": position.symbol,
+            "based_on_days": days,
+            "presets": ranked,
+            "recommended": ranked[0] if ranked else None,
+            "note": None if ranked else _insufficient_note(days),
+        })
 
     return stringify_decimals({
         "success": True,
-        "symbol": symbol,
-        "based_on_days": int(len(prices)),
+        "based_on_days": longest,
         "lookback_days": lookback_days,
-        "dca": dca_result,
-        "lump_sum": lump_sum_result,
+        "contribution_per_buy": contribution,
+        "assets": assets,
         "note": None,
         "disclaimer": DISCLAIMER,
     })
@@ -103,57 +145,12 @@ async def dca_backtest(
 
 @router.get("/strategy/dca-presets", response_model=Dict[str, Any])
 async def dca_presets(
-    contribution: Decimal = Query(Decimal("100"), gt=0, description="USD amount per recurring buy"),
+    contribution: Decimal = Query(
+        Decimal("100"), gt=0, le=MAX_CONTRIBUTION, description="USD amount per recurring buy"
+    ),
     lookback_days: int = Query(90, ge=7, le=365, description="Days of price history to simulate over"),
     current_user: User = Depends(get_current_active_user),
     db=Depends(get_db),
 ):
     """Rank every DCA cadence across the caller's held assets and recommend a preset."""
-    # Held assets — same Holding+Asset join used across pnl.py / portfolio_analytics.py.
-    holdings_rows = (
-        db.query(Asset.id, Asset.symbol)
-        .join(Holding, Holding.asset_id == Asset.id)
-        .filter(Holding.user_id == current_user.id, Holding.total_quantity > 0)
-        .all()
-    )
-
-    if not holdings_rows:
-        return {
-            "success": True,
-            "assets": [],
-            "note": "No holdings to build a plan for.",
-            "disclaimer": DISCLAIMER,
-        }
-
-    asset_ids = [asset_id for asset_id, _ in holdings_rows]
-    prices = mpt.get_daily_prices(db, asset_ids, lookback_days=lookback_days)
-    based_on_days = int(len(prices))
-
-    assets = []
-    for _asset_id, symbol in holdings_rows:
-        if prices.empty or symbol not in prices.columns or based_on_days < mpt.MIN_TRADING_DAYS:
-            assets.append({
-                "symbol": symbol,
-                "presets": [],
-                "recommended": None,
-                "note": _insufficient_note(based_on_days),
-            })
-            continue
-
-        ranked = dca.rank_presets(prices[symbol], contribution)
-        assets.append({
-            "symbol": symbol,
-            "presets": ranked,
-            "recommended": ranked[0] if ranked else None,
-            "note": None,
-        })
-
-    return stringify_decimals({
-        "success": True,
-        "based_on_days": based_on_days,
-        "lookback_days": lookback_days,
-        "contribution_per_buy": contribution,
-        "assets": assets,
-        "note": None,
-        "disclaimer": DISCLAIMER,
-    })
+    return await run_in_threadpool(_presets, db, current_user.id, contribution, lookback_days)
