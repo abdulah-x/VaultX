@@ -89,12 +89,13 @@ VaultX/
 | Service | Container | Role |
 |---|---|---|
 | `backend` | VaultX-Backend | FastAPI API (`:8001` → internal `8000`) |
-| `postgres` | VaultX-Database | TimescaleDB (`:5433`) |
-| `redis` | VaultX-Redis | Blacklist, OTP, Streams |
+| `postgres` | VaultX-Database | TimescaleDB (`127.0.0.1:5433`) |
+| `redis` | VaultX-Redis | Blacklist, OTP, Streams (`127.0.0.1:6380` → internal `6379`, password protected) |
+| `price-ingest` | VaultX-PriceIngest | Binance WebSocket ticks → `price_ticks` stream |
 | `stream-writer` | VaultX-StreamWriter | Drains `price_ticks` → `price_history` |
 
-The stream writer runs as its **own service**, not inside the API process, so ingestion scales
-independently and a writer crash can't take down the API.
+The producer and the stream writer each run as their **own service**, not inside the API process,
+so ingestion scales independently and a pipeline crash can't take down the API.
 
 ### Design conventions
 - **Money stays `Decimal` end to end** — never `float()` a DECIMAL column. Serialize at the response
@@ -117,8 +118,10 @@ cp backend/.env.example backend/.env
 # Edit backend/.env with your settings
 
 docker compose up -d
-docker exec VaultX-Backend alembic upgrade head
 ```
+
+The backend container applies database migrations (`alembic upgrade head`) on every start,
+before the API comes up.
 
 **Access**
 - Frontend: http://localhost:3100
@@ -151,7 +154,8 @@ Create `backend/.env`:
 ```env
 # Database
 DATABASE_URL=postgresql://crypto_user:crypto_password@localhost:5433/crypto_portfolio
-REDIS_URL=redis://localhost:6379/0
+# Host port 6380, and the password Redis was started with (REDIS_PASSWORD in the root .env)
+REDIS_URL=redis://:changeme_dev_redis_password@localhost:6380/0
 
 # JWT — required. The app refuses to start on the shipped default value (regardless
 # of DEBUG) unless you explicitly set ALLOW_INSECURE_SECRET=true.
