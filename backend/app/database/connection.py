@@ -1,4 +1,5 @@
-from sqlalchemy import create_engine, event
+from sqlalchemy import create_engine, event, text
+from sqlalchemy.engine import make_url
 from sqlalchemy.ext.declarative import declarative_base
 from sqlalchemy.orm import sessionmaker
 from sqlalchemy.pool import StaticPool, QueuePool
@@ -40,12 +41,18 @@ if IS_SQLITE:
         poolclass=StaticPool,
     )
 else:
-    # PostgreSQL configuration
+    # PostgreSQL configuration.
+    #
+    # The pool is per PROCESS: every uvicorn worker and each pipeline service
+    # (price-ingest, stream-writer) holds its own, and together they must stay
+    # under Postgres' max_connections (100 by default). The defaults allow 10
+    # connections per process, i.e. 40 for the stock two-worker deployment.
+    # Raising WEB_CONCURRENCY multiplies the total, so size these with it.
     engine = create_engine(
         DATABASE_URL,
         echo=False,
-        pool_size=10,
-        max_overflow=20,
+        pool_size=int(os.getenv("DB_POOL_SIZE", "5")),
+        max_overflow=int(os.getenv("DB_MAX_OVERFLOW", "5")),
         pool_pre_ping=True,
         poolclass=QueuePool,
     )
@@ -91,22 +98,43 @@ def create_all_tables():
 def drop_all_tables():
     """Drop all database tables (use with caution!)"""
     Base.metadata.drop_all(bind=engine)
+    # Alembic's bookkeeping has to go with them: left behind, it would claim the
+    # schema is at head and `alembic upgrade head` would recreate nothing.
+    with engine.begin() as connection:
+        connection.execute(text("DROP TABLE IF EXISTS alembic_version"))
     print("⚠️ All database tables dropped!")
 
 def get_database_info():
     """Get information about the database"""
-    db_path = DB_DIR / "crypto_portfolio.db"
-    
-    if db_path.exists():
-        size_mb = db_path.stat().st_size / (1024 * 1024)
-        return {
-            "path": str(db_path),
-            "size_mb": round(size_mb, 2),
-            "exists": True
-        }
-    else:
-        return {
-            "path": str(db_path),
-            "size_mb": 0,
-            "exists": False
-        }
+    url = make_url(DATABASE_URL)
+    info = {
+        "host": url.host,
+        "port": url.port,
+        "database": url.database,
+        "reachable": False,
+        "size_mb": 0,
+        "revision": None,
+        "tables": [],
+    }
+
+    try:
+        with engine.connect() as connection:
+            info["reachable"] = True
+            if IS_POSTGRES:
+                size_bytes = connection.execute(
+                    text("SELECT pg_database_size(current_database())")
+                ).scalar()
+                info["size_mb"] = round(size_bytes / (1024 * 1024), 2)
+                info["tables"] = sorted(
+                    connection.execute(
+                        text("SELECT tablename FROM pg_tables WHERE schemaname = current_schema()")
+                    ).scalars()
+                )
+                if "alembic_version" in info["tables"]:
+                    info["revision"] = connection.execute(
+                        text("SELECT version_num FROM alembic_version")
+                    ).scalar()
+    except Exception as e:
+        info["error"] = type(e).__name__
+
+    return info
