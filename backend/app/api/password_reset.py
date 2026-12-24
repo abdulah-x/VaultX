@@ -5,35 +5,107 @@ Forgot password and reset password functionality
 """
 
 from fastapi import APIRouter, Depends, Request as FastAPIRequest
+from sqlalchemy import func
 from sqlalchemy.orm import Session
-from pydantic import BaseModel, EmailStr, validator
-from datetime import timedelta
+from starlette.concurrency import run_in_threadpool
+from pydantic import BaseModel, EmailStr, Field, field_validator
+from datetime import datetime, timedelta
+import hmac
+import logging
+import math
+import time
 
 from core.dependencies import get_db
 from core.auth import auth_manager
 from core.config import settings
-from core.errors import AuthenticationError, NotFoundError, DatabaseError
+from core.errors import (
+    APIError,
+    AuthenticationError,
+    DatabaseError,
+    RateLimitError,
+    ServiceUnavailableError,
+)
 from core.redis_client import redis_client
+from database.connection import SessionLocal
 from database.models import User
-from services.email_service import email_service
+from services.email_service import email_service, run_in_background
 from core.audit import log_audit_event
-from core.validators import validate_password_strength
+from core.validators import get_client_ip, normalize_email, validate_password_strength
+
+logger = logging.getLogger(__name__)
 
 router = APIRouter()
+
+RESET_TOKEN_TYPE = "password_reset"
+RESET_TOKEN_HOURS = 1
+
+# Reset emails per window. Per target address so one inbox cannot be flooded,
+# per client IP so one caller cannot sweep many addresses.
+RESET_REQUEST_WINDOW_SECONDS = 3600
+RESET_REQUESTS_PER_EMAIL = 3
+RESET_REQUESTS_PER_IP = 10
+
+# Attempts to redeem a token, per client IP.
+RESET_ATTEMPT_WINDOW_SECONDS = 900
+RESET_ATTEMPTS_PER_IP = 20
+
+# One wording for every way a reset token can be unusable (bad signature,
+# expired, already used, superseded, unknown or disabled account), so the
+# response says nothing about which it was.
+INVALID_RESET_MESSAGE = "This password reset link is invalid or has expired. Please request a new one."
 
 
 # Pydantic models
 class ForgotPasswordRequest(BaseModel):
     email: EmailStr
 
+    _email = field_validator('email')(normalize_email)
+
 
 class ResetPasswordRequest(BaseModel):
-    token: str
+    token: str = Field(min_length=1, max_length=4096)
     new_password: str
-    
-    @validator('new_password')
-    def validate_password(cls, v):
-        return validate_password_strength(v)
+
+    _new_password = field_validator('new_password')(validate_password_strength)
+
+
+def _send_reset_email(user_id: int, ip_address: str, user_agent: str) -> None:
+    """Mint a reset token, email it and write the audit row.
+
+    Runs detached from the request with its own DB session: everything that only
+    happens for an existing account lives here, so the request itself takes the
+    same time whether or not the address is registered.
+    """
+    db = SessionLocal()
+    try:
+        user = db.query(User).filter(User.id == user_id).first()
+        if not user or not user.is_active:
+            return
+
+        reset_token = auth_manager.create_access_token(
+            data={
+                "sub": str(user.id),
+                "type": RESET_TOKEN_TYPE,
+                "pwd": auth_manager.password_fingerprint(user.hashed_password),
+            },
+            expires_delta=timedelta(hours=RESET_TOKEN_HOURS)
+        )
+
+        email_sent = email_service.send_password_reset_email(
+            recipient_email=user.email,
+            reset_token=reset_token,
+            reset_url=f"{settings.frontend_url}/reset-password"
+        )
+
+        log_audit_event(db, user.id, "password_reset_requested",
+                         f"Password reset requested for '{user.username}'",
+                         entity_type="user", entity_id=user.id,
+                         ip_address=ip_address, user_agent=user_agent,
+                         success=email_sent, error_message=None if email_sent else "email_send_failed")
+    except Exception:
+        logger.exception("Password reset email task failed for user %s", user_id)
+    finally:
+        db.close()
 
 
 @router.post("/auth/forgot-password")
@@ -45,64 +117,46 @@ async def forgot_password(
     """
     Request a password reset email
     """
-    ip_address = http_request.client.host if http_request.client else "unknown"
+    # The same body for every outcome — unknown address, demo account, disabled
+    # account, rate limited, send failure — so this endpoint cannot be used to
+    # tell which emails are registered.
+    generic_response = {
+        "message": "If an account with this email exists, a password reset link has been sent.",
+        "email": request.email
+    }
+
+    ip_address = get_client_ip(http_request)
     user_agent = http_request.headers.get("user-agent", "unknown")
     try:
-        # Check if user exists
-        user = db.query(User).filter(User.email == request.email).first()
-
-        # Always return success even if user not found (security best practice)
-        # This prevents email enumeration attacks
-        #
-        # The demo account is included in this branch on purpose: it has only
-        # a random, discarded password, and resetting it would let anyone log
-        # in as it via the normal /auth/login flow -- which login_user
-        # separately refuses, but never letting a reset token be minted for
-        # it in the first place is a cheaper, earlier close of the same gap.
-        # Treated identically to "no such user" so this endpoint can't be used
-        # to distinguish the demo account from a nonexistent email either.
-        if not user or user.email.lower() == settings.demo_user_email.lower():
-            return {
-                "message": "If an account with this email exists, a password reset link has been sent.",
-                "email": request.email
-            }
-
-        # Generate reset token (valid for 1 hour)
-        reset_token = auth_manager.create_access_token(
-            data={"sub": str(user.id), "type": "password_reset"},
-            expires_delta=timedelta(hours=1)
+        # Both counters are touched on every call, whatever the address, so the
+        # work done here does not depend on whether the account exists.
+        ip_limited = redis_client.hit_rate_limit(
+            f"forgot_password:ip:{ip_address}", RESET_REQUESTS_PER_IP, RESET_REQUEST_WINDOW_SECONDS
+        )
+        email_limited = redis_client.hit_rate_limit(
+            f"forgot_password:email:{request.email}", RESET_REQUESTS_PER_EMAIL, RESET_REQUEST_WINDOW_SECONDS
         )
 
-        # Send reset email
-        reset_url = f"{settings.frontend_url}/reset-password"
+        user = db.query(User).filter(
+            func.lower(User.email) == request.email
+        ).order_by(User.id).first()
 
-        email_sent = email_service.send_password_reset_email(
-            recipient_email=user.email,
-            reset_token=reset_token,
-            reset_url=reset_url
+        # The demo account is excluded on purpose: it has only a random,
+        # discarded password, and resetting it would let anyone log in as it
+        # via the normal /auth/login flow.
+        eligible = (
+            user is not None
+            and user.is_active
+            and user.email.lower() != settings.demo_user_email.strip().lower()
         )
 
-        log_audit_event(db, user.id, "password_reset_requested",
-                         f"Password reset requested for '{user.username}'",
-                         entity_type="user", entity_id=user.id,
-                         ip_address=ip_address, user_agent=user_agent,
-                         success=email_sent, error_message=None if email_sent else "email_send_failed")
+        if eligible and not ip_limited and not email_limited:
+            run_in_background(_send_reset_email, user.id, ip_address, user_agent)
 
-        if not email_sent:
-            raise DatabaseError("Failed to send password reset email")
+    except Exception:
+        logger.exception("Password reset request failed (ip=%s)", ip_address)
 
-        return {
-            "message": "If an account with this email exists, a password reset link has been sent.",
-            "email": request.email
-        }
-
-    except Exception as e:
-        # Don't expose internal errors for security
-        print(f"Password reset error: {str(e)}")
-        return {
-            "message": "If an account with this email exists, a password reset link has been sent.",
-            "email": request.email
-        }
+    return generic_response
 
 
 @router.post("/auth/reset-password")
@@ -114,56 +168,86 @@ async def reset_password(
     """
     Reset password using the token from email
     """
+    ip_address = get_client_ip(http_request)
+    user_agent = http_request.headers.get("user-agent", "unknown")
     try:
-        # Reject a reset token that has already been used. Reset tokens are valid
-        # for an hour, so without this a single link could reset the password
-        # repeatedly (or be replayed if intercepted) until it expired.
+        retry_after = redis_client.hit_rate_limit(
+            f"reset_password:ip:{ip_address}", RESET_ATTEMPTS_PER_IP, RESET_ATTEMPT_WINDOW_SECONDS
+        )
+        if retry_after:
+            raise RateLimitError(
+                "Too many password reset attempts. Please try again later.",
+                retry_after=retry_after,
+            )
+
+        try:
+            payload = auth_manager.verify_token(request.token)
+        except AuthenticationError:
+            raise AuthenticationError(INVALID_RESET_MESSAGE)
+
+        if payload.get("type") != RESET_TOKEN_TYPE:
+            raise AuthenticationError(INVALID_RESET_MESSAGE)
+
+        # Fails closed: a token that cannot be shown to be unused is refused.
         if redis_client.is_token_blacklisted(request.token):
-            raise AuthenticationError("This reset link has already been used")
+            raise AuthenticationError(INVALID_RESET_MESSAGE)
 
-        # Verify token
-        payload = auth_manager.verify_token(request.token)
+        try:
+            user_id = int(payload.get("sub"))
+        except (TypeError, ValueError):
+            raise AuthenticationError(INVALID_RESET_MESSAGE)
 
-        # Check token type
-        if payload.get("type") != "password_reset":
-            raise AuthenticationError("Invalid reset token")
-
-        user_id = int(payload.get("sub"))
-
-        # Get user
         user = db.query(User).filter(User.id == user_id).first()
-        if not user:
-            raise NotFoundError("User not found")
+        if (
+            not user
+            or not user.is_active
+            or user.email.lower() == settings.demo_user_email.strip().lower()
+        ):
+            raise AuthenticationError(INVALID_RESET_MESSAGE)
 
-        # Hash new password
-        new_hashed_password = auth_manager.get_password_hash(request.new_password)
+        # The token is bound to the password it was issued for. Using it, or
+        # changing the password any other way, changes the stored hash, which
+        # retires this token and every other reset link still outstanding.
+        fingerprint = payload.get("pwd")
+        if not isinstance(fingerprint, str) or not hmac.compare_digest(
+            fingerprint, auth_manager.password_fingerprint(user.hashed_password)
+        ):
+            raise AuthenticationError(INVALID_RESET_MESSAGE)
 
-        # Update password
+        new_hashed_password = await run_in_threadpool(
+            auth_manager.get_password_hash, request.new_password
+        )
+
+        # Revoke every outstanding access token before the password changes;
+        # if that cannot be recorded, nothing is changed.
+        if not redis_client.invalidate_tokens_before_now(user.id):
+            raise ServiceUnavailableError(
+                "Password reset is temporarily unavailable. Please try again shortly."
+            )
+
         user.hashed_password = new_hashed_password
-        from datetime import datetime
         user.updated_at = datetime.utcnow()
         db.commit()
 
-        # Burn the reset token so it can't be reused. Blacklist it for its
-        # remaining lifetime (bounded by the token's own 1-hour expiry).
-        remaining_ttl = int(payload.get("exp", 0) - datetime.utcnow().timestamp())
-        if remaining_ttl > 0:
-            redis_client.blacklist_token(request.token, remaining_ttl)
+        # Belt and braces next to the fingerprint check above.
+        redis_client.blacklist_token(
+            request.token, max(1, math.ceil(payload["exp"] - time.time()))
+        )
 
-        # Invalidate all user sessions (force re-login)
         auth_manager.invalidate_user_sessions(db, user.id)
 
         log_audit_event(db, user.id, "password_reset_completed",
                          f"Password reset completed for '{user.username}'",
                          entity_type="user", entity_id=user.id,
-                         ip_address=http_request.client.host if http_request.client else "unknown",
-                         user_agent=http_request.headers.get("user-agent", "unknown"))
+                         ip_address=ip_address, user_agent=user_agent)
 
         return {
             "message": "Password has been reset successfully. Please log in with your new password."
         }
 
-    except AuthenticationError:
+    except APIError:
         raise
-    except Exception as e:
-        raise DatabaseError(f"Failed to reset password: {str(e)}")
+    except Exception:
+        db.rollback()
+        logger.exception("Password reset failed (ip=%s)", ip_address)
+        raise DatabaseError("Failed to reset password")
