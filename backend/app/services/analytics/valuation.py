@@ -1,0 +1,507 @@
+"""
+Shared valuation rules for holdings and trades.
+
+Every portfolio / P&L endpoint (and the advisor context) values a holding and
+totals trade history through this module, so two endpoints cannot disagree
+about the same data.
+
+Holdings
+    Price precedence: the live `current_prices` row, then the snapshot stored on
+    the holding, then $1 for a USD stablecoin; otherwise the holding is
+    *unpriced*. An unpriced holding has no value and no unrealized P&L (null),
+    and is excluded from total value, from the cost basis behind unrealized P&L
+    and its percentage, and from best/worst performer. Totals name the unpriced
+    symbols and their cost basis instead of reporting them as a 100% loss.
+
+Trades
+    `Trade.quote_quantity` and `Trade.price` are denominated in the pair's QUOTE
+    asset. They are USD only for USD-stablecoin quotes; `QuoteConverter` turns
+    the rest into USD at the quote asset's price around the trade time, or
+    reports the value as unknown. Unknown values are excluded from USD totals
+    and counted, never summed as if they were dollars.
+
+    All-time realized P&L is the sum of `Trade.realized_pnl_usd` over ALL of the
+    user's trades, whether or not the asset is still held. NULL on a SELL means
+    "unknown", not zero.
+
+Percentages
+    Unrealized % is unrealized P&L over the remaining (priced) cost basis.
+    Total return % is (realized + unrealized) over total invested capital: the
+    USD cost of every BUY, which does not shrink when a position is sold down.
+"""
+from dataclasses import dataclass, field
+from datetime import datetime, timedelta, timezone
+from decimal import Decimal
+from typing import Dict, Iterable, List, Optional, Tuple
+
+from sqlalchemy import bindparam, text
+from sqlalchemy.orm import Session
+
+from core.decimal_utils import ZERO, percent
+from database.models import Asset, CurrentPrice, Holding, PriceHistory, Trade
+from services.analytics.symbols import USD_QUOTE_ASSETS
+
+# How far back a stored price may be from the trade it is used to value.
+QUOTE_PRICE_MAX_AGE = timedelta(days=7)
+
+
+# ── Holdings ────────────────────────────────────────────────────────────────
+
+@dataclass
+class Position:
+    holding: Holding
+    asset_id: int
+    symbol: str
+    name: str
+    quantity: Decimal
+    average_cost: Decimal
+    cost_basis: Decimal
+    price: Optional[Decimal]
+    price_source: Optional[str]  # "live" | "snapshot" | "stablecoin" | None
+
+    @property
+    def price_available(self) -> bool:
+        return self.price is not None
+
+    @property
+    def value(self) -> Optional[Decimal]:
+        if self.quantity == 0:
+            return ZERO
+        return self.quantity * self.price if self.price is not None else None
+
+    @property
+    def unrealized(self) -> Optional[Decimal]:
+        value = self.value
+        return value - self.cost_basis if value is not None else None
+
+    @property
+    def unrealized_pct(self) -> Optional[Decimal]:
+        unrealized = self.unrealized
+        return percent(unrealized, self.cost_basis) if unrealized is not None else None
+
+    @property
+    def is_open(self) -> bool:
+        return self.quantity > 0
+
+    @property
+    def is_priced(self) -> bool:
+        return self.value is not None
+
+
+def resolve_price(
+    symbol: str, live_price: Optional[Decimal], snapshot_price: Optional[Decimal]
+) -> Tuple[Optional[Decimal], Optional[str]]:
+    """Apply the price precedence; a zero or negative price is not a price."""
+    if live_price is not None and live_price > 0:
+        return Decimal(str(live_price)), "live"
+    if snapshot_price is not None and snapshot_price > 0:
+        return Decimal(str(snapshot_price)), "snapshot"
+    if symbol in USD_QUOTE_ASSETS:
+        return Decimal("1"), "stablecoin"
+    return None, None
+
+
+def load_positions(
+    db: Session,
+    user_id: int,
+    include_zero: bool = False,
+    asset_id: Optional[int] = None,
+) -> List[Position]:
+    query = (
+        db.query(Holding, Asset, CurrentPrice.price_usd)
+        .join(Asset, Holding.asset_id == Asset.id)
+        .outerjoin(CurrentPrice, Asset.id == CurrentPrice.asset_id)
+        .filter(Holding.user_id == user_id)
+    )
+    if not include_zero:
+        query = query.filter(Holding.total_quantity > 0)
+    if asset_id is not None:
+        query = query.filter(Holding.asset_id == asset_id)
+
+    positions = []
+    for holding, asset, live_price in query.all():
+        quantity = holding.total_quantity or ZERO
+        average_cost = holding.average_cost_usd or ZERO
+        cost_basis = (
+            holding.total_cost_usd if holding.total_cost_usd is not None else quantity * average_cost
+        )
+        price, source = resolve_price(asset.symbol, live_price, holding.current_price_usd)
+        positions.append(Position(
+            holding=holding,
+            asset_id=asset.id,
+            symbol=asset.symbol,
+            name=asset.name,
+            quantity=quantity,
+            average_cost=average_cost,
+            cost_basis=cost_basis,
+            price=price,
+            price_source=source,
+        ))
+    return positions
+
+
+@dataclass
+class PortfolioTotals:
+    total_value: Decimal = ZERO          # priced holdings only
+    cost_basis: Decimal = ZERO           # remaining cost basis of priced holdings
+    unrealized: Decimal = ZERO
+    unpriced_assets: List[str] = field(default_factory=list)
+    unpriced_cost_basis: Decimal = ZERO
+    asset_count: int = 0                 # open positions, priced or not
+    profitable: int = 0
+    losing: int = 0
+
+    @property
+    def unrealized_pct(self) -> Decimal:
+        return percent(self.unrealized, self.cost_basis)
+
+
+def summarize_positions(positions: Iterable[Position]) -> PortfolioTotals:
+    totals = PortfolioTotals()
+    for p in positions:
+        if not p.is_open:
+            continue
+        totals.asset_count += 1
+        if not p.is_priced:
+            totals.unpriced_assets.append(p.symbol)
+            totals.unpriced_cost_basis += p.cost_basis
+            continue
+        totals.total_value += p.value
+        totals.cost_basis += p.cost_basis
+        totals.unrealized += p.unrealized
+        if p.unrealized > 0:
+            totals.profitable += 1
+        elif p.unrealized < 0:
+            totals.losing += 1
+    totals.unpriced_assets.sort()
+    return totals
+
+
+def unpriced_fields(totals: PortfolioTotals) -> Dict:
+    """The fields every totals object carries so a UI can explain exclusions."""
+    return {
+        "unpriced_assets": totals.unpriced_assets,
+        "unpriced_cost_basis": totals.unpriced_cost_basis,
+    }
+
+
+def performer_brief(position: Position, key: str = "symbol") -> Dict:
+    return {
+        key: position.symbol,
+        "unrealized_pnl": position.unrealized,
+        "unrealized_pnl_percentage": position.unrealized_pct,
+    }
+
+
+def best_and_worst(positions: Iterable[Position]) -> Tuple[Optional[Position], Optional[Position]]:
+    """Best/worst open, priced positions by unrealized %; None when not a gain/loss."""
+    ranked = sorted(
+        (p for p in positions if p.is_open and p.is_priced and p.cost_basis > 0),
+        key=lambda p: p.unrealized_pct,
+        reverse=True,
+    )
+    if not ranked:
+        return None, None
+    best = ranked[0] if ranked[0].unrealized_pct > 0 else None
+    worst = ranked[-1] if ranked[-1].unrealized_pct < 0 else None
+    return best, worst
+
+
+# One indexed probe per asset for its last stored price inside a bounded window;
+# an unbounded "latest row before X" would walk the whole tick history.
+_PRICES_AT_SQL = text(
+    """
+    SELECT a.id AS asset_id, p.price_usd AS price
+    FROM assets a
+    JOIN LATERAL (
+        SELECT ph.price_usd
+        FROM price_history ph
+        WHERE ph.asset_id = a.id
+          AND ph.timestamp <= :moment
+          AND ph.timestamp >= :floor
+        ORDER BY ph.timestamp DESC
+        LIMIT 1
+    ) p ON TRUE
+    WHERE a.id IN :asset_ids
+    """
+).bindparams(bindparam("asset_ids", expanding=True))
+
+
+def load_prices_at(
+    db: Session, asset_ids: List[int], moment: datetime, max_age: timedelta
+) -> Dict[int, Decimal]:
+    """Each asset's last stored price at or before `moment`, no older than `max_age`."""
+    if not asset_ids:
+        return {}
+    rows = db.execute(
+        _PRICES_AT_SQL,
+        {"moment": moment, "floor": moment - max_age, "asset_ids": list(asset_ids)},
+    ).all()
+    return {asset_id: price for asset_id, price in rows if price is not None and price > 0}
+
+
+# ── Trades ──────────────────────────────────────────────────────────────────
+
+def load_trades(db: Session, user_id: int, asset_id: Optional[int] = None) -> List[Trade]:
+    """The user's full trade history in execution order."""
+    query = db.query(Trade).filter(Trade.user_id == user_id)
+    if asset_id is not None:
+        query = query.filter(Trade.base_asset_id == asset_id)
+    return query.order_by(Trade.executed_at.asc(), Trade.id.asc()).all()
+
+
+def _as_utc(moment: datetime) -> datetime:
+    return moment if moment.tzinfo else moment.replace(tzinfo=timezone.utc)
+
+
+class QuoteConverter:
+    """USD value of amounts denominated in a trade's quote asset.
+
+    Identity for USD stablecoins. Otherwise the quote asset's last stored price
+    at or before the trade (the prior daily close once history is backfilled),
+    then its current price, else None (unknown).
+    """
+
+    def __init__(self, db: Session):
+        self.db = db
+        self._symbols: Dict[int, str] = {}
+        self._ids: Dict[str, Optional[int]] = {}
+        self._current: Dict[int, Optional[Decimal]] = {}
+        self._historic: Dict[Tuple[int, datetime], Optional[Decimal]] = {}
+
+    def preload(self, trades: Iterable[Trade]) -> "QuoteConverter":
+        ids = set()
+        for t in trades:
+            ids.add(t.base_asset_id)
+            ids.add(t.quote_asset_id)
+        missing = [i for i in ids if i is not None and i not in self._symbols]
+        if missing:
+            for asset_id, symbol in self.db.query(Asset.id, Asset.symbol).filter(Asset.id.in_(missing)).all():
+                self._symbols[asset_id] = symbol
+                self._ids[symbol] = asset_id
+        return self
+
+    def symbol(self, asset_id: int) -> str:
+        if asset_id not in self._symbols:
+            row = self.db.query(Asset.symbol).filter(Asset.id == asset_id).first()
+            self._symbols[asset_id] = row[0] if row else ""
+            if row:
+                self._ids[row[0]] = asset_id
+        return self._symbols[asset_id]
+
+    def asset_id(self, symbol: str) -> Optional[int]:
+        if symbol not in self._ids:
+            row = self.db.query(Asset.id).filter(Asset.symbol == symbol).first()
+            self._ids[symbol] = row[0] if row else None
+            if row:
+                self._symbols[row[0]] = symbol
+        return self._ids[symbol]
+
+    def current_price(self, asset_id: int) -> Optional[Decimal]:
+        if asset_id not in self._current:
+            row = self.db.query(CurrentPrice.price_usd).filter(CurrentPrice.asset_id == asset_id).first()
+            price = row[0] if row else None
+            self._current[asset_id] = price if price is not None and price > 0 else None
+        return self._current[asset_id]
+
+    def asset_usd_price(self, asset_id: int, at: datetime) -> Optional[Decimal]:
+        """USD price of an asset around `at` (see class docstring for precedence)."""
+        if self.symbol(asset_id) in USD_QUOTE_ASSETS:
+            return Decimal("1")
+        moment = _as_utc(at)
+        key = (asset_id, moment)
+        if key not in self._historic:
+            row = (
+                self.db.query(PriceHistory.price_usd)
+                .filter(
+                    PriceHistory.asset_id == asset_id,
+                    PriceHistory.timestamp <= moment,
+                    PriceHistory.timestamp >= moment - QUOTE_PRICE_MAX_AGE,
+                )
+                .order_by(PriceHistory.timestamp.desc())
+                .first()
+            )
+            price = row[0] if row and row[0] is not None and row[0] > 0 else None
+            self._historic[key] = price
+        return self._historic[key] if self._historic[key] is not None else self.current_price(asset_id)
+
+    def is_usd_quoted(self, trade: Trade) -> bool:
+        return self.symbol(trade.quote_asset_id) in USD_QUOTE_ASSETS
+
+    def rate(self, trade: Trade) -> Optional[Decimal]:
+        """USD per unit of this trade's quote asset, or None when unknown."""
+        if trade.executed_at is None:
+            return Decimal("1") if self.is_usd_quoted(trade) else None
+        return self.asset_usd_price(trade.quote_asset_id, trade.executed_at)
+
+    def quote_usd(self, trade: Trade) -> Optional[Decimal]:
+        """USD value of the trade's quote amount, or None when unknown."""
+        if trade.quote_quantity is None:
+            return None
+        rate = self.rate(trade)
+        return trade.quote_quantity * rate if rate is not None else None
+
+    def price_usd(self, trade: Trade) -> Optional[Decimal]:
+        """The trade's execution price in USD, or None when unknown."""
+        if trade.price is None:
+            return None
+        rate = self.rate(trade)
+        return trade.price * rate if rate is not None else None
+
+
+@dataclass
+class VolumeTotals:
+    total_usd: Decimal = ZERO
+    counted: int = 0
+    non_usd_trades_excluded: int = 0
+
+    @property
+    def average_usd(self) -> Decimal:
+        return self.total_usd / self.counted if self.counted else ZERO
+
+
+def usd_volume(trades: Iterable[Trade], converter: QuoteConverter) -> VolumeTotals:
+    totals = VolumeTotals()
+    for t in trades:
+        usd = converter.quote_usd(t)
+        if usd is None:
+            totals.non_usd_trades_excluded += 1
+            continue
+        totals.total_usd += usd
+        totals.counted += 1
+    return totals
+
+
+@dataclass
+class RealizedTotals:
+    total: Decimal = ZERO
+    by_asset: Dict[int, Decimal] = field(default_factory=dict)
+    known_trades: int = 0
+    unknown_realized_trades: int = 0
+
+
+def realized_totals(trades: Iterable[Trade]) -> RealizedTotals:
+    """Sum recorded realized P&L; a SELL without one is unknown, not zero."""
+    totals = RealizedTotals()
+    for t in trades:
+        if t.realized_pnl_usd is None:
+            if t.side == "SELL":
+                totals.unknown_realized_trades += 1
+            continue
+        totals.total += t.realized_pnl_usd
+        totals.known_trades += 1
+        totals.by_asset[t.base_asset_id] = totals.by_asset.get(t.base_asset_id, ZERO) + t.realized_pnl_usd
+    return totals
+
+
+@dataclass
+class InvestedCapital:
+    total: Decimal = ZERO
+    by_asset: Dict[int, Decimal] = field(default_factory=dict)
+    non_usd_trades_excluded: int = 0
+
+
+def invested_capital(trades: Iterable[Trade], converter: QuoteConverter) -> InvestedCapital:
+    """USD cost of every BUY, all-time."""
+    capital = InvestedCapital()
+    for t in trades:
+        if t.side != "BUY":
+            continue
+        usd = converter.quote_usd(t)
+        if usd is None:
+            capital.non_usd_trades_excluded += 1
+            continue
+        capital.total += usd
+        capital.by_asset[t.base_asset_id] = capital.by_asset.get(t.base_asset_id, ZERO) + usd
+    return capital
+
+
+def return_base(invested: Decimal, remaining_cost_basis: Decimal) -> Decimal:
+    """Base for a total-return percentage.
+
+    Invested capital from BUY trades, but never less than the cost basis still
+    held: holdings that arrived without a recorded BUY (sync, deposit) carry a
+    cost basis that the trade history does not show.
+    """
+    return max(invested, remaining_cost_basis)
+
+
+@dataclass
+class AccountPnL:
+    """Everything the summary endpoints report, computed once."""
+    positions: List[Position]
+    totals: PortfolioTotals
+    trades: List[Trade]
+    realized: RealizedTotals
+    capital: InvestedCapital
+    converter: QuoteConverter
+
+    @property
+    def total_pnl(self) -> Decimal:
+        return self.totals.unrealized + self.realized.total
+
+    @property
+    def invested_capital(self) -> Decimal:
+        # Capital behind unpriced holdings is left out together with their P&L.
+        base = return_base(self.capital.total, self.totals.cost_basis + self.totals.unpriced_cost_basis)
+        return max(base - self.totals.unpriced_cost_basis, ZERO)
+
+    @property
+    def total_pnl_pct(self) -> Decimal:
+        return percent(self.total_pnl, self.invested_capital)
+
+    def asset_invested(self, position: Position) -> Decimal:
+        return return_base(self.capital.by_asset.get(position.asset_id, ZERO), position.cost_basis)
+
+    def summary_fields(self) -> Dict:
+        """Totals shared verbatim by /pnl, /pnl/summary and /pnl/details."""
+        totals = self.totals
+        return {
+            "total_portfolio_value": totals.total_value,
+            "total_invested": totals.cost_basis,
+            "total_invested_capital": self.invested_capital,
+            "total_unrealized_pnl": totals.unrealized,
+            "total_unrealized_pnl_percentage": totals.unrealized_pct,
+            "total_realized_pnl": self.realized.total,
+            "total_pnl": self.total_pnl,
+            "total_pnl_percentage": self.total_pnl_pct,
+            "asset_count": totals.asset_count,
+            "profitable_assets": totals.profitable,
+            "losing_assets": totals.losing,
+            "unknown_realized_trades": self.realized.unknown_realized_trades,
+            "non_usd_trades_excluded": self.capital.non_usd_trades_excluded,
+            **unpriced_fields(totals),
+        }
+
+
+def load_account_pnl(
+    db: Session,
+    user_id: int,
+    include_zero: bool = False,
+    asset_id: Optional[int] = None,
+) -> AccountPnL:
+    positions = load_positions(db, user_id, include_zero=include_zero, asset_id=asset_id)
+    trades = load_trades(db, user_id, asset_id=asset_id)
+    converter = QuoteConverter(db).preload(trades)
+    return AccountPnL(
+        positions=positions,
+        totals=summarize_positions(positions),
+        trades=trades,
+        realized=realized_totals(trades),
+        capital=invested_capital(trades, converter),
+        converter=converter,
+    )
+
+
+def commission_prices(db: Session, trades: Iterable[Trade]) -> Dict[str, Decimal]:
+    """USD price of each non-stablecoin asset fees were charged in (for `fee_breakdown`)."""
+    assets = {t.commission_asset for t in trades if t.commission_asset} - set(USD_QUOTE_ASSETS)
+    if not assets:
+        return {}
+    rows = (
+        db.query(Asset.symbol, CurrentPrice.price_usd)
+        .join(CurrentPrice, Asset.id == CurrentPrice.asset_id)
+        .filter(Asset.symbol.in_(assets))
+        .all()
+    )
+    return {symbol: price for symbol, price in rows if price is not None and price > 0}
