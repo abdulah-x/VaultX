@@ -39,10 +39,14 @@ if [ "${RELOAD:-false}" = "true" ]; then
   exec uvicorn app.main:app --host 0.0.0.0 --port 8000 --reload
 fi
 
+# X-Forwarded-For is honoured only from the peers listed in FORWARDED_ALLOW_IPS.
+# The API port is published directly, so trusting every peer ('*') would let any
+# client pick the address its per-IP rate limits are counted against. Set it to
+# the reverse proxy's address when there is one in front of the API.
 echo "→ Starting uvicorn with ${WEB_CONCURRENCY:-2} worker(s)."
 exec uvicorn app.main:app \
   --host 0.0.0.0 \
   --port 8000 \
   --workers "${WEB_CONCURRENCY:-2}" \
   --proxy-headers \
-  --forwarded-allow-ips '*'
+  --forwarded-allow-ips "${FORWARDED_ALLOW_IPS:-127.0.0.1}"
