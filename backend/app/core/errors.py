@@ -105,6 +105,37 @@ class DatabaseError(APIError):
             details=details
         )
 
+class RateLimitError(APIError):
+    """Too many requests. Carries Retry-After so clients know when to try again.
+
+    Deliberately not a 401: clients treat 401 as "session is gone" and sign the
+    user out, which is the wrong reaction to being throttled.
+    """
+    def __init__(
+        self,
+        message: str = "Too many requests. Please try again later.",
+        retry_after: int = 60,
+        details: Optional[Dict[str, Any]] = None
+    ):
+        retry_after = max(1, int(retry_after))
+        super().__init__(
+            message=message,
+            status_code=status.HTTP_429_TOO_MANY_REQUESTS,
+            error_code="RATE_LIMITED",
+            details={**(details or {}), "retry_after": retry_after},
+            headers={"Retry-After": str(retry_after)}
+        )
+
+class ServiceUnavailableError(APIError):
+    """A dependency this request needs (Redis, a third party) is unreachable or not configured"""
+    def __init__(self, message: str = "Service temporarily unavailable", details: Optional[Dict[str, Any]] = None):
+        super().__init__(
+            message=message,
+            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+            error_code="SERVICE_UNAVAILABLE",
+            details=details
+        )
+
 class ExternalAPIError(APIError):
     """External API related errors (e.g., Binance)"""
     def __init__(self, message: str = "External API error", details: Optional[Dict[str, Any]] = None):
