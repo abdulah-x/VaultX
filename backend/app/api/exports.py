@@ -6,28 +6,35 @@ Two endpoints:
 - /api/export/tax          : trades + deposits + withdrawals + conversions,
   laid out for tax.
 
-Deposits, withdrawals, and conversions are fetched live from Binance and are
-best-effort — on testnet those endpoints return empty or reject the key, and the
-export still succeeds with whatever it could gather (a `warnings` header lists
-what was unavailable). Conversions cover both the Convert tradeFlow endpoint and
-the dust log (small balances swept into BNB), since both are disposals that a
-tax report has to account for.
+Deposits, withdrawals, and conversions are fetched live from the CALLING USER's
+own Binance account and are best-effort — a user with no connected account (or
+a guest), or a testnet key, still gets the export of their stored trades, and
+the `X-Export-Warnings` header lists what is missing. Conversions cover both the
+Convert tradeFlow endpoint and the dust log (small balances swept into BNB),
+since both are disposals that a tax report has to account for.
 
-Binance caps convert history at a 30-day window per call and *requires* both
-startTime and endTime, so `_convert_rows` pages backwards in 30-day chunks.
+Binance bounds the time span of each history call (90 days for deposits and
+withdrawals, 30 for convert), so every source is fetched in windows and paged.
+
+All timestamps are UTC, written as ISO-8601 with a trailing Z.
 """
 import csv
 import io
 import logging
-from datetime import datetime, timedelta
+import re
+from datetime import datetime, timedelta, timezone
+from decimal import Decimal
+from typing import Optional, Tuple
 
 from fastapi import APIRouter, Depends, Query
 from fastapi.responses import StreamingResponse, Response
 from sqlalchemy.orm import Session
 
 from core.dependencies import get_db, get_current_active_user
-from database.models import User, Trade
-from services.binance.client import BinanceClientManager, run_sync
+from core.errors import APIError, ValidationError
+from core.guest import is_guest_user
+from database.models import User, Trade, Asset
+from services.binance.client import get_user_client, ms_from_utc, run_sync
 
 router = APIRouter()
 logger = logging.getLogger(__name__)
@@ -36,124 +43,234 @@ TRADE_COLUMNS = [
     "executed_at", "symbol", "side", "order_type", "quantity", "price",
     "quote_quantity", "commission", "commission_asset", "realized_pnl_usd",
 ]
-TAX_COLUMNS = ["record_type", "datetime", "asset", "amount", "fee", "status", "reference"]
+TAX_COLUMNS = [
+    "record_type", "datetime", "asset", "side", "amount", "price",
+    "quote_amount", "quote_asset", "fee", "fee_asset", "status", "reference",
+]
 
-# Binance's convert/tradeFlow endpoint rejects windows wider than 30 days.
+# Binance rejects wider spans: convert/tradeFlow 30 days, deposit and withdrawal
+# history "less than 90 days".
 CONVERT_WINDOW_DAYS = 30
+TRANSFER_WINDOW_DAYS = 89
+TRANSFER_PAGE_LIMIT = 1000
+CONVERT_PAGE_LIMIT = 1000
+
+_PLAIN_NUMBER = re.compile(r"^[+-]?\d+(\.\d+)?$")
+_FORMULA_PREFIXES = ("=", "+", "-", "@", "\t", "\r")
 
 
-def _ms(dt: datetime) -> int:
-    return int(dt.timestamp() * 1000)
+def _utc(dt: datetime) -> datetime:
+    """Aware UTC; a naive datetime is taken to be UTC."""
+    return dt.replace(tzinfo=timezone.utc) if dt.tzinfo is None else dt.astimezone(timezone.utc)
 
 
-def _iso_from_ms(value) -> str:
-    """Binance timestamps are ms ints, but some endpoints return preformatted strings."""
+def _iso(dt: Optional[datetime]) -> str:
+    """The one timestamp format used in every export row."""
+    if dt is None:
+        return ""
+    dt = _utc(dt)
+    return dt.strftime("%Y-%m-%dT%H:%M:%S.") + f"{dt.microsecond // 1000:03d}Z"
+
+
+def _iso_from_binance(value) -> str:
+    """Binance sends epoch ms on most endpoints and 'YYYY-MM-DD HH:MM:SS' (UTC)
+    on a few, e.g. withdrawal applyTime."""
     if isinstance(value, (int, float)) and value:
-        return datetime.utcfromtimestamp(value / 1000).isoformat()
-    return str(value) if value else ""
+        return _iso(datetime.fromtimestamp(value / 1000, tz=timezone.utc))
+    if isinstance(value, str) and value.strip():
+        text = value.strip()
+        if text.isdigit():
+            return _iso(datetime.fromtimestamp(int(text) / 1000, tz=timezone.utc))
+        try:
+            return _iso(datetime.fromisoformat(text.replace(" ", "T", 1).replace("Z", "+00:00")))
+        except ValueError:
+            return text
+    return ""
+
+
+def _plain(value) -> str:
+    """A decimal without exponent notation ('1E-8' is not a number to a spreadsheet)."""
+    if value is None or value == "":
+        return ""
+    if isinstance(value, Decimal):
+        return format(value, "f")
+    try:
+        return format(Decimal(str(value)), "f")
+    except Exception:
+        return str(value)
+
+
+def resolve_range(start_date: Optional[datetime], end_date: Optional[datetime],
+                  default_days: Optional[int] = None) -> Tuple[Optional[datetime], Optional[datetime]]:
+    """Normalize a requested range to aware-UTC [start, end) bounds.
+
+    The end date is inclusive: a date with no time of day covers that whole day,
+    so start_date == end_date selects one full day. An end with a time of day is
+    included to the millisecond. Raises ValidationError for a reversed range.
+    """
+    start = _utc(start_date) if start_date else None
+    end = None
+    if end_date:
+        end = _utc(end_date)
+        if end_date.time() == datetime.min.time():
+            end = end + timedelta(days=1)
+        else:
+            end = end + timedelta(milliseconds=1)
+    if default_days is not None:
+        if end is None:
+            end = datetime.now(timezone.utc)
+        if start is None:
+            start = end - timedelta(days=default_days)
+    if start is not None and end is not None and start >= end:
+        raise ValidationError("start_date must not be after end_date")
+    return start, end
+
+
+def _naive(dt: Optional[datetime]) -> Optional[datetime]:
+    """Trade.executed_at is stored as naive UTC."""
+    return _utc(dt).replace(tzinfo=None) if dt is not None else None
 
 
 def _trade_rows(db: Session, user_id: int, start: datetime = None, end: datetime = None):
+    """Stored trades with start <= executed_at < end."""
     query = db.query(Trade).filter(Trade.user_id == user_id)
     if start:
-        query = query.filter(Trade.executed_at >= start)
+        query = query.filter(Trade.executed_at >= _naive(start))
     if end:
-        query = query.filter(Trade.executed_at <= end)
-    trades = query.order_by(Trade.executed_at).all()
+        query = query.filter(Trade.executed_at < _naive(end))
+    trades = query.order_by(Trade.executed_at, Trade.id).all()
+    asset_ids = {t.base_asset_id for t in trades} | {t.quote_asset_id for t in trades}
+    symbols = dict(db.query(Asset.id, Asset.symbol).filter(Asset.id.in_(asset_ids)).all()) if asset_ids else {}
     for t in trades:
         yield {
-            "executed_at": t.executed_at.isoformat() if t.executed_at else "",
+            "executed_at": _iso(t.executed_at),
             "symbol": t.symbol,
             "side": t.side,
             "order_type": t.order_type,
-            "quantity": str(t.quantity),
-            "price": str(t.price),
-            "quote_quantity": str(t.quote_quantity),
-            "commission": str(t.commission or 0),
+            "quantity": _plain(t.quantity),
+            "price": _plain(t.price),
+            "quote_quantity": _plain(t.quote_quantity),
+            "commission": _plain(t.commission or Decimal("0")),
             "commission_asset": t.commission_asset or "",
-            "realized_pnl_usd": str(t.realized_pnl_usd) if t.realized_pnl_usd is not None else "",
+            "realized_pnl_usd": _plain(t.realized_pnl_usd),
+            "base_asset": symbols.get(t.base_asset_id, ""),
+            "quote_asset": symbols.get(t.quote_asset_id, ""),
+            "reference": t.binance_trade_id or t.binance_order_id or "",
+            "status": t.status or "FILLED",
         }
+
+
+def _tax_row(**fields):
+    row = {c: "" for c in TAX_COLUMNS}
+    row.update(fields)
+    return row
+
+
+def _windows(start: datetime, end: datetime, days: int):
+    window_start = start
+    while window_start < end:
+        window_end = min(window_start + timedelta(days=days), end)
+        yield window_start, window_end
+        window_start = window_end
+
+
+async def _paged_transfers(method, list_key: str, start: datetime, end: datetime):
+    """Deposit/withdrawal history over any range: 89-day windows, offset-paged."""
+    records = []
+    for window_start, window_end in _windows(start, end, TRANSFER_WINDOW_DAYS):
+        offset = 0
+        while True:
+            page = await run_sync(
+                method,
+                startTime=ms_from_utc(window_start),
+                # endTime is inclusive on Binance; windows must not overlap.
+                endTime=ms_from_utc(window_end) - 1,
+                offset=offset,
+                limit=TRANSFER_PAGE_LIMIT,
+            ) or []
+            if not isinstance(page, list):
+                page = page.get(list_key, [])
+            records.extend(page)
+            if len(page) < TRANSFER_PAGE_LIMIT:
+                break
+            offset += len(page)
+    return records
 
 
 async def _deposit_rows(client, start: datetime, end: datetime):
-    deposits = await run_sync(
-        client.get_deposit_history, startTime=_ms(start), endTime=_ms(end)
-    ) or []
-    if not isinstance(deposits, list):
-        deposits = deposits.get("depositList", [])
+    deposits = await _paged_transfers(client.get_deposit_history, "depositList", start, end)
     return [
-        {
-            "record_type": "DEPOSIT",
-            "datetime": _iso_from_ms(d.get("insertTime")),
-            "asset": d.get("coin", ""),
-            "amount": str(d.get("amount", "")),
-            "fee": "",
-            "status": str(d.get("status", "")),
-            "reference": d.get("txId", ""),
-        }
+        _tax_row(
+            record_type="DEPOSIT",
+            datetime=_iso_from_binance(d.get("insertTime")),
+            asset=d.get("coin", ""),
+            amount=_plain(d.get("amount", "")),
+            status=str(d.get("status", "")),
+            reference=str(d.get("txId", "") or ""),
+        )
         for d in deposits
     ]
 
 
 async def _withdrawal_rows(client, start: datetime, end: datetime):
-    withdrawals = await run_sync(
-        client.get_withdraw_history, startTime=_ms(start), endTime=_ms(end)
-    ) or []
-    if not isinstance(withdrawals, list):
-        withdrawals = withdrawals.get("withdrawList", [])
+    withdrawals = await _paged_transfers(client.get_withdraw_history, "withdrawList", start, end)
     return [
-        {
-            "record_type": "WITHDRAWAL",
-            "datetime": _iso_from_ms(w.get("applyTime")),
-            "asset": w.get("coin", ""),
-            "amount": str(w.get("amount", "")),
-            "fee": str(w.get("transactionFee", "")),
-            "status": str(w.get("status", "")),
-            "reference": str(w.get("id", "")),
-        }
+        _tax_row(
+            record_type="WITHDRAWAL",
+            datetime=_iso_from_binance(w.get("applyTime")),
+            asset=w.get("coin", ""),
+            amount=_plain(w.get("amount", "")),
+            fee=_plain(w.get("transactionFee", "")),
+            fee_asset=w.get("coin", "") if w.get("transactionFee") not in (None, "") else "",
+            status=str(w.get("status", "")),
+            reference=str(w.get("txId") or w.get("id") or ""),
+        )
         for w in withdrawals
     ]
 
 
+async def _convert_window(client, start_ms: int, end_ms: int):
+    """All conversions with start_ms <= createTime <= end_ms.
+
+    tradeFlow has no offset or cursor, only a `moreData` flag, so a window that
+    holds more than one page is split in half until each piece fits.
+    """
+    result = await run_sync(
+        client.get_convert_trade_history,
+        startTime=start_ms, endTime=end_ms, limit=CONVERT_PAGE_LIMIT,
+    ) or {}
+    items = result.get("list") or []
+    truncated = bool(result.get("moreData")) or len(items) >= CONVERT_PAGE_LIMIT
+    if not truncated or end_ms <= start_ms:
+        return items
+    middle = (start_ms + end_ms) // 2
+    return (
+        await _convert_window(client, start_ms, middle)
+        + await _convert_window(client, middle + 1, end_ms)
+    )
+
+
 async def _convert_rows(client, start: datetime, end: datetime):
-    """Convert tradeFlow history, paged in 30-day windows.
+    """Convert tradeFlow history.
 
     A conversion is a disposal of one asset and an acquisition of another, so it
     emits two rows — CONVERT_OUT and CONVERT_IN — sharing the same quoteId. A tax
     report that recorded only one side would understate either proceeds or basis.
     """
     rows = []
-    window_start = start
-    while window_start < end:
-        window_end = min(window_start + timedelta(days=CONVERT_WINDOW_DAYS), end)
-        result = await run_sync(
-            client.get_convert_trade_history,
-            startTime=_ms(window_start),
-            endTime=_ms(window_end),
-            limit=100,
-        ) or {}
-        for c in (result.get("list") or []):
-            ts = _iso_from_ms(c.get("createTime"))
+    for window_start, window_end in _windows(start, end, CONVERT_WINDOW_DAYS):
+        for c in await _convert_window(client, ms_from_utc(window_start), ms_from_utc(window_end) - 1):
+            ts = _iso_from_binance(c.get("createTime"))
             ref = str(c.get("quoteId") or c.get("orderId") or "")
-            rows.append({
-                "record_type": "CONVERT_OUT",
-                "datetime": ts,
-                "asset": c.get("fromAsset", ""),
-                "amount": str(c.get("fromAmount", "")),
-                "fee": "",
-                "status": str(c.get("orderStatus", "")),
-                "reference": ref,
-            })
-            rows.append({
-                "record_type": "CONVERT_IN",
-                "datetime": ts,
-                "asset": c.get("toAsset", ""),
-                "amount": str(c.get("toAmount", "")),
-                "fee": "",
-                "status": str(c.get("orderStatus", "")),
-                "reference": ref,
-            })
-        window_start = window_end
+            status = str(c.get("orderStatus", ""))
+            rows.append(_tax_row(
+                record_type="CONVERT_OUT", datetime=ts, asset=c.get("fromAsset", ""),
+                amount=_plain(c.get("fromAmount", "")), status=status, reference=ref,
+            ))
+            rows.append(_tax_row(
+                record_type="CONVERT_IN", datetime=ts, asset=c.get("toAsset", ""),
+                amount=_plain(c.get("toAmount", "")), status=status, reference=ref,
+            ))
     return rows
 
 
@@ -164,32 +281,38 @@ async def _dust_rows(client, start: datetime, end: datetime):
     the same CONVERT_OUT/CONVERT_IN record types rather than inventing a third.
     """
     result = await run_sync(
-        client.get_dust_log, startTime=_ms(start), endTime=_ms(end)
+        client.get_dust_log, startTime=ms_from_utc(start), endTime=ms_from_utc(end) - 1
     ) or {}
     rows = []
     for dribblet in (result.get("userAssetDribblets") or []):
         for item in (dribblet.get("userAssetDribbletDetails") or []):
-            ts = _iso_from_ms(item.get("operateTime"))
+            ts = _iso_from_binance(item.get("operateTime"))
             ref = str(item.get("transId", ""))
-            rows.append({
-                "record_type": "CONVERT_OUT",
-                "datetime": ts,
-                "asset": item.get("fromAsset", ""),
-                "amount": str(item.get("amount", "")),
-                "fee": str(item.get("serviceChargeAmount", "")),
-                "status": "DUST",
-                "reference": ref,
-            })
-            rows.append({
-                "record_type": "CONVERT_IN",
-                "datetime": ts,
-                "asset": "BNB",
-                "amount": str(item.get("transferedAmount", "")),
-                "fee": "",
-                "status": "DUST",
-                "reference": ref,
-            })
+            rows.append(_tax_row(
+                record_type="CONVERT_OUT", datetime=ts, asset=item.get("fromAsset", ""),
+                amount=_plain(item.get("amount", "")),
+                fee=_plain(item.get("serviceChargeAmount", "")), fee_asset="BNB",
+                status="DUST", reference=ref,
+            ))
+            rows.append(_tax_row(
+                record_type="CONVERT_IN", datetime=ts, asset="BNB",
+                amount=_plain(item.get("transferedAmount", "")),
+                status="DUST", reference=ref,
+            ))
     return rows
+
+
+def csv_safe(value) -> str:
+    """Neutralize spreadsheet formula injection.
+
+    A cell starting with = + - @ (or tab / carriage return) is run as a formula
+    by Excel and others. Such cells get a leading apostrophe unless they are a
+    plain number, so negative amounts stay numeric.
+    """
+    text = "" if value is None else str(value)
+    if text.startswith(_FORMULA_PREFIXES) and not _PLAIN_NUMBER.match(text):
+        return "'" + text
+    return text
 
 
 def _csv_response(columns, rows, filename):
@@ -197,7 +320,7 @@ def _csv_response(columns, rows, filename):
     writer = csv.DictWriter(buf, fieldnames=columns, extrasaction="ignore")
     writer.writeheader()
     for r in rows:
-        writer.writerow(r)
+        writer.writerow({c: csv_safe(r.get(c, "")) for c in columns})
     return StreamingResponse(
         iter([buf.getvalue()]),
         media_type="text/csv",
