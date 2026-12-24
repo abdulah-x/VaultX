@@ -33,12 +33,21 @@ if config.config_file_name is not None:
 
 target_metadata = Base.metadata
 
+# create_hypertable() adds this index to price_history itself; the models do not
+# declare it, so autogenerate/`alembic check` would otherwise report it as drift.
+TIMESCALE_MANAGED_INDEXES = {"price_history_timestamp_idx"}
+
+
+def include_object(object_, name, type_, reflected, compare_to):
+    return not (type_ == "index" and name in TIMESCALE_MANAGED_INDEXES)
+
 
 def run_migrations_offline() -> None:
     """Run migrations in 'offline' mode (emit SQL without a DBAPI connection)."""
     context.configure(
         url=database_url,
         target_metadata=target_metadata,
+        include_object=include_object,
         literal_binds=True,
         compare_type=True,
         dialect_opts={"paramstyle": "named"},
@@ -58,6 +67,7 @@ def run_migrations_online() -> None:
         context.configure(
             connection=connection,
             target_metadata=target_metadata,
+            include_object=include_object,
             compare_type=True,
         )
         with context.begin_transaction():
