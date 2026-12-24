@@ -94,10 +94,10 @@ async def add_request_id(request: Request, call_next):
 # auth dependency entirely.
 from core.guest import (
     GUEST_ALLOWED_WRITES,
-    GUEST_DENIED_MESSAGE,
     GUEST_DENIED_PREFIXES,
     GUEST_READONLY_MESSAGE,
     SAFE_METHODS,
+    guest_denied_message,
     request_is_guest,
 )
 
@@ -114,8 +114,9 @@ async def enforce_guest_restrictions(request: Request, call_next):
     # Skip the JWT decode entirely for the overwhelmingly common case: a plain
     # read that isn't a gated surface.
     if needs_check and request_is_guest(request):
-        if path.startswith(GUEST_DENIED_PREFIXES):
-            message = GUEST_DENIED_MESSAGE
+        denied_message = guest_denied_message(path)
+        if denied_message:
+            message = denied_message
         elif (method, path) in GUEST_ALLOWED_WRITES:
             return await call_next(request)
         else:
