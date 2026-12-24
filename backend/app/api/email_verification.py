@@ -4,38 +4,65 @@ Email Verification API endpoints
 Send and verify OTP codes for email verification
 """
 
-from fastapi import APIRouter, Depends, Request, status
+from fastapi import APIRouter, Depends, Request
+from sqlalchemy import func
 from sqlalchemy.orm import Session
-from pydantic import BaseModel, EmailStr
+from starlette.concurrency import run_in_threadpool
+from pydantic import BaseModel, EmailStr, Field, field_validator
 from datetime import datetime
+import logging
 
 from core.dependencies import get_db, get_current_user
-from core.errors import ValidationError, NotFoundError, AuthenticationError
+from core.errors import APIError, RateLimitError, ServiceUnavailableError, ValidationError
 from core.redis_client import redis_client
 from database.models import User
-from services.email_service import email_service
+from services.email_service import email_service, run_in_background, OTP_RESEND_COOLDOWN_SECONDS
 from core.audit import log_audit_event
+from core.validators import get_client_ip, normalize_email
+
+logger = logging.getLogger(__name__)
 
 router = APIRouter()
 
-# Unlike /auth/login or /auth/guest, these two send an actual email per call
-# and had no throttle at all -- nothing stopped looping either endpoint to
-# spam an arbitrary inbox with OTP emails or burn send-quota. Keyed by IP for
-# the unauthenticated send-verification endpoint (mirrors guest-session
-# throttling) and by user id for resend (already authenticated, so IP would
-# just let a NAT-shared attacker lock out an unrelated account).
+# Each send is a real email, so sends are limited: per client IP for the
+# unauthenticated endpoint (mirrors guest-session throttling) and per user id
+# for resend (already authenticated, so an IP limit would only let a NAT-shared
+# attacker lock out an unrelated account).
 VERIFICATION_SEND_WINDOW_SECONDS = 3600
 VERIFICATION_SEND_MAX_PER_WINDOW = 5
+
+# Code guesses per client IP. Each code already dies after three wrong guesses;
+# this bounds how many codes (and whose) one caller can burn through.
+VERIFICATION_ATTEMPT_WINDOW_SECONDS = 900
+VERIFICATION_ATTEMPTS_PER_IP = 10
+
+# One wording for every failed verification — wrong code, expired code, no
+# code, unknown address, address already verified — so the response reveals
+# neither whether the address has an account nor what state it is in.
+INVALID_CODE_MESSAGE = "Invalid or expired verification code"
 
 
 # Pydantic models
 class SendVerificationRequest(BaseModel):
     email: EmailStr
 
+    _email = field_validator('email')(normalize_email)
+
 
 class VerifyEmailRequest(BaseModel):
     email: EmailStr
-    otp: str
+    otp: str = Field(min_length=1, max_length=12)
+
+    _email = field_validator('email')(normalize_email)
+
+    @field_validator('otp')
+    @classmethod
+    def _otp(cls, v):
+        return v.strip()
+
+
+def _find_user_by_email(db: Session, email: str):
+    return db.query(User).filter(func.lower(User.email) == email).order_by(User.id).first()
 
 
 @router.post("/auth/send-verification")
@@ -48,37 +75,37 @@ async def send_verification_email(
     Send verification OTP to user's email
     """
     # Generic response regardless of whether the email exists, is already
-    # verified, or the send fails - mirrors forgot_password's anti-enumeration
-    # pattern. Previously this branch returned a distinct 404 for unknown
-    # emails, letting an attacker probe which emails are registered.
+    # verified, was sent a code moments ago, or the send fails - mirrors
+    # forgot_password's anti-enumeration pattern.
     generic_response = {
         "message": "If an account with this email exists and isn't verified yet, a verification code has been sent."
     }
 
-    client_ip = http_request.client.host if http_request.client else "unknown"
-    if redis_client.incr_rate_counter(
-        f"send_verification:{client_ip}", VERIFICATION_SEND_WINDOW_SECONDS
-    ) > VERIFICATION_SEND_MAX_PER_WINDOW:
-        # Same generic body as every other outcome here: a distinct
-        # "rate limited" response would itself be a signal to an attacker
-        # that they were making progress against a real account.
-        return generic_response
+    # Keyed on the caller, not the address, so the 429 says nothing about any account.
+    retry_after = redis_client.hit_rate_limit(
+        f"send_verification:{get_client_ip(http_request)}",
+        VERIFICATION_SEND_MAX_PER_WINDOW, VERIFICATION_SEND_WINDOW_SECONDS,
+    )
+    if retry_after:
+        raise RateLimitError(
+            "Too many verification emails requested. Please try again later.",
+            retry_after=retry_after,
+        )
 
     try:
-        user = db.query(User).filter(User.email == request.email).first()
+        user = _find_user_by_email(db, request.email)
 
-        if not user or user.is_verified:
-            return generic_response
-
-        # Generate and store OTP
-        otp = email_service.generate_otp()
-        email_service.store_otp(request.email, otp)
-        email_service.send_otp_email(request.email, otp)
-
-        return generic_response
+        if user and not user.is_verified:
+            # After the response: the SMTP round trip would otherwise make an
+            # unverified account answer measurably slower than anything else.
+            # issue_verification_code enforces the per-address cooldown, so a
+            # stranger cannot keep replacing the code the owner just received.
+            run_in_background(email_service.issue_verification_code, user.email.lower())
 
     except Exception:
-        return generic_response
+        logger.exception("send-verification failed")
+
+    return generic_response
 
 
 @router.post("/auth/verify-email")
