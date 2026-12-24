@@ -457,26 +457,7 @@ async def logout_user_get(
     Logout current user (GET method for compatibility).
     Blacklists the presented token for its remaining lifetime, same as POST.
     """
-    try:
-        payload = auth_manager.verify_token(current_token)
-        remaining_seconds = max(0, int(payload.get("exp", 0) - datetime.utcnow().timestamp()))
-        token_invalidated = True
-        if remaining_seconds > 0:
-            token_invalidated = bool(redis_client.blacklist_token(current_token, remaining_seconds))
-
-        log_audit_event(db, current_user.id, "logout", f"User '{current_user.username}' logged out (GET)",
-                         entity_type="user", entity_id=current_user.id,
-                         ip_address=request.client.host if request.client else "unknown",
-                         user_agent=request.headers.get("user-agent", "unknown"))
-
-        return {
-            "message": "Successfully logged out",
-            "method": "GET",
-            "token_invalidated": token_invalidated,
-        }
-
-    except Exception as e:
-        raise DatabaseError(f"Logout failed: {str(e)}")
+    return _logout(request, current_user, current_token, db, "GET")
 
 @router.post("/auth/logout")
 async def logout_user(
@@ -488,44 +469,7 @@ async def logout_user(
     """
     Logout current user (invalidate current session)
     """
-    try:
-        # Get token expiration time to set blacklist expiration
-        payload = auth_manager.verify_token(current_token)
-        exp_timestamp = payload.get("exp", 0)
-        current_timestamp = datetime.utcnow().timestamp()
-
-        # Calculate remaining time until token expires
-        remaining_seconds = max(0, int(exp_timestamp - current_timestamp))
-
-        log_audit_event(db, current_user.id, "logout", f"User '{current_user.username}' logged out (POST)",
-                         entity_type="user", entity_id=current_user.id,
-                         ip_address=request.client.host if request.client else "unknown",
-                         user_agent=request.headers.get("user-agent", "unknown"))
-
-        # Blacklist the token for its remaining lifetime
-        if remaining_seconds > 0:
-            success = redis_client.blacklist_token(current_token, remaining_seconds)
-            if success:
-                return {
-                    "message": "Successfully logged out",
-                    "method": "POST",
-                    "token_invalidated": True
-                }
-            else:
-                return {
-                    "message": "Logged out (token blacklisting unavailable)",
-                    "method": "POST",
-                    "token_invalidated": False
-                }
-        else:
-            return {
-                "message": "Successfully logged out (token already expired)",
-                "method": "POST",
-                "token_invalidated": True
-            }
-
-    except Exception as e:
-        raise DatabaseError(f"Logout failed: {str(e)}")
+    return _logout(request, current_user, current_token, db, "POST")
 
 @router.post("/auth/logout-all")
 async def logout_all_devices(
@@ -538,37 +482,30 @@ async def logout_all_devices(
     Logout from all devices (invalidate all user sessions)
     """
     try:
-        # Invalidate database sessions
+        # The DB session rows are informational only -- nothing reads them to
+        # gate a request. This epoch is what actually revokes every outstanding
+        # token for this user (resolve_user_from_token rejects any token issued
+        # at or before it), including the one presenting this request.
+        if not redis_client.invalidate_tokens_before_now(current_user.id):
+            raise ServiceUnavailableError(REVOCATION_UNAVAILABLE_MESSAGE)
+
         auth_manager.invalidate_user_sessions(db, current_user.id)
-
-        # The DB session rows above are informational only -- nothing reads
-        # them to gate a request. This epoch is what actually revokes every
-        # outstanding token for this user (get_current_user rejects any
-        # token whose iat predates it), not just the one presenting this
-        # request.
-        redis_client.invalidate_tokens_before_now(current_user.id)
-
-        # Also blacklist current token
-        payload = auth_manager.verify_token(current_token)
-        exp_timestamp = payload.get("exp", 0)
-        current_timestamp = datetime.utcnow().timestamp()
-        remaining_seconds = max(0, int(exp_timestamp - current_timestamp))
-
-        if remaining_seconds > 0:
-            redis_client.blacklist_token(current_token, remaining_seconds)
 
         log_audit_event(db, current_user.id, "logout_all", f"User '{current_user.username}' logged out from all devices",
                          entity_type="user", entity_id=current_user.id,
-                         ip_address=request.client.host if request.client else "unknown",
-                         user_agent=request.headers.get("user-agent", "unknown"))
+                         ip_address=get_client_ip(request), user_agent=_user_agent(request))
 
         return {
             "message": "Successfully logged out from all devices",
             "current_token_invalidated": True
         }
-        
-    except Exception as e:
-        raise DatabaseError(f"Logout all failed: {str(e)}")
+
+    except APIError:
+        raise
+    except Exception:
+        db.rollback()
+        logger.exception("Logout-all failed for user %s", current_user.id)
+        raise DatabaseError("Logout all failed")
 
 @router.get("/auth/profile", response_model=UserProfile)
 async def get_user_profile(
