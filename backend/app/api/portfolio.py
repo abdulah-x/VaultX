@@ -2,9 +2,13 @@
 """
 Portfolio API Endpoints
 Summary of holdings and portfolio overview
+
+Holdings are valued through `services/analytics/valuation.py`: a holding with
+no price has null value/P&L, is flagged `price_available: false`, and is left
+out of every total (the totals list it under `unpriced_assets`).
 """
 
-from fastapi import APIRouter, HTTPException, Depends
+from fastapi import APIRouter, Depends
 from typing import List, Dict, Any, Optional
 from decimal import Decimal
 from datetime import datetime, timedelta, timezone
@@ -14,15 +18,24 @@ from pathlib import Path
 # Add database to path
 sys.path.append(str(Path(__file__).parent.parent))
 
-from sqlalchemy import func
-from database import SessionLocal, User, Asset, Holding, CurrentPrice, Trade, PriceHistory
-from core.dependencies import get_db, get_current_active_user, get_optional_current_user
-from core.errors import NotFoundError, ValidationError, DatabaseError
-from core.decimal_utils import stringify_decimals
-from services.analytics.irr import annualized_xirr
+from database import User
+from core.dependencies import get_db, get_current_active_user
+from core.decimal_utils import ZERO, percent, stringify_decimals
+from services.analytics.irr import portfolio_growth
+from services.analytics.valuation import (
+    load_account_pnl,
+    load_positions,
+    load_prices_at,
+    summarize_positions,
+    unpriced_fields,
+)
 from pydantic import BaseModel
 
 router = APIRouter()
+
+# "Today's change" compares against the last price at least 24h old; anything
+# older than this before that point is not "yesterday" any more.
+PRIOR_PRICE_MAX_AGE = timedelta(days=2)
 
 # Pydantic models for responses
 class AssetHolding(BaseModel):
@@ -47,6 +60,49 @@ class PortfolioSummary(BaseModel):
     asset_count: int
     last_updated: datetime
     holdings: List[AssetHolding]
+
+
+def _build_portfolio(db, user_id: int) -> Dict[str, Any]:
+    """The /portfolio payload with Decimals intact, for the endpoints derived from it."""
+    positions = load_positions(db, user_id)
+    totals = summarize_positions(positions)
+
+    holdings_list = []
+    for p in positions:
+        holdings_list.append({
+            "asset_symbol": p.symbol,
+            "asset_name": p.name,
+            "total_quantity": p.quantity,
+            "available_quantity": p.holding.available_quantity,
+            "locked_quantity": p.holding.locked_quantity,
+            "average_cost_usd": p.average_cost,
+            "cost_basis_usd": p.cost_basis,
+            "current_price_usd": p.price,
+            "price_available": p.price_available,
+            "current_value_usd": p.value,
+            "unrealized_pnl_usd": p.unrealized,
+            "unrealized_pnl_percentage": p.unrealized_pct,
+            "portfolio_percentage": percent(p.value, totals.total_value) if p.is_priced else None,
+        })
+
+    now = datetime.utcnow().isoformat()
+    return {
+        "success": True,
+        "user_id": user_id,
+        "timestamp": now,
+        "message": None if positions else "No holdings found for user",
+        "portfolio_summary": {
+            "total_portfolio_value_usd": totals.total_value,
+            "total_cost_usd": totals.cost_basis,
+            "total_unrealized_pnl_usd": totals.unrealized,
+            "total_unrealized_pnl_percentage": totals.unrealized_pct,
+            "asset_count": totals.asset_count,
+            **unpriced_fields(totals),
+            "last_updated": now,
+            "holdings": holdings_list
+        }
+    }
+
 
 @router.get("/portfolio", response_model=Dict[str, Any])
 async def get_portfolio_summary(
