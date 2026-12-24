@@ -24,6 +24,7 @@ logger = logging.getLogger(__name__)
 CONSUMER_NAME = "stream-writer-1"
 BATCH_COUNT = 100
 BLOCK_MS = 1000
+HEARTBEAT_NAME = "stream-writer"
 
 
 def _base_symbol(pair_symbol: str) -> str:
@@ -87,9 +88,19 @@ async def _write_batch(entries: list) -> list:
             stmt = pg_insert(CurrentPrice).values(
                 asset_id=asset_id, price_usd=price, data_source="binance", last_updated=ts
             )
+            # Only move forward in time: a reclaimed stale batch is written
+            # after newer ticks and must not put an older price back.
             stmt = stmt.on_conflict_do_update(
                 index_elements=[CurrentPrice.asset_id],
-                set_={"price_usd": stmt.excluded.price_usd, "last_updated": stmt.excluded.last_updated},
+                set_={
+                    "price_usd": stmt.excluded.price_usd,
+                    "data_source": stmt.excluded.data_source,
+                    "last_updated": stmt.excluded.last_updated,
+                },
+                where=(
+                    CurrentPrice.last_updated.is_(None)
+                    | (CurrentPrice.last_updated < stmt.excluded.last_updated)
+                ),
             )
             db.execute(stmt)
 
@@ -104,10 +115,16 @@ async def _write_batch(entries: list) -> list:
 
 
 async def run_stream_writer() -> None:
-    await redis_streams.ensure_group()
     logger.info("Stream writer started, consumer=%s", CONSUMER_NAME)
+    group_ready = False
     while True:
         try:
+            # The group disappears with the stream if Redis loses its data, so
+            # it is (re)created here rather than once before the loop.
+            if not group_ready:
+                await redis_streams.ensure_group()
+                group_ready = True
+
             # Reclaim messages left in the PEL by a writer that crashed
             # mid-batch before acking - `XREADGROUP ... >` below only ever
             # hands out brand-new messages, so without this those ticks would
@@ -119,14 +136,16 @@ async def run_stream_writer() -> None:
                 await redis_streams.ack(acked_ids)
 
             entries = await redis_streams.read_batch(CONSUMER_NAME, count=BATCH_COUNT, block_ms=BLOCK_MS)
-            if not entries:
-                continue
-            acked_ids = await _write_batch(entries)
-            await redis_streams.ack(acked_ids)
-            logger.info("Wrote %d ticks", len(acked_ids))
+            if entries:
+                acked_ids = await _write_batch(entries)
+                await redis_streams.ack(acked_ids)
+                logger.info("Wrote %d ticks", len(acked_ids))
+            await redis_streams.heartbeat(HEARTBEAT_NAME)
         except asyncio.CancelledError:
             raise
         except Exception as e:
+            if "NOGROUP" in str(e):
+                group_ready = False
             logger.error("Stream writer batch failed: %s", e)
             await asyncio.sleep(1)
 
