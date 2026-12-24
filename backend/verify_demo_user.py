@@ -11,6 +11,16 @@ sys.path.append(str(Path(__file__).parent / "app"))
 
 from database import SessionLocal, User
 from core.auth import auth_manager
+from core.config import settings
+
+
+def _require_debug():
+    """This script creates an account with a published password, so it only
+    runs against a development configuration (DEBUG=true)."""
+    if not settings.debug:
+        print("❌ Refusing to run: this script creates a verified account with a "
+              "well-known password and is for local development only. Set DEBUG=true to use it.")
+        sys.exit(1)
 
 def verify_demo_user():
     """Verify demo user exists and credentials work"""
@@ -93,9 +103,10 @@ def verify_demo_user():
         db.close()
 
 if __name__ == "__main__":
+    _require_debug()
     success = verify_demo_user()
     if success:
         print("\n🎯 You can now run the test suites!")
-        print("Command: cd .. && python complete_test_suite.py")
+        print("Sign in with demo@example.com through POST /api/auth/login")
     else:
         print("\n❌ Please fix the issues above before testing")
