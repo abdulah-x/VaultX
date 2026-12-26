@@ -16,7 +16,7 @@ selling point is a lower variance of outcomes, not a higher expected return.
 """
 import logging
 from decimal import Decimal
-from typing import Any, Dict, List, Optional
+from typing import Any, Dict, List, Optional, Tuple
 
 import pandas as pd
 
@@ -45,6 +45,68 @@ def _percent(numerator: Decimal, denominator: Decimal) -> Decimal:
     return percent(numerator, denominator)
 
 
+def _clean_closes(prices: pd.Series) -> Tuple[pd.Index, List[Decimal]]:
+    """The series without gaps, in day order: its index and its closes as Decimals.
+
+    One bulk conversion instead of a pandas scalar lookup per buy; `tolist()`
+    yields plain Python floats, whose `str()` is the same text a numpy float gives.
+    """
+    prices = prices.dropna().sort_index()
+    return prices.index, [_to_decimal(value) for value in prices.tolist()]
+
+
+def _simulate_dca(
+    days: pd.Index,
+    closes: List[Decimal],
+    contribution: Decimal,
+    frequency: str,
+) -> Optional[Dict[str, Any]]:
+    if frequency not in FREQUENCIES or len(closes) < 2:
+        return None
+
+    step = FREQUENCIES[frequency]
+
+    units = Decimal("0")
+    invested = Decimal("0")
+    buys = 0
+    first_position = last_position = 0
+
+    # Buy on day 0, then every `step` days thereafter. Positional stepping (rather
+    # than calendar arithmetic) means gaps in coverage don't silently skip a buy.
+    for position in range(0, len(closes), step):
+        price = closes[position]
+        if price <= 0:
+            continue
+        units += contribution / price
+        invested += contribution
+        if not buys:
+            first_position = position
+        last_position = position
+        buys += 1
+
+    if invested == 0:
+        return None
+
+    final_price = closes[-1]
+    final_value = units * final_price
+    profit = final_value - invested
+
+    return {
+        "frequency": frequency,
+        "contribution_per_buy": contribution,
+        "contributions_count": buys,
+        "total_invested": invested,
+        "units_accumulated": units,
+        "average_cost_basis": invested / units,
+        "final_price": final_price,
+        "final_value": final_value,
+        "profit_usd": profit,
+        "roi_percent": _percent(profit, invested),
+        "first_buy": str(days[first_position]),
+        "last_buy": str(days[last_position]),
+    }
+
+
 def simulate_dca(
     prices: pd.Series,
     contribution: Decimal,
@@ -58,48 +120,8 @@ def simulate_dca(
     """
     if frequency not in FREQUENCIES:
         return None
-
-    prices = prices.dropna().sort_index()
-    if len(prices) < 2:
-        return None
-
-    step = FREQUENCIES[frequency]
-
-    units = Decimal("0")
-    invested = Decimal("0")
-    buys: List[Dict[str, Any]] = []
-
-    # Buy on day 0, then every `step` days thereafter. Positional stepping (rather
-    # than calendar arithmetic) means gaps in coverage don't silently skip a buy.
-    for position in range(0, len(prices), step):
-        price = _to_decimal(prices.iloc[position])
-        if price <= 0:
-            continue
-        units += contribution / price
-        invested += contribution
-        buys.append({"date": str(prices.index[position]), "price": price})
-
-    if invested == 0:
-        return None
-
-    final_price = _to_decimal(prices.iloc[-1])
-    final_value = units * final_price
-    profit = final_value - invested
-
-    return {
-        "frequency": frequency,
-        "contribution_per_buy": contribution,
-        "contributions_count": len(buys),
-        "total_invested": invested,
-        "units_accumulated": units,
-        "average_cost_basis": invested / units,
-        "final_price": final_price,
-        "final_value": final_value,
-        "profit_usd": profit,
-        "roi_percent": _percent(profit, invested),
-        "first_buy": buys[0]["date"],
-        "last_buy": buys[-1]["date"],
-    }
+    days, closes = _clean_closes(prices)
+    return _simulate_dca(days, closes, contribution, frequency)
 
 
 def simulate_lump_sum(prices: pd.Series, total_amount: Decimal) -> Optional[Dict[str, Any]]:
@@ -138,9 +160,10 @@ def rank_presets(prices: pd.Series, contribution: Decimal) -> List[Dict[str, Any
     result carries its own `total_invested` so the comparison stays readable, and
     `roi_percent` is the like-for-like figure to rank on.
     """
+    days, closes = _clean_closes(prices)
     results = []
     for frequency in PRESET_FREQUENCIES:
-        result = simulate_dca(prices, contribution, frequency)
+        result = _simulate_dca(days, closes, contribution, frequency)
         if result:
             results.append(result)
 

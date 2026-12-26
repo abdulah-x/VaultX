@@ -7,8 +7,9 @@ turn stored daily closes into a per-asset daily-return series, then compute
 volatility, Sharpe ratio, and the risk/reward-optimal weight mix. Built once
 and reused so the two callers can't drift apart.
 """
+import hashlib
 import logging
-from datetime import datetime, timedelta, timezone
+from datetime import date, datetime, timedelta, timezone
 from typing import Dict, List, Optional, Tuple
 
 import numpy as np
@@ -16,6 +17,8 @@ import pandas as pd
 from scipy.optimize import minimize
 from sqlalchemy import bindparam, text
 from sqlalchemy.orm import Session
+
+from core.cache import cached
 
 logger = logging.getLogger(__name__)
 
@@ -41,30 +44,41 @@ LOW_CONFIDENCE_DAYS = 30
 PERIODS_PER_YEAR = 365
 RISK_FREE_RATE = 0.0  # crypto has no meaningful risk-free rate; keep it simple.
 
-# The live feed stores roughly one row per second per symbol, so daily closes
-# are picked in SQL: one indexed probe per (asset, UTC day) for that day's last
-# row, instead of pulling every tick into Python. Plain PostgreSQL; relies only
-# on the (asset_id, timestamp) index.
+# Daily closes come from `price_history_daily_close`, a TimescaleDB continuous
+# aggregate (Alembic revision c9d0e1f2a3b4): one row per asset per UTC day,
+# holding that day's last stored price. The live feed stores roughly one row per
+# second per symbol, so reading closes from the raw hypertable means either an
+# index probe per (asset, day) or a scan of every tick in the window. Real-time
+# aggregation is on, so a day that has not been materialized yet (the refresh
+# policy picks a day up within half an hour of its end) is computed from the
+# raw rows by the view itself.
 _DAILY_CLOSES_SQL = text(
     """
-    SELECT a.symbol AS symbol, d.day AS day, p.price_usd AS price
-    FROM assets a
-    CROSS JOIN generate_series(0, :n_days - 1) AS g(n)
-    CROSS JOIN LATERAL (
-        SELECT CAST(:start AS timestamptz) + g.n * interval '24 hours' AS day
-    ) d
-    JOIN LATERAL (
-        SELECT ph.price_usd
-        FROM price_history ph
-        WHERE ph.asset_id = a.id
-          AND ph.timestamp >= d.day
-          AND ph.timestamp < d.day + interval '24 hours'
-        ORDER BY ph.timestamp DESC
-        LIMIT 1
-    ) p ON TRUE
-    WHERE a.id IN :asset_ids
+    SELECT a.symbol AS symbol, c.day AS day, c.close_usd AS price
+    FROM price_history_daily_close c
+    JOIN assets a ON a.id = c.asset_id
+    WHERE c.asset_id IN :asset_ids
+      AND c.day >= :start
+      AND c.day < :end
     """
 ).bindparams(bindparam("asset_ids", expanding=True))
+
+# Complete days do not change, so the closes are cached per (assets, lookback,
+# UTC date). The TTL stays short because a backfill can add older history.
+_CLOSES_CACHE_TTL_SECONDS = 300
+
+# Right after UTC midnight the writer may still be persisting the last ticks of
+# the day that just ended; nothing is cached until that has settled.
+_CLOSES_CACHE_SETTLE = timedelta(minutes=10)
+
+
+def _load_daily_closes(db: Session, asset_ids: List[int], start: datetime, end: datetime) -> List[list]:
+    """[symbol, ISO day, close] for every (asset, UTC day) in [start, end) that has data."""
+    rows = db.execute(_DAILY_CLOSES_SQL, {"start": start, "end": end, "asset_ids": asset_ids}).all()
+    return [
+        [symbol, day.astimezone(timezone.utc).date().isoformat(), float(price)]
+        for symbol, day, price in rows
+    ]
 
 
 def get_daily_prices(db: Session, asset_ids: List[int], lookback_days: int = 90) -> pd.DataFrame:
@@ -79,20 +93,28 @@ def get_daily_prices(db: Session, asset_ids: List[int], lookback_days: int = 90)
     if not asset_ids:
         return pd.DataFrame()
 
-    today = datetime.now(timezone.utc).replace(hour=0, minute=0, second=0, microsecond=0)
+    now = datetime.now(timezone.utc)
+    today = now.replace(hour=0, minute=0, second=0, microsecond=0)
     start = today - timedelta(days=lookback_days)
+    ids = sorted({int(asset_id) for asset_id in asset_ids})
 
-    rows = db.execute(
-        _DAILY_CLOSES_SQL,
-        {"start": start, "n_days": lookback_days, "asset_ids": list(asset_ids)},
-    ).all()
+    def load() -> Optional[List[list]]:
+        # None (an empty window) is returned as is but never cached.
+        return _load_daily_closes(db, ids, start, today) or None
+
+    if now - today < _CLOSES_CACHE_SETTLE:
+        rows = load()
+    else:
+        digest = hashlib.sha1(",".join(map(str, ids)).encode("ascii")).hexdigest()
+        key = f"daily_closes:v1:{digest}:{int(lookback_days)}:{today.date().isoformat()}"
+        rows = cached(key, _CLOSES_CACHE_TTL_SECONDS, load)
 
     if not rows:
         return pd.DataFrame()
 
     frame = pd.DataFrame(
         [
-            {"symbol": symbol, "day": day.astimezone(timezone.utc).date(), "price": float(price)}
+            {"symbol": symbol, "day": date.fromisoformat(day), "price": price}
             for symbol, day, price in rows
         ]
     )
@@ -170,7 +192,8 @@ def _covariance(returns_df: pd.DataFrame) -> Optional[np.ndarray]:
     # A tiny ridge keeps near-collinear assets from producing a singular matrix
     # (and with it arbitrarily large "optimal" Sharpe ratios).
     cov = cov + np.eye(cov.shape[0]) * mean_variance * 1e-6
-    if not np.isfinite(np.linalg.cond(cov)) or np.linalg.cond(cov) > 1e12:
+    condition = np.linalg.cond(cov)
+    if not np.isfinite(condition) or condition > 1e12:
         return None
     return cov
 
