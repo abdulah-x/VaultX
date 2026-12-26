@@ -28,3 +28,12 @@ venv/
 .gitignore
 .vscode/
 .idea/
+
+# Tests, local scratch scripts and build files: none of them belong in the image.
+# (run_tests.sh uses the ./backend bind mount, so it still sees tests/.)
+tests/
+create_test_user.py
+seed_*.py
+Dockerfile
+.dockerignore
+*.md

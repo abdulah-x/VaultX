@@ -71,6 +71,10 @@ class GeminiClientManager:
                 # indefinitely; the tenacity retry above only covers
                 # failures, not calls that never return at all.
                 timeout=20,
+                # Attempts ChatGoogleGenerativeAI makes by itself on a
+                # transient error. Set explicitly: the library's default is
+                # 6, with waits of up to a minute between them.
+                max_retries=2,
             )
             prompt = ChatPromptTemplate.from_messages([
                 ("system", ADVISOR_SYSTEM_PROMPT),
@@ -86,8 +90,8 @@ class GeminiClientManager:
         return result.content
 
     # ChatGoogleGenerativeAI already makes up to 2 attempts per call on the same
-    # transient errors (hard-coded in langchain_google_genai.chat_models, not
-    # configurable), so 2 attempts here caps one request at 4 Gemini calls.
+    # transient errors (max_retries above), so 2 attempts here caps one request
+    # at 4 Gemini calls.
     @retry(
         stop=stop_after_attempt(2),
         wait=wait_exponential(multiplier=1, min=1, max=8),

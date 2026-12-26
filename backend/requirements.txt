@@ -1,71 +1,94 @@
-#!/usr/bin/env python
-# Crypto Portfolio API Backend Dependencies
+# VaultX API: runtime dependencies.
+#
+# Everything the application imports is pinned to an exact version. Test and
+# lint tools live in requirements-dev.txt and are not installed in the image.
+# After changing a pin, run `pip-audit -r requirements.txt` before building.
 
-# Web Framework
-fastapi==0.104.1
+# Web framework. starlette and anyio are imported directly (middleware,
+# routing, thread limiter), so they are pinned too: FastAPI itself only sets a
+# lower bound on starlette.
+#
+# FastAPI stays on 0.136: from 0.137 on, app.router.routes no longer lists the
+# routes of included routers one by one (they are nested), and
+# reject_static_route_name() in api/portfolio.py walks that flat list to answer
+# 405 for the static paths its /{symbol} catch-alls would otherwise swallow.
+# Adapt that function before moving past 0.136.
+fastapi==0.136.3
+starlette==1.3.1
+anyio==4.14.2
 uvicorn[standard]==0.24.0
 
 # Database & ORM
 sqlalchemy==2.0.23
 alembic==1.13.1
 psycopg2-binary==2.9.9
-asyncpg==0.29.0
 
-# Authentication & Security
-python-jose[cryptography]==3.3.0
+# Authentication & security
+#
+# PyJWT signs and verifies the access tokens (HS256). core/jwt_codec.py is the
+# only application module that imports it and spells out every check it asks
+# for; tests/test_jwt.py holds the token format and the refusals, so run it
+# before moving this pin. PyJWT replaced python-jose 3.5.0, which has an
+# advisory with no fixed release and brought in ecdsa, which has another. The
+# tokens are byte-for-byte the same, so the switch signed nobody out.
+# 2.15.1 (September 2026) is the newest release, and 2.15 is the first line
+# without a known advisory (2.14.0 has two). Every release from 2.10.0 on
+# carries a PyPI attestation that it was built by the release workflow of the
+# project's own repository, jpadilla/pyjwt. Only HMAC is used, so the [crypto]
+# extra is not requested.
+PyJWT==2.15.1
+# passlib 1.7.4 is the last release by its original maintainer. It cannot read
+# the version of bcrypt 4.1+ (it logged "error reading bcrypt version" at
+# startup), so bcrypt is held at 4.0.1, the last release it reads cleanly.
+# The 1.9.x releases on PyPI come from a new maintainer (first published
+# November 2026); move to them only after reviewing that fork.
 passlib[bcrypt]==1.7.4
-bcrypt==4.1.2
-python-multipart==0.0.6
+bcrypt==4.0.1
 google-auth==2.37.0
-cryptography==42.0.8
+# Fernet, for the stored Binance credentials (core/crypto.py).
+cryptography==50.0.2
 redis==5.0.1
 
-# Environment & Configuration
-python-dotenv==1.0.0
+# Environment & configuration
+python-dotenv==1.2.2
+pydantic==2.14.4
 pydantic-settings==2.1.0
+# Needed by pydantic's EmailStr.
+email-validator==2.1.0.post1
 
-# HTTP Client & Requests
-httpx==0.25.2
-requests==2.31.0
-aiofiles==23.2.1
-
-# Date & Time Utilities
-python-dateutil==2.8.2
-pytz==2023.3
+# HTTP client (the Binance client and Google token verification use requests)
+requests==2.33.1
 
 # External APIs
 python-binance==1.0.19
 
-# Real-time price streaming (Phase 6) — python-binance's async socket manager
-# depends on this transitively; pinned explicitly since data_pipeline/live_stream.py
-# relies on it directly for the Binance WebSocket connection.
-websockets==12.0
+# Binance WebSocket client in data_pipeline/live_stream.py. Also the library
+# behind uvicorn's WebSocket server and a dependency of python-binance.
+websockets==15.0.1
 
-# LLM Portfolio Advisor
-langchain-core==0.3.15
-langchain-google-genai==2.0.7
+# LLM portfolio advisor. google-api-core supplies the exception types
+# services/ai/client.py retries on.
+langchain-core==1.3.3
+langchain-google-genai==3.2.0
+google-api-core==2.46.2
 
-# Portfolio analytics (Phase 7 — MPT optimizer + advisor risk metrics)
-# numpy/pandas for the daily-return series and covariance; scipy for the
-# Sharpe-maximization solver behind /api/portfolio/optimize.
+# Portfolio analytics (MPT optimizer + advisor risk metrics): numpy/pandas for
+# the daily-return series and covariance; scipy for the Sharpe-maximization
+# solver behind /api/portfolio/optimize.
 numpy==1.26.4
 pandas==2.1.4
 scipy==1.11.4
+# Not imported by the application: these two are pandas' own dependencies,
+# held at the versions pandas 2.1 was released against. Left unpinned,
+# python-dateutil resolves to a new major version.
+python-dateutil==2.8.2
+pytz==2023.3
 
 # Retry/backoff for transient failures on external calls (Binance connect,
 # Gemini generate, live WS reconnect). Deliberately NOT used for order
-# placement (orders.py) — retrying a timed-out create_order call risks
+# placement (orders.py): retrying a timed-out create_order call risks
 # double-execution since Binance order placement isn't idempotent.
 tenacity==8.2.3
 
 # PDF generation for tax/audit exports (CSV uses the stdlib csv module).
-fpdf2==2.7.9
-
-# Development & Testing
-pytest==7.4.3
-pytest-asyncio==0.21.1
-black==23.11.0
-flake8==6.1.0
-
-# Email validation (for pydantic EmailStr)
-email-validator==2.1.0
+fpdf2==2.8.9

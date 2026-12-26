@@ -13,6 +13,16 @@ cd /app
 # the API process does.
 export PYTHONPATH="/app/app:${PYTHONPATH}"
 
+# The image runs as an unprivileged user. A backup volume created by an older,
+# root-running image is still owned by root, and the first backup would fail
+# with a permission error long after startup. Say so now, with the fix.
+backup_dir="${BACKUP_DIR:-/app/backups}"
+if [ -d "$backup_dir" ] && [ ! -w "$backup_dir" ]; then
+  echo "⚠ ${backup_dir} is not writable by uid $(id -u): database backups will fail." >&2
+  echo "  Fix the ownership of the volume once, then restart:" >&2
+  echo "    docker compose run --rm --no-deps --user root --entrypoint chown backend -R $(id -u):$(id -g) ${backup_dir}" >&2
+fi
+
 echo "→ Applying database migrations..."
 # One retry loop rather than failing outright: compose already gates on
 # postgres being healthy, but "accepting connections" and "ready for DDL" are
@@ -36,7 +46,7 @@ echo "✓ Migrations applied."
 # unrelated file write drops in-flight requests.
 if [ "${RELOAD:-false}" = "true" ]; then
   echo "→ Starting uvicorn with autoreload (development)."
-  exec uvicorn app.main:app --host 0.0.0.0 --port 8000 --reload
+  exec uvicorn app.main:app --host 0.0.0.0 --port 8000 --reload --ws-max-size 65536
 fi
 
 # X-Forwarded-For is honoured only from the peers listed in FORWARDED_ALLOW_IPS.
@@ -56,5 +66,6 @@ exec uvicorn app.main:app \
   --host 0.0.0.0 \
   --port 8000 \
   --workers "${WEB_CONCURRENCY:-2}" \
+  --ws-max-size 65536 \
   --proxy-headers \
   --forwarded-allow-ips "${FORWARDED_ALLOW_IPS:-127.0.0.1}"
