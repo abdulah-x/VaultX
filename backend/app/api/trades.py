@@ -9,7 +9,7 @@ stored: `price`/`quote_quantity` in the pair's quote asset, `commission` in
 trades whose quote asset cannot be valued in USD and counts them.
 """
 
-from fastapi import APIRouter, Depends, Query
+from fastapi import APIRouter, Depends, Query, Request
 from typing import List, Dict, Any, Optional
 from decimal import Decimal
 from datetime import datetime, date, timedelta
@@ -27,7 +27,12 @@ from core.decimal_utils import stringify_decimals
 from core.errors import NotFoundError, ValidationError
 from services.analytics.symbols import resolve_symbol
 from services.analytics.valuation import QuoteConverter, usd_volume
-from api.portfolio import json_response, user_payload
+from api.portfolio import (
+    CACHED_DAY_WINDOWS,
+    json_response,
+    reject_static_route_name,
+    user_payload,
+)
 from pydantic import BaseModel
 
 router = APIRouter()
@@ -96,6 +101,8 @@ def _trade_row(row) -> Dict[str, Any]:
         "quote_quantity": row.quote_quantity,
         "commission": row.commission,
         "commission_asset": row.commission_asset,
+        "import_source": row.import_source,
+        "notes": row.notes,
         "executed_at": row.executed_at.isoformat(),
         "realized_pnl_usd": row.realized_pnl_usd,
         "realized_pnl_percentage": row.realized_pnl_percentage,
@@ -112,6 +119,7 @@ def _trades_query(db, user_id: int):
             Trade.side, Trade.order_type, Trade.quantity, Trade.price, Trade.quote_quantity,
             Trade.commission, Trade.commission_asset, Trade.executed_at,
             Trade.realized_pnl_usd, Trade.realized_pnl_percentage,
+            Trade.import_source, Trade.notes,
             Asset.symbol.label('base_symbol'), QuoteAsset.symbol.label('quote_symbol'),
         )
         .join(Asset, Trade.base_asset_id == Asset.id)
@@ -192,9 +200,14 @@ def _trade_history(
 # FastAPI runs them in its threadpool instead of on the event loop.
 @router.get("/trades", response_model=Dict[str, Any])
 def get_trade_history(
+    request: Request,
     current_user: User = Depends(get_current_active_user),
     page: int = Query(1, ge=1, le=MAX_PAGE, description="Page number"),
     page_size: int = Query(50, ge=1, le=1000, description="Items per page"),
+    limit: Optional[int] = Query(
+        None, ge=1, le=1000,
+        description="Alias for page_size (the name /trades/{symbol} uses); page_size wins when both are sent",
+    ),
     symbol: Optional[str] = Query(None, description="Filter by asset or trading pair (BTC or BTCUSDT)"),
     side: Optional[str] = Query(None, description="Filter by side (BUY/SELL)"),
     start_date: Optional[date] = Query(None, description="Start date filter (YYYY-MM-DD)"),
@@ -207,16 +220,32 @@ def get_trade_history(
     Query Parameters:
     - page: Page number (default: 1)
     - page_size: Items per page (default: 50, max: 1000)
+    - limit: Alias for page_size; ignored when page_size is sent as well
     - symbol: An asset (BTC: every BTC pair) or one trading pair (BTCUSDT)
     - side: Filter by BUY/SELL (optional)
     - start_date: Start date filter (optional)
     - end_date: End date filter (optional, inclusive)
     """
+    if limit is not None and "page_size" not in request.query_params:
+        page_size = limit
     # Not cached: a page of up to 1,000 trades costs more to store and reload
     # than the indexed query that produces it.
     return _trade_history(
         db, current_user.id, page, page_size, symbol, side, start_date, end_date
     )
+
+
+# The same handler under its older path: one implementation. Declared before
+# /trades/{trade_id:int} and /trades/{symbol}, which would otherwise catch it.
+router.get(
+    "/trades/history",
+    response_model=Dict[str, Any],
+    deprecated=True,
+    summary="Get Trade History (deprecated alias)",
+    description="Deprecated alias of `GET /api/trades`: same handler, same parameters, "
+                "same response. Use `/api/trades`.",
+)(get_trade_history)
+
 
 def _trade_statistics(db, user_id: int, days: int) -> Dict[str, Any]:
     # Calculate date range
@@ -291,25 +320,14 @@ def get_trade_statistics(
     """
     user_id = current_user.id
     return json_response(user_payload(
-        db, user_id, "trade_stats", (days,), lambda: _trade_statistics(db, user_id, days)
+        db, user_id, "trade_stats", (days,), lambda: _trade_statistics(db, user_id, days),
+        cacheable=days in CACHED_DAY_WINDOWS,
     ))
 
-# NOTE: Route ordering matters. Static paths (/trades/history) and the typed
-# integer id route (/trades/{trade_id:int}) must be declared BEFORE the greedy
-# string route (/trades/{symbol}); otherwise the symbol route swallows them.
-# The real trade-import endpoints live in trade_import.py.
-
-@router.get("/trades/history", response_model=Dict[str, Any])
-def get_trades_history(
-    current_user: User = Depends(get_current_active_user),
-    page: int = Query(1, ge=1, le=MAX_PAGE, description="Page number"),
-    page_size: int = Query(50, ge=1, le=1000, description="Items per page"),
-    db = Depends(get_db)
-):
-    """
-    Get trade history (alias to main trades endpoint)
-    """
-    return _trade_history(db, current_user.id, page, page_size, None, None, None, None)
+# NOTE: Route ordering matters. Static paths (/trades/history, /trades/stats)
+# and the typed integer id route (/trades/{trade_id:int}) must be declared
+# BEFORE the greedy string route (/trades/{symbol}); otherwise the symbol route
+# swallows them. The real trade-import endpoints live in trade_import.py.
 
 @router.get("/trades/{trade_id:int}", response_model=Dict[str, Any])
 def get_trade_by_id(
@@ -345,6 +363,12 @@ def _trades_by_symbol(db, user_id: int, symbol: str, limit: int) -> Dict[str, An
     )
     trades_list = [_trade_row(row) for row in rows]
 
+    # Neither a known asset nor a pair of one, and nothing traded under that
+    # name: there is no such symbol. (A known asset with no trades is a 200
+    # with an empty list.)
+    if not trades_list and resolved.asset is None:
+        raise NotFoundError(f"Unknown symbol: {resolved.requested}")
+
     return stringify_decimals({
         "success": True,
         "symbol": resolved.requested,
@@ -357,11 +381,17 @@ def _trades_by_symbol(db, user_id: int, symbol: str, limit: int) -> Dict[str, An
 @router.get("/trades/{symbol}", response_model=Dict[str, Any])
 def get_trades_by_symbol(
     symbol: str,
+    request: Request,
     current_user: User = Depends(get_current_active_user),
     limit: int = Query(100, ge=1, le=1000, description="Maximum number of trades to return"),
     db = Depends(get_db)
 ):
     """
     Get trade history for an asset (BTC: every BTC pair) or one trading pair (BTCUSDT)
+
+    An unknown symbol is a 404, and a path that belongs to another route (such
+    as `/trades/import`, which is a POST) a 405: this route matches every
+    single-segment path under /trades/ that no earlier route claimed.
     """
+    reject_static_route_name(request)
     return _trades_by_symbol(db, current_user.id, symbol, limit)
