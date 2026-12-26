@@ -1,13 +1,17 @@
 from fastapi import FastAPI, HTTPException, Request, status
 from fastapi.middleware.cors import CORSMiddleware
+from fastapi.middleware.gzip import GZipMiddleware
 from fastapi.responses import JSONResponse
 from fastapi.exceptions import RequestValidationError
 from sqlalchemy.exc import SQLAlchemyError
 from binance.exceptions import BinanceAPIException
+from starlette.datastructures import MutableHeaders
+from concurrent.futures import ThreadPoolExecutor
 from contextlib import asynccontextmanager
 from datetime import datetime
 import asyncio
 import logging
+import time
 import uvicorn
 import sys
 import os
@@ -70,16 +74,38 @@ app = FastAPI(
     lifespan=lifespan,
 )
 
-# Add request ID middleware
-@app.middleware("http")
-async def add_request_id(request: Request, call_next):
-    """Add unique request ID to each request"""
-    request_id = str(uuid.uuid4())
-    request.state.request_id = request_id
-    
-    response = await call_next(request)
-    response.headers["X-Request-ID"] = request_id
-    return response
+# Middleware is written as plain ASGI classes rather than with the
+# app.middleware("http") decorator. The decorator wraps each one in Starlette's
+# BaseHTTPMiddleware, which runs the rest of the stack in a separate task and
+# relays every response through an in-memory stream: two of those cost a
+# measurable slice of every request and buy nothing here.
+#
+# Order matters and is the reverse of registration: the middleware added LAST
+# is outermost. Registered below as request id, guest guard, CORS, gzip, so a
+# request passes gzip -> CORS -> guest guard -> request id -> router.
+class RequestIDMiddleware:
+    """Give each request a unique id: `request.state.request_id` + X-Request-ID."""
+
+    def __init__(self, app):
+        self.app = app
+
+    async def __call__(self, scope, receive, send):
+        if scope["type"] != "http":
+            await self.app(scope, receive, send)
+            return
+
+        request_id = str(uuid.uuid4())
+        scope.setdefault("state", {})["request_id"] = request_id
+
+        async def send_with_request_id(message):
+            if message["type"] == "http.response.start":
+                MutableHeaders(scope=message)["X-Request-ID"] = request_id
+            await send(message)
+
+        await self.app(scope, receive, send_with_request_id)
+
+
+app.add_middleware(RequestIDMiddleware)
 
 
 # Guest ("demo mode") enforcement.
@@ -102,32 +128,46 @@ from core.guest import (
 )
 
 
-@app.middleware("http")
-async def enforce_guest_restrictions(request: Request, call_next):
-    path = request.url.path
-    method = request.method
+class GuestRestrictionMiddleware:
+    def __init__(self, app):
+        self.app = app
 
-    needs_check = (
-        method not in SAFE_METHODS
-        or path.startswith(GUEST_DENIED_PREFIXES)
-    )
-    # Skip the JWT decode entirely for the overwhelmingly common case: a plain
-    # read that isn't a gated surface.
-    if needs_check and request_is_guest(request):
-        denied_message = guest_denied_message(path)
-        if denied_message:
-            message = denied_message
-        elif (method, path) in GUEST_ALLOWED_WRITES:
-            return await call_next(request)
-        else:
-            message = GUEST_READONLY_MESSAGE
+    async def __call__(self, scope, receive, send):
+        if scope["type"] != "http":
+            await self.app(scope, receive, send)
+            return
 
-        return JSONResponse(
-            status_code=status.HTTP_403_FORBIDDEN,
-            content={"error": {"message": message, "code": "GUEST_RESTRICTED"}},
+        request = Request(scope)
+        path = request.url.path
+        method = request.method
+
+        needs_check = (
+            method not in SAFE_METHODS
+            or path.startswith(GUEST_DENIED_PREFIXES)
         )
+        # Skip the JWT decode entirely for the overwhelmingly common case: a plain
+        # read that isn't a gated surface.
+        if needs_check and request_is_guest(request):
+            denied_message = guest_denied_message(path)
+            if denied_message:
+                message = denied_message
+            elif (method, path) in GUEST_ALLOWED_WRITES:
+                message = None
+            else:
+                message = GUEST_READONLY_MESSAGE
 
-    return await call_next(request)
+            if message is not None:
+                response = JSONResponse(
+                    status_code=status.HTTP_403_FORBIDDEN,
+                    content={"error": {"message": message, "code": "GUEST_RESTRICTED"}},
+                )
+                await response(scope, receive, send)
+                return
+
+        await self.app(scope, receive, send)
+
+
+app.add_middleware(GuestRestrictionMiddleware)
 
 
 # Add CORS middleware
@@ -139,6 +179,14 @@ app.add_middleware(
     allow_headers=["*"],
     expose_headers=["X-Export-Warnings", "Content-Disposition", "Retry-After", "X-Request-ID"],
 )
+
+# Compress responses of 1 kB and up for clients that send Accept-Encoding: gzip
+# (the portfolio, trade and P&L payloads are repetitive JSON and shrink ~10x).
+# Outermost, so it sees the final body including the CORS headers set inside
+# it; it only handles HTTP, so the WebSocket route passes straight through.
+# Level 5, not the default 9: compression runs on the event loop, and 9 costs
+# several times the CPU for a few percent of extra ratio.
+app.add_middleware(GZipMiddleware, minimum_size=1000, compresslevel=5)
 
 # Import and include API routers
 from api.auth import router as auth_router
@@ -361,73 +409,70 @@ async def _supervised_stream_ticks():
 # Never issued as a token, so it can only read as revoked when Redis is down.
 REDIS_HEALTH_PROBE_TOKEN = "vaultx-health-probe"
 REDIS_HEALTH_TIMEOUT_SECONDS = 3
+DB_HEALTH_TIMEOUT_SECONDS = 3
 
-# Health check endpoint
-@app.get("/health")
-async def health_check():
-    """
-    Comprehensive health check endpoint to verify API and all features
-    """
-    # Check database connectivity
+# /health is polled every 10 s by Docker and by anything else watching the API,
+# so the component probes are (a) cached for a moment, (b) run on their own two
+# threads, and (c) given their own database connection. None of the three is
+# shared with request handling, which means a saturated threadpool or an
+# exhausted connection pool can slow requests down without making the API
+# report itself dead -- and a burst of /health calls costs one probe, not one
+# per call.
+HEALTH_CACHE_SECONDS = 2.0
+_health_executor = ThreadPoolExecutor(max_workers=2, thread_name_prefix="health")
+_health_lock = asyncio.Lock()
+_health_cache = {"expires": 0.0, "value": None}
+
+
+def _check_database_health():
+    """(status, error) for the database. Blocking; runs on a health thread."""
     try:
-        from database.connection import SessionLocal
+        from database.connection import health_engine
         from sqlalchemy import text
-        db_session = SessionLocal()
-        try:
+        with health_engine.connect() as connection:
             # Connectivity.
-            db_session.execute(text("SELECT 1"))
+            connection.execute(text("SELECT 1"))
             # ...and schema. SELECT 1 succeeds against a database with zero
             # tables, so on a fresh volume where migrations never ran this check
             # used to pass while every real query failed. alembic_version only
             # exists once `alembic upgrade head` has been applied.
-            migrated = db_session.execute(
+            migrated = connection.execute(
                 text("SELECT to_regclass('public.alembic_version') IS NOT NULL")
             ).scalar()
-        finally:
-            db_session.close()
 
         if migrated:
-            db_status = "healthy"
-            db_error = None
-        else:
-            db_status = "unhealthy"
-            db_error = "Database reachable but not migrated (no alembic_version table)"
+            return "healthy", None
+        return "unhealthy", "Database reachable but not migrated (no alembic_version table)"
     except Exception as e:
         # /health requires no auth and is polled continuously -- str(e) can
         # carry connection-string fragments, hostnames or driver internals.
         # Log the real text server-side, return a generic one to the caller.
         logger.error("Health check DB failure: %s", e)
-        db_status = "unhealthy"
-        db_error = "Database check failed"
-    
-    # Redis backs token revocation, and those reads fail closed: while it is
-    # down every authenticated request is rejected, so it counts as critical.
-    # The probe relies on exactly that contract -- a token that was never
-    # revoked reads as revoked only when Redis could not answer. It runs in a
-    # worker thread under a deadline so a stalled socket cannot hold up /health.
-    redis_status = "healthy"
-    redis_error = None
-    try:
-        from core.redis_client import redis_client
-        revoked = await asyncio.wait_for(
-            asyncio.to_thread(redis_client.is_token_blacklisted, REDIS_HEALTH_PROBE_TOKEN),
-            timeout=REDIS_HEALTH_TIMEOUT_SECONDS,
-        )
-        if revoked:
-            redis_status = "unhealthy"
-            redis_error = "Redis unreachable"
-    except Exception as e:
-        logger.error("Health check Redis failure: %s", type(e).__name__)
-        redis_status = "unhealthy"
-        redis_error = "Redis check failed"
+        return "unhealthy", "Database check failed"
 
-    # Check Binance API key configuration (if available). This intentionally does
-    # NOT make a live Binance API call: /health is polled every 10s by Docker's
-    # healthcheck, and a real connect()+get_account() round trip here would hammer
-    # Binance continuously and block the event loop. Use /api/binance/test-connection
-    # for an actual live connectivity check.
-    binance_status = "not_configured"
-    binance_error = None
+
+def _check_redis_health():
+    """(status, error) for Redis. Blocking; runs on a health thread.
+
+    Redis backs token revocation, and those reads fail closed: while it is
+    down every authenticated request is rejected, so it counts as critical.
+    The probe relies on exactly that contract -- a token that was never
+    revoked reads as revoked only when Redis could not answer.
+    """
+    from core.redis_client import redis_client
+    if redis_client.is_token_blacklisted(REDIS_HEALTH_PROBE_TOKEN):
+        return "unhealthy", "Redis unreachable"
+    return "healthy", None
+
+
+def _check_binance_health():
+    """(status, error) for the Binance key configuration.
+
+    This intentionally does NOT make a live Binance API call: /health is polled
+    every 10s by Docker's healthcheck, and a real connect()+get_account() round
+    trip here would hammer Binance continuously. Use
+    /api/binance/test-connection for an actual live connectivity check.
+    """
     try:
         from services.binance.client import BinanceClientManager
         client = BinanceClientManager()
@@ -435,12 +480,66 @@ async def health_check():
             client.api_key and client.secret_key
             and client.api_key != "your_testnet_api_key_here"
         )
-        binance_status = "healthy" if has_valid_key else "not_configured"
+        return ("healthy" if has_valid_key else "not_configured"), None
     except Exception as e:
         logger.error("Health check Binance config failure: %s", e)
-        binance_status = "unhealthy"
-        binance_error = "Binance configuration check failed"
-    
+        return "unhealthy", "Binance configuration check failed"
+
+
+async def _probe_components():
+    """Run the DB and Redis probes concurrently, each under its own deadline."""
+    loop = asyncio.get_running_loop()
+
+    async def database():
+        try:
+            return await asyncio.wait_for(
+                loop.run_in_executor(_health_executor, _check_database_health),
+                timeout=DB_HEALTH_TIMEOUT_SECONDS,
+            )
+        except Exception as e:
+            logger.error("Health check DB failure: %s", type(e).__name__)
+            return "unhealthy", "Database check failed"
+
+    async def redis():
+        try:
+            return await asyncio.wait_for(
+                loop.run_in_executor(_health_executor, _check_redis_health),
+                timeout=REDIS_HEALTH_TIMEOUT_SECONDS,
+            )
+        except Exception as e:
+            logger.error("Health check Redis failure: %s", type(e).__name__)
+            return "unhealthy", "Redis check failed"
+
+    db_result, redis_result = await asyncio.gather(database(), redis())
+    return db_result, redis_result, _check_binance_health()
+
+
+async def _component_health():
+    """The three component verdicts, at most HEALTH_CACHE_SECONDS old."""
+    if time.monotonic() < _health_cache["expires"]:
+        return _health_cache["value"]
+    # Single flight: concurrent callers wait for the one probe in progress.
+    async with _health_lock:
+        if time.monotonic() < _health_cache["expires"]:
+            return _health_cache["value"]
+        value = await _probe_components()
+        _health_cache["value"] = value
+        _health_cache["expires"] = time.monotonic() + HEALTH_CACHE_SECONDS
+        return value
+
+
+# Health check endpoint
+@app.get("/health")
+async def health_check():
+    """
+    Comprehensive health check endpoint to verify API and all features
+    """
+    (
+        (db_status, db_error),
+        (redis_status, redis_error),
+        (binance_status, binance_error),
+    ) = await _component_health()
+
     # Advanced features health
     features_health = {
         "portfolio_sync": {
