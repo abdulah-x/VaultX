@@ -1,0 +1,571 @@
+"""The USD price of an asset at a past moment, and the daily closes behind it.
+
+One rule (services/analytics/historic_prices.py) values every amount that is
+not in dollars: a stored tick within 48 hours of the moment, else the nearest
+stored daily close within 48 hours, else the current price when the moment
+itself is in the last 48 hours, else unknown. The recorded realized P&L and
+the replayed one both read it, so they cannot disagree, and a years-old trade
+is never valued at today's price.
+
+The daily closes come from Binance's public candles
+(services/binance/daily_closes.py), fetched for the assets and days one user's
+history needs. The `candles` fixture is that market-data client, faked.
+
+Every test states its arithmetic and asserts exact amounts.
+"""
+from datetime import datetime, timedelta, timezone
+from decimal import Decimal
+
+import pytest
+
+from api.trade_import import history_usd_rate, recompute_realized_pnl
+from core.cache import user_version
+from database.models import HistoricDailyClose, Trade, Transfer
+from services.analytics.historic_prices import HistoricPrices
+from services.analytics.valuation import QuoteConverter
+from services.binance import client as binance_client
+from services.binance import daily_closes
+from services.scheduler.throttle import MeteredClient
+
+from tests.fake_binance import FakeBinance, binance_error
+from tests.support import (
+    asset, assert_error, assert_money, days_ago, exchange_trade, exchange_transfer, post_trade, post_transfer,
+    price_point, set_price, utc_now,
+)
+
+REFRESH_URL = "/api/trades/historic-prices/refresh"
+
+
+def today():
+    return datetime.now(timezone.utc).date()
+
+
+def day_of(days_back: int):
+    return today() - timedelta(days=days_back)
+
+
+def close(db, symbol: str, day, price: str) -> None:
+    """One stored daily close."""
+    db.add(HistoricDailyClose(asset_id=asset(db, symbol).id, day=day, close_usd=Decimal(price), source="test"))
+    db.commit()
+
+
+def closes(db, symbol: str) -> dict:
+    db.expire_all()
+    rows = db.query(HistoricDailyClose).filter(HistoricDailyClose.asset_id == asset(db, symbol).id).all()
+    return {row.day: row.close_usd for row in rows}
+
+
+def at(day, hour: int) -> datetime:
+    return datetime(day.year, day.month, day.day, hour)
+
+
+def realized_of(db, trade_id):
+    db.expire_all()
+    return db.query(Trade.realized_pnl_usd).filter(Trade.id == trade_id).scalar()
+
+
+def trade_based(client, account):
+    response = client.get("/api/pnl/comprehensive?days=0", headers=account.headers)
+    assert response.status_code == 200, response.text
+    return response.json()["detailed_pnl"]["trade_based"]
+
+
+def refresh(client, account):
+    response = client.post(REFRESH_URL, headers=account.headers)
+    assert response.status_code == 200, response.text
+    return response.json()
+
+
+# ── The rule ────────────────────────────────────────────────────────────────
+
+def test_a_stored_tick_near_the_moment_wins_over_the_daily_close(db):
+    day = day_of(400)
+    moment = at(day, 15)
+    price_point(db, "BNB", "300", moment - timedelta(hours=2))
+    close(db, "BNB", day, "999")
+
+    assert HistoricPrices(db).price_at(asset(db, "BNB").id, moment) == (Decimal("300"), False)
+
+
+def test_a_later_tick_is_used_when_it_is_nearer_than_a_stale_earlier_one(db):
+    moment = at(day_of(400), 15)
+    bnb = asset(db, "BNB").id
+    price_point(db, "BNB", "300", moment - timedelta(hours=5))
+    price_point(db, "BNB", "320", moment + timedelta(minutes=30))
+    assert HistoricPrices(db).stored_price(bnb, moment) == Decimal("320")  # 30 minutes beats 5 hours
+
+    fresh = at(day_of(300), 15)
+    price_point(db, "BNB", "400", fresh - timedelta(minutes=40))
+    price_point(db, "BNB", "410", fresh + timedelta(minutes=1))
+    assert HistoricPrices(db).stored_price(bnb, fresh) == Decimal("400")  # under an hour old: used as it is
+
+
+def test_without_a_tick_the_nearest_daily_close_is_used(db):
+    # The close of a day is the price at its end, 00:00 of the next day.
+    day = day_of(400)
+    close(db, "BNB", day - timedelta(days=1), "100")   # closes at `day` 00:00
+    close(db, "BNB", day, "200")                       # closes at `day + 1` 00:00
+    prices = HistoricPrices(db)
+    bnb = asset(db, "BNB").id
+
+    assert prices.stored_price(bnb, at(day, 3)) == Decimal("100")    # 3 h after one close, 21 h before the next
+    assert prices.stored_price(bnb, at(day, 15)) == Decimal("200")   # 15 h after, 9 h before
+    assert prices.stored_price(bnb, at(day, 12)) == Decimal("100")   # a tie goes to the earlier one
+
+
+def test_a_close_more_than_two_days_from_the_moment_is_not_used(db):
+    day = day_of(400)
+    close(db, "BNB", day - timedelta(days=4), "100")   # closed 3 days and 15 hours before the moment
+    close(db, "BNB", day + timedelta(days=3), "500")   # closes 3 days and 9 hours after it
+    set_price(db, "BNB", "600")
+
+    assert HistoricPrices(db).price_at(asset(db, "BNB").id, at(day, 15)) == (None, False)
+
+
+def test_the_current_price_stands_in_only_for_a_recent_moment(db):
+    set_price(db, "BNB", "250")
+    bnb = asset(db, "BNB").id
+    prices = HistoricPrices(db)
+
+    assert prices.price_at(bnb, utc_now() - timedelta(hours=1)) == (Decimal("250"), True)
+    assert prices.price_at(bnb, utc_now() - timedelta(hours=47)) == (Decimal("250"), True)
+    assert prices.price_at(bnb, utc_now() - timedelta(hours=49)) == (None, False)   # two days and an hour: too old
+    assert prices.price_at(bnb, at(day_of(400), 15)) == (None, False)               # never today's price
+
+
+def test_the_recorded_rate_and_the_analytics_rate_are_the_same_rule(db):
+    """Whatever one answers for (asset, moment), the other answers too."""
+    day = day_of(400)
+    close(db, "BNB", day, "200")
+    close(db, "BTC", day - timedelta(days=30), "20000")
+    price_point(db, "BTC", "21000", at(day, 14))
+    set_price(db, "BNB", "600")
+    set_price(db, "ETH", "3000")
+    asset(db, "ZZZ")
+    moments = [at(day, 15), at(day - timedelta(days=30), 20), at(day - timedelta(days=90), 12),
+               utc_now() - timedelta(hours=3)]
+    recorded = history_usd_rate(db)
+    converter = QuoteConverter(db)
+
+    answers = {}
+    for symbol in ("BNB", "BTC", "ETH", "ZZZ", "USDT"):
+        for moment in moments:
+            answers[(symbol, moment)] = recorded(symbol, moment)
+            assert converter.asset_usd_price(asset(db, symbol).id, moment) == answers[(symbol, moment)]
+
+    assert answers[("BNB", moments[0])] == Decimal("200")       # that day's close
+    assert answers[("BTC", moments[0])] == Decimal("21000")     # a tick an hour before
+    assert answers[("BTC", moments[1])] == Decimal("20000")     # 4 h before its day's close
+    assert answers[("BNB", moments[2])] is None                 # nothing stored near it
+    assert answers[("ETH", moments[2])] is None                 # a current price is not history
+    assert answers[("ETH", moments[3])] == Decimal("3000")      # three hours ago: the current price
+    assert answers[("ZZZ", moments[3])] is None                 # recent, but no current price either
+    assert all(answers[("USDT", moment)] == Decimal("1") for moment in moments)
+
+
+# ── An old non-dollar round trip ────────────────────────────────────────────
+
+def old_bnb_round_trip(client, account):
+    """Buy 10 ETH for 5 BNB, sell them ten days later for 6 BNB, over a year ago."""
+    post_trade(client, account, "ETHBNB", "BUY", "10", "0.5", at(day_of(400), 15))
+    return post_trade(client, account, "ETHBNB", "SELL", "10", "0.6", at(day_of(390), 15))["trade"]["id"]
+
+
+def test_an_old_bnb_quoted_round_trip_is_priced_from_daily_closes(client, db, user, candles):
+    # BNB closed at 200 on the day of the buy and at 300 on the day of the sale.
+    #   buy  10 ETH for 5 BNB   -> cost     5 x 200 = 1000
+    #   sell 10 ETH for 6 BNB   -> proceeds 6 x 300 = 1800 -> realized +800
+    candles.add("BNBUSDT", day_of(400), ["200"])
+    candles.add("BNBUSDT", day_of(390), ["300"])
+    set_price(db, "BNB", "600")   # today's price must play no part
+
+    sale = old_bnb_round_trip(client, user)
+
+    assert closes(db, "BNB") == {day_of(400): Decimal("200"), day_of(390): Decimal("300")}
+    assert realized_of(db, sale) == Decimal("800")
+    replayed = trade_based(client, user)
+    assert_money(replayed["realized_pnl"], "800")       # recorded == replayed
+    assert replayed["non_usd_trades_excluded"] == 0
+    eth = next(a for a in replayed["assets"] if a["symbol"] == "ETH")
+    assert_money(eth["realized_pnl"], "800")
+    assert_money(eth["current_position"], "0")
+
+
+def test_an_old_trade_with_no_price_anywhere_is_unknown_in_both(client, db, user, candles):
+    # No candle, no tick. BNB trades at 600 today: valuing the trades at that
+    # would report 5 x 600 = 3000 cost, 6 x 600 = 3600 proceeds, +600. It is
+    # not known what BNB was worth then, so nothing is reported.
+    set_price(db, "BNB", "600")
+    set_price(db, "ETH", "3000")
+
+    sale = old_bnb_round_trip(client, user)
+
+    assert realized_of(db, sale) is None
+    replayed = trade_based(client, user)
+    assert_money(replayed["realized_pnl"], "0")
+    assert replayed["non_usd_trades_excluded"] == 2
+    assert closes(db, "BNB") == {}
+
+
+def test_a_recent_trade_may_use_the_current_price(client, db, user):
+    # Entered within the last two days, no tick stored yet: BNB at 300 now.
+    #   buy  10 ETH for 5 BNB -> 1500;  sell for 6 BNB -> 1800;  realized +300
+    set_price(db, "BNB", "300")
+    post_trade(client, user, "ETHBNB", "BUY", "10", "0.5", utc_now() - timedelta(hours=3))
+    sale = post_trade(client, user, "ETHBNB", "SELL", "10", "0.6", utc_now() - timedelta(hours=2))["trade"]["id"]
+
+    assert realized_of(db, sale) == Decimal("300")
+    assert_money(trade_based(client, user)["realized_pnl"], "300")
+
+
+def test_an_unpriced_sale_still_leaves_the_position_in_both_replays(client, db, user):
+    #   buy 10 ETH for 1000 USDT          position 10, cost 1000 (100 each)
+    #   sell 4 ETH for BNB, BNB unpriced  unknown result; 4 ETH and 400 of cost are gone
+    #   sell 8 ETH for 1200 USDT          only 6 are left: 1200 x 6/8 = 900 - 600 = +300
+    # (Matching the last sale against all 10 would report 8 x 50 = 400.)
+    exchange_trade(db, user, "ETHUSDT", "ETH", "USDT", "BUY", "10", "100", at(day_of(400), 12))
+    unpriced = exchange_trade(db, user, "ETHBNB", "ETH", "BNB", "SELL", "4", "0.5", at(day_of(395), 12))
+    last = exchange_trade(db, user, "ETHUSDT", "ETH", "USDT", "SELL", "8", "150", at(day_of(390), 12))
+    recompute_realized_pnl(db, user.id)
+    db.commit()
+
+    assert realized_of(db, unpriced.id) is None
+    assert realized_of(db, last.id) == Decimal("300")
+    replayed = trade_based(client, user)
+    assert_money(replayed["realized_pnl"], "300")
+    assert replayed["non_usd_trades_excluded"] == 1
+
+
+def test_a_dollar_quoted_history_is_untouched_and_asks_binance_nothing(client, db, user, candles):
+    #   buy 2 BTC at 100 (fee 1 USDT), sell 1 at 150 (fee 1 USDT): 150 - 100 = +50
+    post_trade(client, user, "BTCUSDT", "BUY", "2", "100", at(day_of(400), 12), fee="1", fee_asset="USDT")
+    sale = post_trade(client, user, "BTCUSDT", "SELL", "1", "150", at(day_of(390), 12),
+                      fee="1", fee_asset="USDT")["trade"]["id"]
+
+    assert candles.calls == []
+    assert realized_of(db, sale) == Decimal("50")
+    assert_money(trade_based(client, user)["realized_pnl"], "50")
+    assert db.query(HistoricDailyClose).count() == 0
+
+
+# ── The fetcher ─────────────────────────────────────────────────────────────
+
+def test_the_fetcher_stores_what_a_history_needs_and_skips_stored_days(client, db, user, candles):
+    # A BNB-quoted trade ten days ago needs BNB from the day before it up to
+    # yesterday: eleven days.
+    exchange_trade(db, user, "ETHBNB", "ETH", "BNB", "BUY", "1", "0.5", days_ago(10))
+    candles.add("BNBUSDT", day_of(11), [str(300 + n) for n in range(11)])
+    charged = []
+
+    first = daily_closes.ensure_user_closes(user.id, charge=charged.append)
+
+    assert first == {
+        "status": "complete", "stored_days": 11, "requests": 1, "assets": ["BNB"],
+        "unavailable": [], "unavailable_truncated": False,
+    }
+    assert charged == [2]  # one candle request, weight 2
+    assert closes(db, "BNB") == {day_of(11 - n): Decimal(300 + n) for n in range(11)}
+    assert db.query(HistoricDailyClose.source).distinct().all() == [("binance:BNBUSDT",)]
+
+    again = daily_closes.ensure_user_closes(user.id)
+    assert again["stored_days"] == 0 and again["requests"] == 0 and len(candles.calls) == 1
+
+    # One day goes missing: only that day is asked for.
+    db.query(HistoricDailyClose).filter(HistoricDailyClose.day == day_of(5)).delete()
+    db.commit()
+    repaired = daily_closes.ensure_user_closes(user.id)
+    assert repaired["stored_days"] == 1 and repaired["requests"] == 1
+    asked = candles.calls[-1]
+    start = datetime.fromtimestamp(asked["startTime"] / 1000, tz=timezone.utc)
+    end = datetime.fromtimestamp(asked["endTime"] / 1000, tz=timezone.utc)
+    assert start.date() == end.date() == day_of(5) and asked["symbol"] == "BNBUSDT"
+
+
+def test_fees_and_deposits_without_a_value_are_needs_too(client, db, user, candles):
+    # A fee charged in BNB on a dollar pair, and an ETH deposit stored without
+    # a USD value: both coins are needed from the day before.
+    exchange_trade(db, user, "BTCUSDT", "BTC", "USDT", "BUY", "1", "100", days_ago(5),
+                   commission=Decimal("0.01"), commission_asset="BNB")
+    exchange_transfer(db, user, "ETH", "deposit", "2", days_ago(3))
+    exchange_transfer(db, user, "SOL", "deposit", "2", days_ago(3), usd_value=Decimal("40"))  # already valued
+    exchange_transfer(db, user, "ADA", "deposit", "2", days_ago(3), status="pending")        # does not count yet
+
+    assert daily_closes.user_needs(db, user.id) == {"BNB": day_of(6), "ETH": day_of(4)}
+    # Rows about to be imported count before they are stored.
+    extra = daily_closes.trade_row_needs([
+        {"quote_symbol": "BTC", "commission": Decimal("0.1"), "commission_asset": "DOT", "executed_at": days_ago(20)},
+        {"quote_symbol": "USDT", "commission": Decimal("0"), "commission_asset": "BNB", "executed_at": days_ago(30)},
+    ])
+    assert daily_closes.user_needs(db, user.id, extra) == {
+        "BNB": day_of(6), "ETH": day_of(4), "BTC": day_of(21), "DOT": day_of(21),
+    }
+
+
+def test_days_binance_has_nothing_for_are_reported_and_not_asked_for_again(client, db, user, candles):
+    # Needed from eleven days back; the pair only has candles for the last six.
+    exchange_trade(db, user, "ETHBNB", "ETH", "BNB", "BUY", "1", "0.5", days_ago(10))
+    candles.add("BNBUSDT", day_of(6), ["300"] * 6)
+    gap = {
+        "asset": "BNB", "from": day_of(11).isoformat(), "to": day_of(7).isoformat(), "days": 5,
+        "reason": "no_data_on_binance",
+    }
+
+    first = daily_closes.ensure_user_closes(user.id)
+    assert first["status"] == "partial" and first["stored_days"] == 6 and first["unavailable"] == [gap]
+
+    second = daily_closes.ensure_user_closes(user.id)
+    assert second["requests"] == 0 and second["unavailable"] == [gap]   # still missing, not asked again
+
+    forced = daily_closes.ensure_user_closes(user.id, force=True)
+    assert forced["requests"] == 1 and forced["stored_days"] == 0
+
+
+def test_a_coin_binance_never_listed_is_reported(client, db, user, candles):
+    exchange_trade(db, user, "ETHZZZ", "ETH", "ZZZ", "BUY", "1", "0.5", days_ago(3))
+
+    report = daily_closes.ensure_user_closes(user.id)
+
+    assert report["status"] == "partial" and report["stored_days"] == 0
+    assert report["unavailable"] == [{
+        "asset": "ZZZ", "from": day_of(4).isoformat(), "to": day_of(1).isoformat(), "days": 4,
+        "reason": "not_listed_on_binance",
+    }]
+    assert [call["symbol"] for call in candles.calls] == ["ZZZUSDT", "ZZZBUSD", "ZZZUSDC"]
+
+
+def test_a_long_history_is_read_a_thousand_days_at_a_time(client, db, user, candles):
+    exchange_trade(db, user, "ETHBNB", "ETH", "BNB", "BUY", "1", "0.5", days_ago(1500))
+    candles.add("BNBUSDT", day_of(1501), ["300"] * 1501)
+
+    report = daily_closes.ensure_user_closes(user.id)
+
+    assert report["status"] == "complete" and report["stored_days"] == 1501 and report["requests"] == 2
+    assert len(closes(db, "BNB")) == 1501
+
+
+def test_the_request_cap_leaves_the_rest_for_the_next_run(client, db, user, candles, monkeypatch):
+    monkeypatch.setattr(daily_closes, "MAX_CALLS", 1)
+    exchange_trade(db, user, "ETHBNB", "ETH", "BNB", "BUY", "1", "0.5", days_ago(1500))
+    candles.add("BNBUSDT", day_of(1501), ["300"] * 1501)
+
+    first = daily_closes.ensure_user_closes(user.id)
+    assert first["status"] == "partial" and first["stored_days"] == 1000
+    assert first["unavailable"] == [{
+        "asset": "BNB", "from": day_of(501).isoformat(), "to": day_of(1).isoformat(), "days": 501,
+        "reason": "call_limit_reached",
+    }]
+
+    second = daily_closes.ensure_user_closes(user.id)   # not held back by a cooldown
+    assert second["status"] == "complete" and second["stored_days"] == 501
+
+
+def test_the_scheduler_budget_is_charged_for_candle_requests():
+    acquired = []
+
+    class Budget:
+        def acquire(self, weight, job):
+            acquired.append((weight, job))
+
+    MeteredClient(object(), Budget(), "the-job").charge_weight(2)
+
+    assert acquired == [(2, "the-job")]
+
+
+# ── Failure never fails the write ───────────────────────────────────────────
+
+def test_binance_failing_does_not_fail_the_write_and_the_retry_prices_it(client, db, user, candles):
+    candles.fail(ConnectionError("no route to host"))
+
+    sale = old_bnb_round_trip(client, user)   # both writes answer 201
+
+    assert realized_of(db, sale) is None and closes(db, "BNB") == {}
+    requests_made = len(candles.calls)
+    assert requests_made == 1   # the second write found the asset on its failure cooldown
+    report = daily_closes.ensure_user_closes(user.id)
+    assert report["status"] == "partial" and report["requests"] == 0
+    assert {(item["asset"], item["reason"]) for item in report["unavailable"]} == {("BNB", "binance_unavailable")}
+
+    # Binance is back. The retry route asks again at once and values the history.
+    candles.recover()
+    candles.add("BNBUSDT", day_of(400), ["200"])
+    candles.add("BNBUSDT", day_of(390), ["300"])
+    before = user_version(user.id)
+
+    body = refresh(client, user)
+
+    assert body["recomputed"] is True and body["historic_prices"]["stored_days"] == 2
+    assert realized_of(db, sale) == Decimal("800")           # 6 x 300 - 5 x 200
+    assert_money(trade_based(client, user)["realized_pnl"], "800")
+    assert user_version(user.id) != before                   # cached results were dropped
+
+
+def test_no_market_data_client_at_all_is_reported_not_raised(client, db, user, monkeypatch):
+    def unreachable(testnet):
+        raise binance_client.BinanceUnavailableError("Could not reach Binance. Try again shortly.")
+
+    monkeypatch.setattr(binance_client, "_public_client_blocking", unreachable)
+
+    sale = old_bnb_round_trip(client, user)
+
+    assert realized_of(db, sale) is None
+    report = daily_closes.ensure_user_closes(user.id)
+    assert report["status"] == "partial"
+    assert {item["reason"] for item in report["unavailable"]} == {"binance_unavailable"}
+
+
+def test_a_rate_limit_stops_the_run(client, db, user, candles):
+    exchange_trade(db, user, "ETHBNB", "ETH", "BNB", "BUY", "1", "0.5", days_ago(3))
+    exchange_trade(db, user, "ETHBTC", "ETH", "BTC", "BUY", "1", "0.05", days_ago(3))
+    candles.add("BNBUSDT", day_of(4), ["300"] * 4)
+    candles.add("BTCUSDT", day_of(4), ["50000"] * 4)
+    candles.fail(binance_error(-1003, "Too many requests", status=429))
+
+    report = daily_closes.ensure_user_closes(user.id)
+
+    assert len(candles.calls) == 1   # the first refusal ends it
+    assert {(item["asset"], item["reason"]) for item in report["unavailable"]} == {
+        ("BNB", "rate_limited"), ("BTC", "rate_limited"),
+    }
+
+
+def test_the_fetch_can_be_switched_off(client, db, user, candles, monkeypatch):
+    monkeypatch.setattr(daily_closes, "FETCH_ENABLED", False)
+    exchange_trade(db, user, "ETHBNB", "ETH", "BNB", "BUY", "1", "0.5", days_ago(3))
+    candles.add("BNBUSDT", day_of(4), ["300"] * 4)
+
+    report = daily_closes.ensure_user_closes(user.id)
+
+    assert report["status"] == "disabled" and candles.calls == []
+    assert {item["reason"] for item in report["unavailable"]} == {"fetch_disabled"}
+
+
+# ── Deposits ────────────────────────────────────────────────────────────────
+
+def test_a_deposit_without_a_usd_value_is_priced_from_the_close(client, db, user, candles):
+    # ETH closed at 1000 on the day 2 ETH arrived: cost 2000, 1000 each.
+    #   sell 1 ETH for 1500 USDT ten days later -> 1500 - 1000 = +500
+    candles.add("ETHUSDT", day_of(400), ["1000"])
+
+    deposit = post_transfer(client, user, "ETH", "deposit", "2", at(day_of(400), 15))
+    sale = post_trade(client, user, "ETHUSDT", "SELL", "1", "1500", at(day_of(390), 15))["trade"]["id"]
+
+    assert deposit["usd_value"] is None   # nothing was known when it was written
+    assert realized_of(db, sale) == Decimal("500")
+    replayed = trade_based(client, user)
+    assert_money(replayed["realized_pnl"], "500")
+    assert replayed["deposits_without_usd_value"] == 0
+
+
+def test_a_binance_deposit_gets_its_usd_value_from_the_close_at_import(client, db, user, exchange, candles):
+    arrived = at(day_of(60), 15)
+    wallet = FakeBinance()
+    wallet.add_deposit("d1", "ETH", "2", arrived)
+    exchange.connect(user, wallet, auto_sync=False)
+    candles.add("ETHUSDT", day_of(60), ["1000"])
+
+    response = client.post("/api/transfers/import", params={"days_back": 80}, headers=user.headers)
+
+    assert response.status_code == 200, response.text
+    body = response.json()
+    assert body["imported"] == 1 and body["historic_prices"]["stored_days"] == 1
+    db.expire_all()
+    assert db.query(Transfer.usd_value).filter(Transfer.user_id == user.id).scalar() == Decimal("2000")
+
+
+# ── The Binance trade import ────────────────────────────────────────────────
+
+def test_a_binance_import_fetches_the_closes_before_it_records_the_pnl(client, db, user, exchange, candles):
+    # BTC closed at 20000 on the day of the buy and 30000 on the day of the sale.
+    #   buy  1 ETH for 0.05 BTC -> cost     0.05 x 20000 = 1000
+    #   sell 1 ETH for 0.06 BTC -> proceeds 0.06 x 30000 = 1800 -> realized +800
+    account = FakeBinance(balances={"ETH": "0"})
+    account.add_trade("ETHBTC", "BUY", "1", "0.05", at(day_of(100), 15))
+    account.add_trade("ETHBTC", "SELL", "1", "0.06", at(day_of(90), 15))
+    exchange.connect(user, account, auto_sync=False)
+    candles.add("BTCUSDT", day_of(100), ["20000"])
+    candles.add("BTCUSDT", day_of(90), ["30000"])
+
+    response = client.post("/api/trades/import", params={"symbol": "ETHBTC", "days_back": 120}, headers=user.headers)
+
+    assert response.status_code == 200, response.text
+    body = response.json()
+    assert body["import_results"]["imported_new"] == 2
+    assert body["historic_prices"]["status"] == "partial"          # the other days have no candle
+    assert body["historic_prices"]["stored_days"] == 2
+    db.expire_all()
+    sale = db.query(Trade).filter(Trade.user_id == user.id, Trade.side == "SELL").one()
+    assert sale.realized_pnl_usd == Decimal("800")
+    assert_money(trade_based(client, user)["realized_pnl"], "800")
+
+
+def test_an_import_with_nothing_new_still_applies_prices_that_arrived(client, db, user, exchange, candles):
+    account = FakeBinance(balances={"ETH": "0"})
+    account.add_trade("ETHBTC", "BUY", "1", "0.05", at(day_of(100), 15))
+    account.add_trade("ETHBTC", "SELL", "1", "0.06", at(day_of(90), 15))
+    exchange.connect(user, account, auto_sync=False)
+    params = {"symbol": "ETHBTC", "days_back": 120}
+
+    first = client.post("/api/trades/import", params=params, headers=user.headers)
+    assert first.status_code == 200 and first.json()["historic_prices"]["stored_days"] == 0
+    db.expire_all()
+    sale = db.query(Trade).filter(Trade.user_id == user.id, Trade.side == "SELL").one()
+    assert sale.realized_pnl_usd is None   # BTC had no price on those days
+
+    candles.add("BTCUSDT", day_of(100), ["20000"])
+    candles.add("BTCUSDT", day_of(90), ["30000"])
+    refresh(client, user)   # asks again (the empty days were only just checked)
+
+    assert realized_of(db, sale.id) == Decimal("800")
+
+
+# ── The retry route, and other accounts ─────────────────────────────────────
+
+def test_the_refresh_route_is_for_signed_in_owners_only(client, db, user):
+    assert_error(client.post(REFRESH_URL), 401)
+    guest = client.post("/api/auth/guest")
+    if guest.status_code == 200:   # only when the demo account exists
+        headers = {"Authorization": f"Bearer {guest.json()['access_token']}"}
+        assert client.post(REFRESH_URL, headers=headers).status_code == 403
+
+    body = refresh(client, user)   # nothing to price: still fine
+    assert body == {
+        "success": True, "recomputed": True,
+        "historic_prices": {
+            "status": "complete", "stored_days": 0, "requests": 0, "assets": [],
+            "unavailable": [], "unavailable_truncated": False,
+        },
+    }
+
+
+def test_the_refresh_route_is_rate_limited_per_user(client, db, user, other_user):
+    for _ in range(4):
+        assert client.post(REFRESH_URL, headers=user.headers).status_code == 200
+
+    assert_error(client.post(REFRESH_URL, headers=user.headers), 429, "RATE_LIMITED")
+    assert client.post(REFRESH_URL, headers=other_user.headers).status_code == 200
+
+
+def test_one_accounts_refresh_asks_only_for_its_own_needs_and_reprices_only_itself(
+        client, db, user, other_user, candles):
+    exchange_trade(db, user, "ETHBNB", "ETH", "BNB", "BUY", "10", "0.5", at(day_of(400), 15))
+    my_sale = exchange_trade(db, user, "ETHBNB", "ETH", "BNB", "SELL", "10", "0.6", at(day_of(390), 15))
+    exchange_trade(db, other_user, "SOLBTC", "SOL", "BTC", "BUY", "1", "0.05", at(day_of(400), 15))
+    exchange_trade(db, other_user, "ETHBNB", "ETH", "BNB", "BUY", "10", "0.5", at(day_of(400), 15))
+    their_sale = exchange_trade(db, other_user, "ETHBNB", "ETH", "BNB", "SELL", "10", "0.6", at(day_of(390), 15))
+    candles.add("BNBUSDT", day_of(400), ["200"])
+    candles.add("BNBUSDT", day_of(390), ["300"])
+    candles.add("BTCUSDT", day_of(400), ["20000"])
+    their_version = user_version(other_user.id)
+
+    refresh(client, user)
+
+    assert {call["symbol"] for call in candles.calls} == {"BNBUSDT"}   # BTC is the other account's need
+    assert realized_of(db, my_sale.id) == Decimal("800")
+    # The other account's stored figures and caches are its own: untouched
+    # until it writes, imports or asks for a refresh itself.
+    assert realized_of(db, their_sale.id) is None
+    assert user_version(other_user.id) == their_version
+
+    refresh(client, other_user)
+    assert realized_of(db, their_sale.id) == Decimal("800")
