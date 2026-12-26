@@ -25,8 +25,10 @@ from core.config import settings
 
 logger = logging.getLogger(__name__)
 
-PRICE_TICKS_STREAM = "price_ticks"
-PRICE_WRITER_GROUP = "price_writer_group"
+# Overridable so a test instance can run the whole pipeline on a stream of its
+# own; every producer and consumer must be given the same value.
+PRICE_TICKS_STREAM = os.getenv("PRICE_TICKS_STREAM", "").strip() or "price_ticks"
+PRICE_WRITER_GROUP = os.getenv("PRICE_WRITER_GROUP", "").strip() or "price_writer_group"
 
 # Approximate cap on the stream length (XADD MAXLEN ~). One 24hrTicker message
 # arrives per watched symbol per second, so 200k entries is roughly five hours
@@ -130,7 +132,8 @@ class RedisStreamsClient:
         stream: str = PRICE_TICKS_STREAM,
         group: str = PRICE_WRITER_GROUP,
     ) -> list[tuple[str, dict]]:
-        """Consumer side: read up to `count` new ticks, blocking up to block_ms."""
+        """Consumer side: read up to `count` new ticks, blocking up to block_ms.
+        `block_ms=None` does not block at all (0 would block forever)."""
         client = await self.get_client()
         response = await client.xreadgroup(group, consumer_name, {stream: ">"}, count=count, block=block_ms)
         entries = []
@@ -157,7 +160,7 @@ class RedisStreamsClient:
     ) -> tuple[list[tuple[str, dict]], str]:
         """Fan-out side: plain XREAD of everything after `last_id`, with no
         consumer group, so every caller sees every entry. Returns the entries
-        and the id to pass to the next call."""
+        and the id to pass to the next call. `block_ms=None` does not block."""
         client = await self.get_client()
         response = await client.xread({stream: last_id}, count=count, block=block_ms)
         entries = []

@@ -33,8 +33,14 @@ logger = logging.getLogger(__name__)
 
 MAX_SUBSCRIPTIONS_PER_CONNECTION = 100
 MAX_CLIENT_MESSAGE_CHARS = 16_384
-# A client that stops reading must not stall the fan-out to everyone else.
+# A client that stops reading must not stall the fan-out to everyone else:
+# each connection is written to by its own task, and one whose send blocks for
+# this long is dropped.
 SEND_TIMEOUT_SECONDS = 5
+# Entries taken from the stream per read, and the most that are drained into
+# one fan-out pass when a backlog has built up.
+LISTENER_READ_COUNT = 500
+LISTENER_MAX_BATCH = 5000
 _PAIR_SYMBOL_RE = re.compile(r"[A-Z0-9]{2,24}")
 
 
@@ -84,6 +90,21 @@ def _authenticate_stream_user(token: str) -> tuple:
         db.close()
 
 
+class _Outbox:
+    """What one connection still has to be sent: the latest update per symbol.
+
+    A newer price for a symbol replaces the one still waiting, so a slow
+    client is sent current prices rather than a growing queue of old ones, and
+    the memory held per connection is bounded by its subscription count.
+    """
+    __slots__ = ("pending", "wakeup", "task")
+
+    def __init__(self):
+        self.pending: Dict[str, str] = {}
+        self.wakeup = asyncio.Event()
+        self.task: Optional[asyncio.Task] = None
+
+
 class RealTimePriceManager:
     """Manage real-time price updates and WebSocket connections for this worker.
 
@@ -96,6 +117,10 @@ class RealTimePriceManager:
         self.active_connections: Dict[str, WebSocket] = {}
         self.connection_users: Dict[str, int] = {}
         self.connection_subscriptions: Dict[str, Set[str]] = {}
+        # symbol -> ids of the connections subscribed to it, so a tick goes
+        # straight to its subscribers instead of scanning every connection.
+        self.symbol_connections: Dict[str, Set[str]] = {}
+        self.outboxes: Dict[str, _Outbox] = {}
         self.price_cache: Dict[str, Dict] = {}
         self.redis_listener_task: Optional[asyncio.Task] = None
 
@@ -106,13 +131,23 @@ class RealTimePriceManager:
         self.active_connections[connection_id] = websocket
         self.connection_users[connection_id] = user_id
         self.connection_subscriptions[connection_id] = set()
+        outbox = self.outboxes[connection_id] = _Outbox()
+        outbox.task = asyncio.create_task(self._sender_loop(connection_id, websocket, outbox))
 
         logger.info(f"✅ User {user_id} connected for real-time prices")
         return connection_id
 
     async def disconnect_user(self, connection_id: str) -> None:
         """Forget one connection. Safe to call more than once."""
-        self.connection_subscriptions.pop(connection_id, None)
+        for symbol in self.connection_subscriptions.pop(connection_id, ()):
+            subscribers = self.symbol_connections.get(symbol)
+            if subscribers is not None:
+                subscribers.discard(connection_id)
+                if not subscribers:
+                    del self.symbol_connections[symbol]
+        outbox = self.outboxes.pop(connection_id, None)
+        if outbox is not None and outbox.task is not None and outbox.task is not asyncio.current_task():
+            outbox.task.cancel()
         user_id = self.connection_users.pop(connection_id, None)
         if self.active_connections.pop(connection_id, None) is not None:
             logger.info(f"❌ User {user_id} disconnected from real-time prices")
@@ -133,6 +168,7 @@ class RealTimePriceManager:
                 if len(subscriptions) >= MAX_SUBSCRIPTIONS_PER_CONNECTION:
                     continue
                 subscriptions.add(symbol)
+                self.symbol_connections.setdefault(symbol, set()).add(connection_id)
             accepted.append(symbol)
         return accepted
 
@@ -173,7 +209,21 @@ class RealTimePriceManager:
             try:
                 if last_id is None:
                     last_id = await redis_streams.latest_id()
-                entries, last_id = await redis_streams.read_new(last_id, count=100, block_ms=2000)
+                entries, last_id = await redis_streams.read_new(
+                    last_id, count=LISTENER_READ_COUNT, block_ms=2000
+                )
+                # A full read means more is waiting: take it now, so a backlog
+                # is fanned out as one pass of latest prices.
+                fetched = len(entries)
+                while fetched >= LISTENER_READ_COUNT and len(entries) < LISTENER_MAX_BATCH:
+                    more, last_id = await redis_streams.read_new(
+                        last_id, count=LISTENER_READ_COUNT, block_ms=None
+                    )
+                    fetched = len(more)
+                    entries.extend(more)
+
+                # Latest price per symbol in this pass, in order of arrival.
+                latest: Dict[str, Dict] = {}
                 for _message_id, payload in entries:
                     try:
                         symbol = payload["symbol"]
@@ -183,45 +233,83 @@ class RealTimePriceManager:
                     if not symbol or not isinstance(symbol, str):
                         continue
 
-                    price_data = {
+                    latest.pop(symbol, None)
+                    latest[symbol] = {
                         "symbol": symbol,
                         "price": price,
                         "timestamp": payload.get("timestamp") or datetime.utcnow().isoformat(),
                     }
+
+                for symbol, price_data in latest.items():
                     self.price_cache[symbol] = price_data
-                    await self._broadcast_price_update(symbol, price_data)
+                    self._queue_price_update(symbol, price_data)
             except asyncio.CancelledError:
                 raise
             except Exception as e:
                 logger.error(f"❌ Redis tick listener error: {e}")
                 await asyncio.sleep(2)
 
-    async def _broadcast_price_update(self, symbol: str, price_data: Dict):
-        """Broadcast price update to this worker's subscribed connections"""
+    def _queue_price_update(self, symbol: str, price_data: Dict) -> None:
+        """Hand one price update to every connection subscribed to the symbol.
+
+        Never waits on a client: the update is left in each connection's
+        outbox and that connection's own task writes it to the socket.
+        """
+        subscribers = self.symbol_connections.get(symbol)
+        if not subscribers:
+            return
         text = json.dumps({
             "type": "price_update",
             "data": price_data
         })
-
-        # Snapshot: sockets connect and disconnect while the sends below await.
-        for connection_id, websocket in list(self.active_connections.items()):
-            if symbol not in self.connection_subscriptions.get(connection_id, ()):
+        for connection_id in subscribers:
+            outbox = self.outboxes.get(connection_id)
+            if outbox is None:
                 continue
+            outbox.pending.pop(symbol, None)  # re-queued at the end: newest last
+            outbox.pending[symbol] = text
+            outbox.wakeup.set()
+
+    async def _broadcast_price_update(self, symbol: str, price_data: Dict):
+        """Broadcast price update to this worker's subscribed connections"""
+        self._queue_price_update(symbol, price_data)
+
+    async def _sender_loop(self, connection_id: str, websocket: WebSocket, outbox: _Outbox) -> None:
+        """Write one connection's queued updates to its socket.
+
+        All connections are served concurrently, each by its own copy of this
+        task, so a client that has stopped reading only ever blocks itself. A
+        send that does not complete within SEND_TIMEOUT_SECONDS (or fails)
+        drops the connection.
+        """
+        try:
+            while True:
+                await outbox.wakeup.wait()
+                outbox.wakeup.clear()
+                while outbox.pending:
+                    batch, outbox.pending = outbox.pending, {}
+                    for text in batch.values():
+                        await asyncio.wait_for(websocket.send_text(text), timeout=SEND_TIMEOUT_SECONDS)
+        except asyncio.CancelledError:
+            raise
+        except Exception as e:
+            logger.warning(f"⚠️ Dropping price-stream connection {connection_id}: send failed ({e!r})")
+            await self.disconnect_user(connection_id)
             try:
-                await asyncio.wait_for(websocket.send_text(text), timeout=SEND_TIMEOUT_SECONDS)
-            except asyncio.CancelledError:
-                raise
-            except Exception as e:
-                logger.warning(f"⚠️ Dropping price-stream connection {connection_id}: send failed ({e!r})")
-                await self.disconnect_user(connection_id)
-                try:
-                    await websocket.close(code=1011)
-                except Exception:
-                    pass  # already closed
+                await websocket.close(code=1011)
+            except Exception:
+                pass  # already closed
+
+    def current_prices(self, symbols: List[str], db: Session) -> Dict[str, Dict]:
+        """Blocking form of `get_current_prices` (it queries the database)."""
+        return self._current_prices(symbols, db)
 
     async def get_current_prices(self, symbols: List[str], db: Session) -> Dict[str, Dict]:
         """Get current prices for symbols — from the in-memory tick cache first,
         falling back to the DB's CurrentPrice (kept live by the stream writer)."""
+        return self._current_prices(symbols, db)
+
+    def _current_prices(self, symbols: List[str], db: Session) -> Dict[str, Dict]:
         result = {}
         base_symbols = {s: s[:-4] if s.endswith("USDT") else s for s in symbols}
         missing = []
@@ -334,7 +422,7 @@ async def websocket_price_stream(
             await price_manager.disconnect_user(connection_id)
 
 @router.get("/prices/current", response_model=Dict[str, Any])
-async def get_current_prices(
+def get_current_prices(
     symbols: str = None,
     current_user: User = Depends(get_current_active_user),
     db: Session = Depends(get_db)
@@ -347,7 +435,7 @@ async def get_current_prices(
             symbol_list = normalize_symbols(symbols.split(','))[:MAX_SUBSCRIPTIONS_PER_CONNECTION]
         else:
             # Get from user's portfolio
-            symbol_list = await price_manager.get_portfolio_symbols(current_user.id, db)
+            symbol_list = _query_portfolio_symbols(current_user.id, db)
 
         if not symbol_list:
             return {
@@ -356,7 +444,7 @@ async def get_current_prices(
                 "prices": {}
             }
 
-        prices = await price_manager.get_current_prices(symbol_list, db)
+        prices = price_manager.current_prices(symbol_list, db)
 
         return {
             "success": True,
@@ -398,7 +486,7 @@ async def start_portfolio_price_watch(
     """
     try:
         # Get user's portfolio symbols
-        portfolio_symbols = await price_manager.get_portfolio_symbols(current_user.id, db)
+        portfolio_symbols = await run_in_threadpool(_query_portfolio_symbols, current_user.id, db)
 
         if not portfolio_symbols:
             return {
