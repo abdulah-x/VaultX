@@ -19,6 +19,39 @@ A socket is not a one-off check at connect time:
   revocation (logout, logout-all, an ended session, password change,
   deactivated account) every WS_RECHECK_SECONDS, in one batch per worker;
 * what a client may send is bounded in size, subscriptions and rate.
+
+Client messages (JSON objects, text frames) once the socket is authenticated,
+and what each is answered with:
+
+* `{"type": "subscribe", "symbols": ["BTCUSDT", ...]}` ADDS the symbols to
+  this socket's set (it does not replace the set), up to
+  MAX_SUBSCRIPTIONS_PER_CONNECTION ->
+  `{"type": "subscription_confirmed", "symbols": [...]}`: the requested
+  symbols the socket is subscribed to as a result.
+* `{"type": "unsubscribe", "symbols": ["BTCUSDT", ...]}` removes the symbols
+  from this socket's set ->
+  `{"type": "unsubscription_confirmed", "symbols": [...]}`: the requested
+  symbols the socket is not subscribed to as a result (one it never had is
+  confirmed too, it is not an error). No `price_update` for a confirmed
+  symbol follows the confirmation.
+* `{"type": "ping"}` -> `{"type": "pong"}`.
+* `{"type": "auth", ...}` again -> an `error` message; the socket keeps its user.
+* Anything that is not a JSON object -> `{"type": "error", "message":
+  "Invalid message"}`. An object of an unknown type is ignored.
+
+Symbols are trimmed and upper-cased; malformed ones, and a `symbols` that is
+not a list, are left out without an error (the same rule for both messages).
+Every message, whatever its type, counts against the message rate.
+
+The portfolio's symbols are subscribed for the socket when it connects. They
+are ordinary subscriptions from then on: they count against the cap and
+`unsubscribe` drops them like any other, for this socket only. They come back
+when the client subscribes again, reconnects, or calls
+`POST /api/prices/portfolio-watch` (which re-adds the portfolio to every
+socket the user has open on the worker that answers).
+
+Subscriptions belong to one socket: nothing a socket sends changes what
+another socket of the same user receives.
 """
 from fastapi import APIRouter, Depends, HTTPException, WebSocket, WebSocketDisconnect
 from fastapi.concurrency import run_in_threadpool
@@ -506,6 +539,37 @@ class RealTimePriceManager:
             accepted.append(symbol)
         return accepted
 
+    def unsubscribe(self, connection_id: str, symbols: Any) -> List[str]:
+        """Remove symbols from one connection. `symbols` may be raw client
+        input, normalised exactly as `subscribe` does; anything malformed is
+        ignored.
+
+        The counterpart of `subscribe`, which adds to the connection's set
+        (neither replaces it). Symbols the portfolio put there at connect time
+        are removed like any other: nothing marks them as special.
+
+        Returns the well-formed symbols the connection is not subscribed to as
+        a result of this call (ones it was not subscribed to included). A
+        price still waiting to be sent for a removed symbol is discarded.
+        """
+        subscriptions = self.connection_subscriptions.get(connection_id)
+        if subscriptions is None:
+            return []
+        outbox = self.outboxes.get(connection_id)
+        removed = normalize_symbols(symbols)
+        for symbol in removed:
+            if symbol not in subscriptions:
+                continue
+            subscriptions.discard(symbol)
+            subscribers = self.symbol_connections.get(symbol)
+            if subscribers is not None:
+                subscribers.discard(connection_id)
+                if not subscribers:
+                    del self.symbol_connections[symbol]
+            if outbox is not None:
+                outbox.pending.pop(symbol, None)
+        return removed
+
     def subscribe_user(self, user_id: int, symbols: Iterable[str]) -> int:
         """Add symbols to every connection this user has on this worker."""
         symbols = list(symbols)
@@ -690,7 +754,11 @@ class RealTimePriceManager:
                 outbox.wakeup.clear()
                 while outbox.pending:
                     batch, outbox.pending = outbox.pending, {}
-                    for text in batch.values():
+                    for symbol, text in batch.items():
+                        # Unsubscribed while this batch was being written:
+                        # nothing for it may follow the confirmation.
+                        if symbol not in self.connection_subscriptions.get(connection_id, ()):
+                            continue
                         await asyncio.wait_for(websocket.send_text(text), timeout=SEND_TIMEOUT_SECONDS)
         except asyncio.CancelledError:
             raise
@@ -821,6 +889,10 @@ async def websocket_price_stream(websocket: WebSocket):
     The socket is closed with code 1008 when a connection cap is exceeded,
     when the token expires or is revoked, and when the client sends messages
     too fast.
+
+    Once authenticated the client may send `subscribe` (adds symbols to the
+    socket's set), `unsubscribe` (removes symbols from it, portfolio symbols
+    included) and `ping`; the module docstring has the messages and replies.
     """
     connection_id = uuid.uuid4().hex
     client_ip = get_client_ip(websocket)
@@ -930,6 +1002,13 @@ async def websocket_price_stream(websocket: WebSocket):
                     "symbols": symbols
                 }))
 
+            elif message_type == "unsubscribe":
+                symbols = price_manager.unsubscribe(connection_id, payload.get("symbols"))
+                await websocket.send_text(json.dumps({
+                    "type": "unsubscription_confirmed",
+                    "symbols": symbols
+                }))
+
             elif message_type == "ping":
                 await websocket.send_text(json.dumps({"type": "pong"}))
 
@@ -997,7 +1076,10 @@ async def get_stream_status(
     worker answers: the price-ingest process has reported in recently and the
     newest tick on the stream is fresh. The connection counts next to it are
     this worker's own (a socket lives on the worker that accepted it);
-    `total_connections` is the count over all workers.
+    `total_connections` is the count over all workers. `user_subscriptions`
+    is the number of distinct symbols the caller's sockets on this worker are
+    subscribed to right now: it goes down when a socket unsubscribes from a
+    symbol no other socket of the caller still has.
     """
     listener_running = price_manager.redis_listener_task is not None and not price_manager.redis_listener_task.done()
     pipeline = None

@@ -193,6 +193,17 @@ def subscribe(ws, *symbols) -> list:
     return reply["symbols"]
 
 
+def unsubscribe(ws, *symbols) -> list:
+    ws.send_json({"type": "unsubscribe", "symbols": list(symbols)})
+    reply = receive(ws)
+    assert reply["type"] == "unsubscription_confirmed", reply
+    return reply["symbols"]
+
+
+def subscriptions_of(ws) -> set:
+    return set(price_manager.connection_subscriptions[ws.connection_id])
+
+
 def ping(ws) -> dict:
     ws.send_json({"type": "ping"})
     return receive(ws)
@@ -799,6 +810,126 @@ def test_a_socket_holds_at_most_a_hundred_subscriptions(client, db, user):
         assert subscribe(ws, "BTCUSDT", "COIN000USDT", "COIN119USDT") == ["BTCUSDT", "COIN000USDT"]
 
 
+def test_unsubscribe_drops_some_symbols_and_then_all_of_them(client, user):
+    with price_stream(client, token_of(user)) as ws:
+        subscribe(ws, "BTCUSDT", "ETHUSDT", "SOLUSDT")
+
+        assert unsubscribe(ws, "ETHUSDT") == ["ETHUSDT"]
+
+        assert subscriptions_of(ws) == {"BTCUSDT", "SOLUSDT"}
+        assert set(price_manager.symbol_connections) == {"BTCUSDT", "SOLUSDT"}
+
+        assert unsubscribe(ws, "SOLUSDT", "BTCUSDT") == ["SOLUSDT", "BTCUSDT"]
+
+        assert subscriptions_of(ws) == set()
+        assert price_manager.symbol_connections == {}  # no empty entry is left behind per symbol
+        assert ping(ws) == {"type": "pong"}  # the socket itself stays open
+        # Subscribing adds to the set (it never replaced it), so what was dropped can be taken again.
+        assert subscribe(ws, "BTCUSDT") == ["BTCUSDT"] and subscribe(ws, "ETHUSDT") == ["ETHUSDT"]
+        assert subscriptions_of(ws) == {"BTCUSDT", "ETHUSDT"}
+
+
+def test_unsubscribe_normalises_symbols_as_subscribe_does_and_drops_the_rest(client, user):
+    with price_stream(client, token_of(user)) as ws:
+        subscribe(ws, "BTCUSDT", "ETHUSDT", "1INCHUSDT", "SOLUSDT")
+
+        confirmed = unsubscribe(
+            ws, " btcusdt ", "ETHUSDT", "ETHUSDT", "bad-symbol!", "BTC/USDT", "X", "A" * 25, "", 42, None,
+            ["SOLUSDT"], {"symbol": "SOLUSDT"}, "1inchusdt",
+        )
+
+        # Trimmed, upper-cased, once each; the malformed ones are left out, not an error.
+        assert confirmed == ["BTCUSDT", "ETHUSDT", "1INCHUSDT"]
+        assert subscriptions_of(ws) == {"SOLUSDT"}  # naming it inside a list or an object did not drop it
+
+
+def test_unsubscribing_from_something_not_subscribed_is_not_an_error(client, user):
+    with price_stream(client, token_of(user)) as ws:
+        subscribe(ws, "BTCUSDT")
+
+        # Confirmed all the same: the socket is not subscribed to them, which is what was asked for.
+        assert unsubscribe(ws, "DOGEUSDT", "BTCUSDT", "ETHUSDT") == ["DOGEUSDT", "BTCUSDT", "ETHUSDT"]
+        assert unsubscribe(ws, "BTCUSDT") == ["BTCUSDT"]  # twice
+
+        assert subscriptions_of(ws) == set() and price_manager.symbol_connections == {}
+
+
+def test_unsubscribe_before_any_subscribe(client, user):
+    with price_stream(client, token_of(user)) as ws:
+        assert ws.hello["subscribed_symbols"] == []
+
+        assert unsubscribe(ws, "BTCUSDT") == ["BTCUSDT"]
+        assert unsubscribe(ws) == []
+
+        assert subscriptions_of(ws) == set() and price_manager.symbol_connections == {}
+        assert subscribe(ws, "BTCUSDT") == ["BTCUSDT"]  # and it did not block a later subscribe
+
+
+@pytest.mark.parametrize("symbols", ["BTCUSDT", {"BTCUSDT": True}, 7, None, True],
+                         ids=["a-string", "an-object", "a-number", "null", "a-boolean"])
+def test_unsubscribe_with_something_that_is_not_a_list_drops_nothing(client, user, symbols):
+    with price_stream(client, token_of(user)) as ws:
+        subscribe(ws, "BTCUSDT")
+
+        ws.send_json({"type": "unsubscribe", "symbols": symbols})
+
+        assert receive(ws) == {"type": "unsubscription_confirmed", "symbols": []}
+        assert subscriptions_of(ws) == {"BTCUSDT"}
+
+
+def test_unsubscribe_without_symbols_drops_nothing(client, user):
+    with price_stream(client, token_of(user)) as ws:
+        subscribe(ws, "BTCUSDT")
+
+        ws.send_json({"type": "unsubscribe"})  # not "everything": there is no wildcard
+
+        assert receive(ws) == {"type": "unsubscription_confirmed", "symbols": []}
+        assert subscriptions_of(ws) == {"BTCUSDT"}
+
+
+def test_unsubscribing_makes_room_under_the_subscription_cap(client, user):
+    with price_stream(client, token_of(user)) as ws:
+        wanted = [f"COIN{n:03d}USDT" for n in range(100)]
+        assert subscribe(ws, *wanted) == wanted
+        assert subscribe(ws, "BTCUSDT") == []  # full
+
+        assert unsubscribe(ws, "COIN000USDT", "COIN001USDT") == ["COIN000USDT", "COIN001USDT"]
+
+        assert subscribe(ws, "BTCUSDT", "ETHUSDT", "SOLUSDT") == ["BTCUSDT", "ETHUSDT"]  # two fit again
+        assert len(subscriptions_of(ws)) == 100
+
+
+def test_unsubscribe_counts_against_the_message_rate(client, redis, user, limits):
+    limits(WS_MESSAGE_BURST=3, WS_MESSAGE_RATE_PER_SECOND=0.1)
+
+    with price_stream(client, token_of(user)) as ws:
+        assert subscribe(ws, "BTCUSDT") == ["BTCUSDT"]
+        assert unsubscribe(ws, "BTCUSDT") == ["BTCUSDT"]
+        assert unsubscribe(ws, "BTCUSDT") == ["BTCUSDT"]  # the burst allowance is used up
+
+        ws.send_json({"type": "unsubscribe", "symbols": ["BTCUSDT"]})
+
+        assert close_frame(ws) == (POLICY, "Message rate exceeded")
+        eventually(lambda: slots(redis, f"conns:user:{user.id}") == 0, "its slot being released")
+        assert price_manager.connections == {}
+
+
+def test_an_oversized_unsubscribe_closes_the_socket_and_is_not_acted_on(client, user):
+    with price_stream(client, token_of(user)) as ws:
+        subscribe(ws, "BTCUSDT")
+        connection_id = ws.connection_id
+        dropped = []
+        unsubscribe_ = price_manager.unsubscribe
+        price_manager.unsubscribe = lambda *args: dropped.append(args) or unsubscribe_(*args)
+        try:
+            ws.send_text(json.dumps({"type": "unsubscribe", "symbols": ["BTCUSDT"], "padding": "x" * 16_384}))
+
+            assert close_frame(ws) == (TOO_BIG, "Message too big")
+        finally:
+            price_manager.unsubscribe = unsubscribe_
+    assert dropped == [] and connection_id not in price_manager.connections
+
+
 def test_subscriptions_end_with_the_socket(client, user):
     with price_stream(client, token_of(user)) as ws:
         subscribe(ws, "BTCUSDT")
@@ -873,6 +1004,99 @@ def test_two_sockets_of_one_user_have_their_own_subscriptions(client, redis, use
         assert receive(second_tab)["data"]["symbol"] == "BTCUSDT"
         assert receive(first_tab)["data"]["symbol"] == "BTCUSDT"  # its first message: ETH never came here
         assert ping(first_tab) == {"type": "pong"}
+
+
+def test_ticks_for_an_unsubscribed_symbol_stop_and_the_others_continue(client, redis, user):
+    with price_stream(client, token_of(user)) as ws:
+        subscribe(ws, "BTCUSDT", "ETHUSDT")
+        wait_until_live(redis)
+        publish(redis, "BTCUSDT", "50000")
+        assert receive(ws)["data"] == {"symbol": "BTCUSDT", "price": 50000.0, "timestamp": "2026-06-01T12:00:00+00:00"}
+
+        assert unsubscribe(ws, "BTCUSDT") == ["BTCUSDT"]
+        publish(redis, "BTCUSDT", "50001")
+        publish(redis, "ETHUSDT", "3000")
+        publish(redis, "BTCUSDT", "50002")
+
+        assert receive(ws)["data"]["symbol"] == "ETHUSDT"  # the next thing to arrive: no BTC before it
+        assert ping(ws) == {"type": "pong"} and silent(ws, 0.2)  # and none after it
+
+        # Subscribed again, the stream for it resumes with what is published from then on.
+        assert subscribe(ws, "BTCUSDT") == ["BTCUSDT"]
+        publish(redis, "BTCUSDT", "50003")
+        assert receive(ws)["data"]["price"] == 50003.0
+
+
+def test_a_price_still_waiting_to_be_sent_is_dropped_by_unsubscribe(client, user):
+    with price_stream(client, token_of(user)) as ws:
+        subscribe(ws, "BTCUSDT", "ETHUSDT")
+
+        async def queue_then_unsubscribe():
+            # On the event loop, with no chance for the sender task to run in between:
+            # both prices are in the outbox when BTC is dropped.
+            for symbol, price in (("BTCUSDT", 50000.0), ("ETHUSDT", 3000.0)):
+                price_manager._queue_price_update(symbol, {"symbol": symbol, "price": price, "timestamp": "t"})
+            return price_manager.unsubscribe(ws.connection_id, ["BTCUSDT"])
+
+        assert client.portal.call(queue_then_unsubscribe) == ["BTCUSDT"]
+
+        assert receive(ws)["data"]["symbol"] == "ETHUSDT"
+        assert ping(ws) == {"type": "pong"}
+
+
+def test_unsubscribing_on_one_socket_leaves_the_users_other_sockets_alone(client, redis, user):
+    token = token_of(user)
+
+    with price_stream(client, token) as first_tab, price_stream(client, token) as second_tab:
+        subscribe(first_tab, "BTCUSDT", "ETHUSDT")
+        subscribe(second_tab, "BTCUSDT", "ETHUSDT")
+        wait_until_live(redis)
+
+        assert unsubscribe(first_tab, "BTCUSDT", "ETHUSDT") == ["BTCUSDT", "ETHUSDT"]
+
+        assert subscriptions_of(first_tab) == set()
+        assert subscriptions_of(second_tab) == {"BTCUSDT", "ETHUSDT"}
+        publish(redis, "BTCUSDT", "50000")
+        publish(redis, "ETHUSDT", "3000")
+        assert receive(second_tab)["data"]["symbol"] == "BTCUSDT"
+        assert receive(second_tab)["data"]["symbol"] == "ETHUSDT"
+        assert ping(first_tab) == {"type": "pong"} and silent(first_tab, 0.2)
+        # What the status endpoint reports for the user follows: still both, through the other tab ...
+        assert client.get(f"{URL}/status", headers=user.headers).json()["status"]["user_subscriptions"] == 2
+        # ... until that one lets go of one as well.
+        assert unsubscribe(second_tab, "ETHUSDT") == ["ETHUSDT"]
+        assert client.get(f"{URL}/status", headers=user.headers).json()["status"]["user_subscriptions"] == 1
+
+
+def test_a_portfolio_symbol_can_be_unsubscribed_and_portfolio_watch_brings_it_back(client, db, redis, user):
+    holding(db, user, "BTC", "1", "50000")
+    holding(db, user, "ETH", "2", "3000")
+    token = token_of(user)
+
+    with price_stream(client, token) as ws, price_stream(client, token) as other_tab:
+        assert ws.hello["subscribed_symbols"] == ["BTCUSDT", "ETHUSDT"]  # streamed without asking
+        wait_until_live(redis)
+
+        # A portfolio symbol is an ordinary subscription once the socket is open.
+        assert unsubscribe(ws, "BTCUSDT") == ["BTCUSDT"]
+
+        assert subscriptions_of(ws) == {"ETHUSDT"} and subscriptions_of(other_tab) == {"BTCUSDT", "ETHUSDT"}
+        publish(redis, "BTCUSDT", "51000")
+        publish(redis, "ETHUSDT", "3100")
+        assert receive(ws)["data"]["symbol"] == "ETHUSDT"  # BTC, published first, did not come
+        assert receive(other_tab)["data"]["symbol"] == "BTCUSDT"
+        assert receive(other_tab)["data"]["symbol"] == "ETHUSDT"
+
+        # Asking for the portfolio again puts it back on every socket of the user.
+        assert client.post("/api/prices/portfolio-watch", headers=user.headers).json()["symbols"] == ["BTCUSDT", "ETHUSDT"]
+        assert subscriptions_of(ws) == {"BTCUSDT", "ETHUSDT"}
+        publish(redis, "BTCUSDT", "52000")
+        assert receive(ws)["data"]["price"] == 52000.0
+        assert receive(other_tab)["data"]["price"] == 52000.0
+
+    # And so does a new socket: the choice was that socket's, not the account's.
+    with price_stream(client, token) as later:
+        assert later.hello["subscribed_symbols"] == ["BTCUSDT", "ETHUSDT"]
 
 
 def test_ticks_from_before_the_reader_started_are_not_replayed_as_live(client, redis, user):
