@@ -6,7 +6,8 @@ Comprehensive error handling for the Crypto Portfolio API
 from fastapi import HTTPException, Request, status
 from fastapi.responses import JSONResponse
 from fastapi.exceptions import RequestValidationError
-from sqlalchemy.exc import SQLAlchemyError, IntegrityError
+from sqlalchemy.exc import SQLAlchemyError, IntegrityError, TimeoutError as PoolTimeoutError
+from starlette.exceptions import HTTPException as StarletteHTTPException
 from binance.exceptions import BinanceAPIException
 from typing import Any, Dict, Optional
 import logging
@@ -80,7 +81,7 @@ class ValidationError(APIError):
     def __init__(self, message: str = "Validation failed", details: Optional[Dict[str, Any]] = None):
         super().__init__(
             message=message,
-            status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+            status_code=422,
             error_code="VALIDATION_ERROR",
             details=details
         )
@@ -144,6 +145,16 @@ class ServiceUnavailableError(APIError):
             headers={"Retry-After": str(max(1, int(retry_after)))} if retry_after else None,
         )
 
+class PayloadTooLargeError(APIError):
+    """The request body is larger than the server accepts"""
+    def __init__(self, limit_bytes: int):
+        super().__init__(
+            message=f"Request body too large. The limit is {int(limit_bytes)} bytes.",
+            status_code=413,
+            error_code="PAYLOAD_TOO_LARGE",
+            details={"max_bytes": int(limit_bytes)},
+        )
+
 class ExternalAPIError(APIError):
     """External API related errors (e.g., Binance)"""
     def __init__(self, message: str = "External API error", details: Optional[Dict[str, Any]] = None):
@@ -153,6 +164,11 @@ class ExternalAPIError(APIError):
             error_code="EXTERNAL_API_ERROR",
             details=details
         )
+
+# Retry-After sent when the database could not take the request (pool or
+# request-slot wait timed out).
+DB_BUSY_RETRY_AFTER_SECONDS = 2
+
 
 def create_error_response(
     error: APIError,
@@ -222,9 +238,21 @@ async def validation_error_handler(request: Request, exc: RequestValidationError
         content=create_error_response(api_error, request_id)
     )
 
-async def http_exception_handler(request: Request, exc: HTTPException) -> JSONResponse:
-    """Handle FastAPI HTTP exceptions"""
+# Codes for HTTP errors raised by the framework itself (no route matched,
+# wrong method) rather than by a handler. An HTTPException raised from
+# application code keeps the generic HTTP_<status> code it always had.
+_FRAMEWORK_ERROR_CODES = {
+    status.HTTP_404_NOT_FOUND: "NOT_FOUND",
+    status.HTTP_405_METHOD_NOT_ALLOWED: "METHOD_NOT_ALLOWED",
+}
+
+
+async def http_exception_handler(request: Request, exc: StarletteHTTPException) -> JSONResponse:
+    """Handle HTTP exceptions: FastAPI's, and Starlette's own (unknown route, 405)"""
     request_id = getattr(request.state, 'request_id', None)
+    error_code = f"HTTP_{exc.status_code}"
+    if not isinstance(exc, HTTPException):
+        error_code = _FRAMEWORK_ERROR_CODES.get(exc.status_code, error_code)
     
     logger.warning(
         f"HTTP Exception: {exc.status_code} - {exc.detail}",
@@ -246,7 +274,7 @@ async def http_exception_handler(request: Request, exc: HTTPException) -> JSONRe
         headers=getattr(exc, "headers", None),
         content={
             "error": {
-                "code": f"HTTP_{exc.status_code}",
+                "code": error_code,
                 "message": detail,
                 "details": {},
                 "status": exc.status_code,
@@ -260,7 +288,15 @@ async def database_error_handler(request: Request, exc: SQLAlchemyError) -> JSON
     """Handle database errors"""
     request_id = getattr(request.state, 'request_id', None)
     
-    if isinstance(exc, IntegrityError):
+    if isinstance(exc, PoolTimeoutError):
+        # Every pooled connection stayed checked out for DB_POOL_TIMEOUT. That
+        # is overload, not a fault in this request: say "try again", the same
+        # way the auth dependency does, instead of a 500.
+        api_error: APIError = ServiceUnavailableError(
+            "Service temporarily unavailable. Please try again shortly.",
+            retry_after=DB_BUSY_RETRY_AFTER_SECONDS,
+        )
+    elif isinstance(exc, IntegrityError):
         api_error = DatabaseError(
             "Data integrity constraint violation",
             {"database_error": "Duplicate or invalid data"}
@@ -286,7 +322,8 @@ async def database_error_handler(request: Request, exc: SQLAlchemyError) -> JSON
     
     return JSONResponse(
         status_code=api_error.status_code,
-        content=create_error_response(api_error, request_id)
+        content=create_error_response(api_error, request_id),
+        headers=api_error.headers
     )
 
 async def binance_error_handler(request: Request, exc: BinanceAPIException) -> JSONResponse:

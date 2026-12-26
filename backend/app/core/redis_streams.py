@@ -11,6 +11,11 @@ DB write rate (backpressure) via a Redis Stream consumer group. The WebSocket
 fan-out (`api/realtime_prices.py`) reads the same stream without a group: a
 group delivers each entry to exactly one member, and every API worker must see
 every tick.
+
+Also here, because they need the same async client: the pipeline's liveness
+heartbeats and `pipeline_status` (what /api/prices/stream/status reports), and
+the WebSocket connection slots that make the per-user / per-IP caps hold
+across API workers.
 """
 import json
 import logging
@@ -20,8 +25,15 @@ import time
 from typing import Optional
 
 import redis.asyncio as aioredis
+from dotenv import load_dotenv
 
 from core.config import settings
+
+# The settings below are plain environment variables. The API process already
+# has backend/.env loaded into its environment (core/redis_client.py does it);
+# the two pipeline processes do not import that module, so it is loaded here
+# too. Variables that are already set (compose `environment:`) win.
+load_dotenv()
 
 logger = logging.getLogger(__name__)
 
@@ -38,9 +50,48 @@ PRICE_TICKS_MAXLEN = int(os.getenv("PRICE_TICKS_MAXLEN", "200000"))
 
 # Liveness keys checked by the compose healthchecks of the two pipeline
 # processes. The TTL is what makes a stalled process turn unhealthy.
-HEARTBEAT_KEY_PREFIX = "vaultx:heartbeat:"
+# The prefix is overridable for the same reason as the stream name: a test
+# instance must not report itself alive under the real pipeline's keys. The
+# compose healthchecks name the default keys literally.
+HEARTBEAT_KEY_PREFIX = os.getenv("PIPELINE_HEARTBEAT_PREFIX", "").strip() or "vaultx:heartbeat:"
 HEARTBEAT_TTL_SECONDS = 120
 HEARTBEAT_MIN_INTERVAL_SECONDS = 10
+PRICE_INGEST_HEARTBEAT = "price-ingest"
+STREAM_WRITER_HEARTBEAT = "stream-writer"
+# A process refreshes its heartbeat at most every HEARTBEAT_MIN_INTERVAL_SECONDS
+# while it makes progress. The key itself lingers for the whole TTL after a
+# crash, so "is it running" is judged by the age of the value instead: three
+# missed refreshes and it is reported as stopped.
+HEARTBEAT_STALE_SECONDS = float(os.getenv("PIPELINE_HEARTBEAT_STALE_SECONDS", "45"))
+# Every watched symbol ticks about once a second; with no tick at all for this
+# long, prices are not flowing whatever the processes say about themselves.
+TICK_FRESH_SECONDS = float(os.getenv("PIPELINE_TICK_FRESH_SECONDS", "60"))
+
+# WebSocket connection slots (api/realtime_prices.py): one sorted set per
+# limited thing (a user, a client IP, everything), holding connection ids
+# scored by the time their slot lapses. See RedisStreamsClient.acquire_slots.
+WS_SLOT_KEY_PREFIX = os.getenv("WS_SLOT_KEY_PREFIX", "").strip() or "vaultx:ws:"
+
+# KEYS: the sets to enter. ARGV: now, slot expiry, member, key ttl, then one
+# limit per key (0 = unlimited). Lapsed members are dropped first, so a worker
+# that died without releasing its connections stops counting once their slots
+# run out. Returns 0 and enters every set, or the 1-based index of the first
+# full set and enters none.
+_ACQUIRE_SLOTS_LUA = """
+local now = tonumber(ARGV[1])
+for i, key in ipairs(KEYS) do
+  redis.call('ZREMRANGEBYSCORE', key, '-inf', now)
+  local limit = tonumber(ARGV[4 + i])
+  if limit > 0 and not redis.call('ZSCORE', key, ARGV[3]) and redis.call('ZCARD', key) >= limit then
+    return i
+  end
+end
+for i, key in ipairs(KEYS) do
+  redis.call('ZADD', key, ARGV[2], ARGV[3])
+  redis.call('EXPIRE', key, ARGV[4])
+end
+return 0
+"""
 
 QUOTE_ASSET = "USDT"
 # USD-pegged assets are valued at par rather than streamed as <SYMBOL>USDT.
@@ -73,8 +124,16 @@ class RedisStreamsClient:
 
     async def get_client(self) -> aioredis.Redis:
         if self._client is None:
-            self._client = aioredis.from_url(settings.redis_url, decode_responses=True)
+            self._client = aioredis.from_url(
+                settings.redis_url, decode_responses=True, socket_connect_timeout=5
+            )
         return self._client
+
+    async def close(self) -> None:
+        """Close the connection pool (clean shutdown of a pipeline process)."""
+        client, self._client = self._client, None
+        if client is not None:
+            await client.aclose()
 
     async def ensure_group(self, stream: str = PRICE_TICKS_STREAM, group: str = PRICE_WRITER_GROUP) -> None:
         """Create the consumer group if it doesn't exist yet (idempotent)."""
@@ -101,6 +160,142 @@ class RedisStreamsClient:
         client = await self.get_client()
         await client.set(f"{HEARTBEAT_KEY_PREFIX}{name}", int(time.time()), ex=HEARTBEAT_TTL_SECONDS)
         self._last_heartbeat[name] = now
+
+    async def clear_heartbeat(self, name: str) -> None:
+        """Remove this process's liveness key on a clean shutdown, so the
+        status endpoint reports it stopped at once instead of after the TTL."""
+        self._last_heartbeat.pop(name, None)
+        client = await self.get_client()
+        await client.delete(f"{HEARTBEAT_KEY_PREFIX}{name}")
+
+    async def pending_count(self, stream: str = PRICE_TICKS_STREAM, group: str = PRICE_WRITER_GROUP) -> int:
+        """Entries delivered to the group and not yet acknowledged."""
+        client = await self.get_client()
+        summary = await client.xpending(stream, group)
+        return int(summary.get("pending") or 0)
+
+    async def pipeline_status(
+        self, stream: str = PRICE_TICKS_STREAM, group: str = PRICE_WRITER_GROUP
+    ) -> dict:
+        """What the pipeline is doing right now, read from Redis in one round trip.
+
+        The same answer from every API worker: the two heartbeats, the stream
+        (length and the age of its newest tick) and the writer's consumer group
+        (pending = delivered but unacknowledged, lag = not yet delivered).
+        Ages use the Redis server clock, so they do not depend on which host
+        asks. Raises if Redis cannot be reached.
+        """
+        client = await self.get_client()
+        pipe = client.pipeline(transaction=False)
+        pipe.time()
+        pipe.get(f"{HEARTBEAT_KEY_PREFIX}{PRICE_INGEST_HEARTBEAT}")
+        pipe.get(f"{HEARTBEAT_KEY_PREFIX}{STREAM_WRITER_HEARTBEAT}")
+        pipe.xlen(stream)
+        pipe.xrevrange(stream, count=1)
+        pipe.xinfo_groups(stream)
+        server_time, ingest_beat, writer_beat, length, newest, groups = await pipe.execute(
+            raise_on_error=False
+        )
+        if isinstance(server_time, Exception):
+            raise server_time
+        now = float(server_time[0]) + float(server_time[1]) / 1_000_000
+
+        def beat(value) -> dict:
+            try:
+                age = max(0.0, now - float(value))
+            except (TypeError, ValueError):
+                return {"active": False, "heartbeat_age_seconds": None}
+            return {"active": age <= HEARTBEAT_STALE_SECONDS, "heartbeat_age_seconds": round(age, 1)}
+
+        last_tick_id = None
+        last_tick_age = None
+        if isinstance(newest, list) and newest:
+            last_tick_id = newest[0][0]
+            try:
+                last_tick_age = round(max(0.0, now - int(last_tick_id.split("-", 1)[0]) / 1000), 1)
+            except (TypeError, ValueError):
+                last_tick_age = None
+
+        # No stream yet (nothing ever published) makes XINFO an error.
+        pending = lag = None
+        if isinstance(groups, list):
+            for info in groups:
+                if info.get("name") == group:
+                    pending = info.get("pending")
+                    lag = info.get("lag")  # None when Redis cannot compute it
+                    break
+
+        writer = beat(writer_beat)
+        writer.update({"pending": pending, "lag": lag})
+        return {
+            "price_ingest": beat(ingest_beat),
+            "stream_writer": writer,
+            "stream": {
+                "name": stream,
+                "length": length if isinstance(length, int) else 0,
+                "last_tick_id": last_tick_id,
+                "last_tick_age_seconds": last_tick_age,
+                "fresh": last_tick_age is not None and last_tick_age <= TICK_FRESH_SECONDS,
+            },
+        }
+
+    # ---- WebSocket connection slots --------------------------------------
+    #
+    # Counted in Redis so the caps hold across uvicorn workers. Nothing is
+    # decremented: a connection occupies a member whose score is the time its
+    # slot lapses, the owning worker pushes that time forward while the socket
+    # lives, and a worker that is killed simply stops doing so.
+
+    async def acquire_slots(
+        self, member: str, keys_and_limits: list[tuple[str, int]], ttl_seconds: int
+    ) -> Optional[str]:
+        """Enter `member` into every set unless one is full. Atomic.
+
+        Returns None on success, otherwise the key that was full (and the
+        member is in none of them).
+        """
+        if not keys_and_limits:
+            return None
+        client = await self.get_client()
+        now = time.time()
+        keys = [f"{WS_SLOT_KEY_PREFIX}{key}" for key, _ in keys_and_limits]
+        limits = [max(0, int(limit)) for _, limit in keys_and_limits]
+        full = await client.eval(
+            _ACQUIRE_SLOTS_LUA, len(keys), *keys,
+            now, now + ttl_seconds, member, int(ttl_seconds) * 2, *limits,
+        )
+        return keys_and_limits[int(full) - 1][0] if full else None
+
+    async def release_slots(self, member: str, keys: list[str]) -> None:
+        if not keys:
+            return
+        client = await self.get_client()
+        pipe = client.pipeline(transaction=False)
+        for key in keys:
+            pipe.zrem(f"{WS_SLOT_KEY_PREFIX}{key}", member)
+        await pipe.execute()
+
+    async def refresh_slots(self, members: dict[str, list[str]], ttl_seconds: int) -> None:
+        """Push the lapse time of live connections forward (member -> its keys)."""
+        if not members:
+            return
+        client = await self.get_client()
+        expiry = time.time() + ttl_seconds
+        touched = set()
+        pipe = client.pipeline(transaction=False)
+        for member, keys in members.items():
+            for key in keys:
+                full_key = f"{WS_SLOT_KEY_PREFIX}{key}"
+                pipe.zadd(full_key, {member: expiry})
+                touched.add(full_key)
+        for full_key in touched:
+            pipe.expire(full_key, int(ttl_seconds) * 2)
+        await pipe.execute()
+
+    async def count_slots(self, key: str) -> int:
+        """Live members of one slot set."""
+        client = await self.get_client()
+        return int(await client.zcount(f"{WS_SLOT_KEY_PREFIX}{key}", f"({time.time()}", "+inf"))
 
     async def _decode_entries(self, messages, stream: str, group: Optional[str]) -> list[tuple[str, dict]]:
         """Decode stream entries one by one. An entry that cannot be decoded is

@@ -1,5 +1,5 @@
 """
-Redis client for token revocation, OTP storage and rate limiting.
+Redis client for token revocation, OTP storage, rate limiting and caches.
 
 Behaviour when Redis is unreachable (decided once, applied everywhere here):
 
@@ -27,6 +27,10 @@ from typing import Any, Callable, Dict, List, Optional, Tuple
 import redis
 from dotenv import load_dotenv
 
+from core.config import settings
+
+# Puts backend/.env into the process environment for the modules that read
+# plain environment variables (REDIS_MAX_CONNECTIONS below, and others).
 load_dotenv()
 
 logger = logging.getLogger(__name__)
@@ -86,7 +90,7 @@ class RedisClient:
     """Redis-backed token revocation, OTP storage and rate limiting"""
 
     def __init__(self):
-        self._url = os.getenv("REDIS_URL", "redis://localhost:6379/0")
+        self._url = settings.redis_url
         self.redis_client: Optional[redis.Redis] = None
         self.connected = False
         self._next_retry = 0.0
@@ -415,6 +419,22 @@ class RedisClient:
             self._run(lambda r: r.delete(full_key))
         except _RedisUnavailable:
             pass
+
+    # ---- Memory ----
+
+    def memory_usage(self) -> Optional[Tuple[int, int]]:
+        """(used_memory, maxmemory) in bytes, or None if Redis did not answer.
+
+        maxmemory is 0 when the server has no cap configured.
+        """
+        try:
+            info = self._run(lambda r: r.info("memory"))
+        except _RedisUnavailable:
+            return None
+        try:
+            return int(info.get("used_memory") or 0), int(info.get("maxmemory") or 0)
+        except (TypeError, ValueError, AttributeError):
+            return None
 
     def cleanup_expired_tokens(self):
         """Nothing to do: every key written here carries its own expiry."""
