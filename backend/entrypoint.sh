@@ -43,6 +43,14 @@ fi
 # The API port is published directly, so trusting every peer ('*') would let any
 # client pick the address its per-IP rate limits are counted against. Set it to
 # the reverse proxy's address when there is one in front of the API.
+#
+# WEB_CONCURRENCY sets the number of worker processes (default 2). Before
+# raising it: each worker has its own database pool, so the total has to stay
+# under Postgres' max_connections (sizing rule in app/database/connection.py),
+# and while Redis is down each worker counts rate limits by itself.
+#
+# uvicorn[standard] ships uvloop and httptools and picks both automatically
+# (--loop auto / --http auto); no flag needed.
 echo "→ Starting uvicorn with ${WEB_CONCURRENCY:-2} worker(s)."
 exec uvicorn app.main:app \
   --host 0.0.0.0 \

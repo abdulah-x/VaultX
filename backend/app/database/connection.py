@@ -29,6 +29,21 @@ TEST_DATABASE_URL = f"sqlite:///{DB_DIR}/test_portfolio.db"
 IS_SQLITE = DATABASE_URL.startswith("sqlite")
 IS_POSTGRES = DATABASE_URL.startswith("postgresql")
 
+def _env_number(name: str, default, cast=int):
+    """An env var as a number; unset or empty (compose passes "") means default."""
+    raw = (os.getenv(name) or "").strip()
+    return cast(raw) if raw else default
+
+
+# Connections all API workers together may open (see the sizing note below).
+API_CONNECTION_BUDGET = 80
+_workers = max(1, _env_number("WEB_CONCURRENCY", 2))
+_per_worker = max(2, API_CONNECTION_BUDGET // _workers - 1)  # -1: /health's own
+POOL_SIZE = _env_number("DB_POOL_SIZE", min(10, _per_worker))
+MAX_OVERFLOW = _env_number("DB_MAX_OVERFLOW", max(0, min(20, _per_worker - POOL_SIZE)))
+POOL_TIMEOUT = _env_number("DB_POOL_TIMEOUT", 10.0, float)
+POOL_RECYCLE = _env_number("DB_POOL_RECYCLE", 1800)
+
 # Create engine with appropriate settings
 if IS_SQLITE:
     engine = create_engine(
@@ -45,16 +60,62 @@ else:
     #
     # The pool is per PROCESS: every uvicorn worker and each pipeline service
     # (price-ingest, stream-writer) holds its own, and together they must stay
-    # under Postgres' max_connections (100 by default). The defaults allow 10
-    # connections per process, i.e. 40 for the stock two-worker deployment.
-    # Raising WEB_CONCURRENCY multiplies the total, so size these with it.
+    # under Postgres' max_connections (100 by default, 3 of them reserved for
+    # superusers).
+    #
+    # Sizing. Request handlers and the auth dependency run in FastAPI's
+    # threadpool (40 threads per worker), and each in-flight request holds one
+    # connection from its first query until its session closes. Unless
+    # DB_POOL_SIZE / DB_MAX_OVERFLOW are set, the pool is derived from
+    # WEB_CONCURRENCY so that all workers together stay within
+    # API_CONNECTION_BUDGET, up to 10 kept-open + 20 on demand per worker:
+    #
+    #   workers   pool + overflow   API total (+1 per worker for /health)
+    #      2         10 + 20            62
+    #      4         10 +  9            80
+    #      6         10 +  2            78
+    #
+    # The remaining ~20 of 100 cover the two pipeline services (2 + 2 each,
+    # set in docker-compose.yml), migrations, pg_dump and a psql session.
+    # Explicit values are taken as given: check the sum yourself.
+    #
+    # DB_POOL_TIMEOUT is how long a request waits for a free connection once
+    # all of them are out. SQLAlchemy's default is 30 s, which under overload
+    # parks every thread for half a minute and makes the whole API look hung;
+    # a short wait fails the excess requests quickly (503 from the auth
+    # dependency) while the ones holding connections finish.
+    #
+    # DB_POOL_RECYCLE replaces connections older than that many seconds, ahead
+    # of any idle timeout on a proxy or firewall between the API and Postgres.
+    # pool_pre_ping still covers a database restart; LIFO reuse keeps the
+    # busiest connections warm and lets the rest age out.
     engine = create_engine(
         DATABASE_URL,
         echo=False,
-        pool_size=int(os.getenv("DB_POOL_SIZE", "5")),
-        max_overflow=int(os.getenv("DB_MAX_OVERFLOW", "5")),
+        pool_size=POOL_SIZE,
+        max_overflow=MAX_OVERFLOW,
+        pool_timeout=POOL_TIMEOUT,
+        pool_recycle=POOL_RECYCLE,
+        pool_use_lifo=True,
         pool_pre_ping=True,
         poolclass=QueuePool,
+    )
+
+# One connection of its own for /health (main.py). Checking out of the request
+# pool would make the health probe queue behind the very load it is supposed
+# to report on, and turn "busy" into "unhealthy".
+if IS_SQLITE:
+    health_engine = engine
+else:
+    health_engine = create_engine(
+        DATABASE_URL,
+        echo=False,
+        pool_size=1,
+        max_overflow=0,
+        pool_timeout=2,
+        pool_recycle=POOL_RECYCLE,
+        pool_pre_ping=True,
+        connect_args={"connect_timeout": 3},
     )
 
 # Enable foreign key constraints and optimizations for SQLite
@@ -76,7 +137,12 @@ def set_sqlite_pragma(dbapi_connection, connection_record):
         
         cursor.close()
 
-# Create session factory
+# Create session factory.
+#
+# expire_on_commit stays at its default (True) on purpose. Turning it off would
+# save the reload after each commit, but handlers return ORM objects after
+# committing without an explicit refresh and rely on that reload to pick up
+# database-side values (server defaults, onupdate timestamps).
 SessionLocal = sessionmaker(autocommit=False, autoflush=False, bind=engine)
 
 # Create declarative base
