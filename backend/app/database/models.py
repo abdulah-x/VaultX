@@ -8,7 +8,7 @@ import datetime
 class User(Base):
     __tablename__ = "users"
     
-    id = Column(Integer, primary_key=True, index=True)
+    id = Column(Integer, primary_key=True)
     username = Column(String(50), unique=True, nullable=False, index=True)
     email = Column(String(100), unique=True, nullable=False, index=True)
     hashed_password = Column(String(255), nullable=False)
@@ -48,11 +48,17 @@ class User(Base):
     trades = relationship("Trade", back_populates="user", cascade="all, delete-orphan")
     holdings = relationship("Holding", back_populates="user", cascade="all, delete-orphan")
 
+# Logins and sign-ups look accounts up by lower(email) / lower(username).
+# Not unique: rows created before emails were normalized may differ only by
+# case (see AuthManager.find_user_by_identifier).
+Index("ix_users_email_lower", func.lower(User.email))
+Index("ix_users_username_lower", func.lower(User.username))
+
 class UserSession(Base):
     __tablename__ = "user_sessions"
     
-    id = Column(Integer, primary_key=True, index=True)
-    user_id = Column(Integer, ForeignKey("users.id", ondelete="CASCADE"), nullable=False)
+    id = Column(Integer, primary_key=True)
+    user_id = Column(Integer, ForeignKey("users.id", ondelete="CASCADE"), nullable=False, index=True)
     session_token = Column(String(255), nullable=False, unique=True, index=True)
     device_info = Column(Text)
     ip_address = Column(String(45))  # IPv6 support
@@ -63,7 +69,7 @@ class UserSession(Base):
 class Asset(Base):
     __tablename__ = "assets"
     
-    id = Column(Integer, primary_key=True, index=True)
+    id = Column(Integer, primary_key=True)
     symbol = Column(String(20), unique=True, nullable=False, index=True)
     name = Column(String(100), nullable=False)
     
@@ -89,7 +95,7 @@ class Asset(Base):
 class CurrentPrice(Base):
     __tablename__ = "current_prices"
     
-    id = Column(Integer, primary_key=True, index=True)
+    id = Column(Integer, primary_key=True)
     asset_id = Column(Integer, ForeignKey("assets.id", ondelete="CASCADE"), nullable=False, unique=True)
     
     # Price information
@@ -125,7 +131,8 @@ class PriceHistory(Base):
     )
 
     id = Column(Integer, autoincrement=True, nullable=False)
-    asset_id = Column(Integer, ForeignKey("assets.id", ondelete="CASCADE"), nullable=False, index=True)
+    # No index of its own: uq_price_history_asset_timestamp leads with asset_id.
+    asset_id = Column(Integer, ForeignKey("assets.id", ondelete="CASCADE"), nullable=False)
 
     # Price and volume
     price_usd = Column(DECIMAL(20, 8), nullable=False)
@@ -143,7 +150,11 @@ class PriceHistory(Base):
 class Trade(Base):
     __tablename__ = "trades"
     __table_args__ = (
+        # Every index here leads with user_id, so the column has none of its own.
         Index("ix_trades_user_executed", "user_id", "executed_at"),
+        # One asset's trades in execution order (valuation.load_trades, the
+        # /trades symbol filter).
+        Index("ix_trades_user_base_executed", "user_id", "base_asset_id", "executed_at"),
         # Backs trade_import.py's dedup check at the database level -- the
         # app-level check-then-insert alone couldn't stop two concurrent
         # imports from both seeing "no existing trade" and both inserting.
@@ -156,8 +167,8 @@ class Trade(Base):
         ),
     )
 
-    id = Column(Integer, primary_key=True, index=True)
-    user_id = Column(Integer, ForeignKey("users.id", ondelete="CASCADE"), nullable=False, index=True)
+    id = Column(Integer, primary_key=True)
+    user_id = Column(Integer, ForeignKey("users.id", ondelete="CASCADE"), nullable=False)
 
     # Binance trade identification
     binance_order_id = Column(String(100), nullable=False, index=True)
@@ -213,8 +224,9 @@ class Holding(Base):
     # corrupts portfolio totals with no error at all.
     __table_args__ = (UniqueConstraint("user_id", "asset_id", name="uq_holdings_user_asset"),)
 
-    id = Column(Integer, primary_key=True, index=True)
-    user_id = Column(Integer, ForeignKey("users.id", ondelete="CASCADE"), nullable=False, index=True)
+    id = Column(Integer, primary_key=True)
+    # uq_holdings_user_asset leads with user_id, so it has no index of its own.
+    user_id = Column(Integer, ForeignKey("users.id", ondelete="CASCADE"), nullable=False)
     asset_id = Column(Integer, ForeignKey("assets.id"), nullable=False, index=True)
     
     # Quantity details
@@ -254,7 +266,7 @@ class Holding(Base):
 class PerformanceMetric(Base):
     __tablename__ = "performance_metrics"
     
-    id = Column(Integer, primary_key=True, index=True)
+    id = Column(Integer, primary_key=True)
     user_id = Column(Integer, ForeignKey("users.id", ondelete="CASCADE"), nullable=False, index=True)
     
     # Time period
@@ -289,7 +301,7 @@ class PerformanceMetric(Base):
 class AuditLog(Base):
     __tablename__ = "audit_logs"
     
-    id = Column(Integer, primary_key=True, index=True)
+    id = Column(Integer, primary_key=True)
     user_id = Column(Integer, ForeignKey("users.id"), index=True)
 
     # Action details

@@ -12,6 +12,8 @@ live pipeline feeds.
 
 Idempotent: for each asset it skips calendar days that already have a
 price_history row, so re-running never duplicates and never clobbers live ticks.
+Afterwards it refreshes the `price_history_daily_close` continuous aggregate
+over the days it wrote, so the analytics see the new history straight away.
 
 Run it once (inside the backend container):
     docker compose exec backend python backfill_price_history.py
@@ -25,9 +27,10 @@ from decimal import Decimal
 sys.path.append(os.path.join(os.path.dirname(__file__), 'app'))
 
 from binance.client import Client
-from sqlalchemy import insert
+from sqlalchemy import text
+from sqlalchemy.dialects.postgresql import insert as pg_insert
 
-from database.connection import SessionLocal
+from database.connection import SessionLocal, engine
 from database.models import Asset, Holding, PriceHistory
 
 # Symbols to backfill: every base currency held by any user, plus a default
@@ -49,10 +52,61 @@ def _get_backfill_symbols(db) -> list[str]:
     return sorted(held_symbols | set(DEFAULT_WATCHLIST))
 
 
-def _existing_dates(db, asset_id: int) -> set:
-    """Calendar dates that already have a price_history row for this asset."""
-    rows = db.query(PriceHistory.timestamp).filter(PriceHistory.asset_id == asset_id).all()
-    return {ts.date() for (ts,) in rows}
+# One index probe per day of the window. Loading every timestamp of the asset
+# instead would pull the whole tick history (about a row per second per symbol
+# once the live feed runs) just to learn which days are covered.
+_EXISTING_DAYS_SQL = text(
+    """
+    SELECT d.day
+    FROM generate_series(
+        CAST(:first_day AS timestamptz), CAST(:last_day AS timestamptz), interval '1 day'
+    ) AS d(day)
+    WHERE EXISTS (
+        SELECT 1
+        FROM price_history ph
+        WHERE ph.asset_id = :asset_id
+          AND ph.timestamp >= d.day
+          AND ph.timestamp < d.day + interval '1 day'
+    )
+    """
+)
+
+
+def _utc_day(moment: datetime) -> datetime:
+    return moment.astimezone(timezone.utc).replace(hour=0, minute=0, second=0, microsecond=0)
+
+
+def _existing_dates(db, asset_id: int, first: datetime, last: datetime) -> set:
+    """UTC calendar dates from `first` to `last` that already have a price_history row for this asset."""
+    rows = db.execute(
+        _EXISTING_DAYS_SQL,
+        {"asset_id": asset_id, "first_day": _utc_day(first), "last_day": _utc_day(last)},
+    ).all()
+    return {day.astimezone(timezone.utc).date() for (day,) in rows}
+
+
+def _refresh_daily_closes(first: datetime) -> None:
+    """Re-aggregate the daily closes from `first`'s day up to the start of today (UTC).
+
+    The aggregate's own policy would pick the new rows up within minutes; this
+    just makes them visible immediately. It stops at the start of today on
+    purpose: materializing the current, partial day would freeze its close until
+    the next policy run. A refresh cannot run inside a transaction, hence the
+    autocommit connection.
+    """
+    start = _utc_day(first)
+    end = _utc_day(datetime.now(timezone.utc))
+    if start >= end:
+        return
+    try:
+        with engine.connect().execution_options(isolation_level="AUTOCOMMIT") as connection:
+            connection.execute(
+                text("CALL refresh_continuous_aggregate('price_history_daily_close', :start, :end)"),
+                {"start": start, "end": end},
+            )
+        print(f"🔄 Refreshed daily closes from {start.date()} to {end.date()}.")
+    except Exception as e:
+        print(f"  ⚠️  Daily-close refresh failed ({e}); the refresh policy will catch up on its own.")
 
 
 def main() -> None:
@@ -62,6 +116,7 @@ def main() -> None:
 
     db = SessionLocal()
     total_inserted = 0
+    earliest_inserted = None
     try:
         symbols = _get_backfill_symbols(db)
         print(f"📊 Backfilling {len(symbols)} symbols: {', '.join(symbols)}")
@@ -82,12 +137,16 @@ def main() -> None:
                 print(f"  ⚠️  {pair}: kline fetch failed ({e}), skipping")
                 continue
 
-            already = _existing_dates(db, asset_id)
+            if not klines:
+                print(f"  ✅ {pair}: 0 new daily closes (0 fetched)")
+                continue
+
+            # kline: [open_time, open, high, low, close, volume, close_time, ...]
+            close_times = [datetime.fromtimestamp(k[6] / 1000, tz=timezone.utc) for k in klines]
+            already = _existing_dates(db, asset_id, min(close_times), max(close_times))
             now = datetime.now(timezone.utc)
             new_rows = []
-            for k in klines:
-                # kline: [open_time, open, high, low, close, volume, close_time, ...]
-                close_time = datetime.fromtimestamp(k[6] / 1000, tz=timezone.utc)
+            for k, close_time in zip(klines, close_times):
                 # The last kline is today's still-open candle: its close_time
                 # is in the future and its "close" is just the latest trade.
                 if close_time > now:
@@ -99,12 +158,20 @@ def main() -> None:
                 )
 
             if new_rows:
-                db.execute(insert(PriceHistory), new_rows)
+                # ON CONFLICT DO NOTHING against uq_price_history_asset_timestamp, so
+                # a concurrent run (or the live writer) can never make this fail.
+                db.execute(pg_insert(PriceHistory).on_conflict_do_nothing(), new_rows)
                 db.commit()
                 total_inserted += len(new_rows)
+                first_new = min(row["timestamp"] for row in new_rows)
+                if earliest_inserted is None or first_new < earliest_inserted:
+                    earliest_inserted = first_new
             print(f"  ✅ {pair}: {len(new_rows)} new daily closes ({len(klines)} fetched)")
 
         print(f"\n🎉 Done — inserted {total_inserted} price_history rows.")
+        if earliest_inserted is not None:
+            db.close()
+            _refresh_daily_closes(earliest_inserted)
     except Exception:
         db.rollback()
         raise
