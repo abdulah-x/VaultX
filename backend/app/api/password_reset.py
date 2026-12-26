@@ -53,6 +53,13 @@ RESET_ATTEMPTS_PER_IP = 20
 # response says nothing about which it was.
 INVALID_RESET_MESSAGE = "This password reset link is invalid or has expired. Please request a new one."
 
+# Said for every address alike when the server has no way to send email, so it
+# reveals how the server is set up and nothing about any account.
+RESET_EMAIL_UNAVAILABLE_MESSAGE = (
+    "Password reset by email is not available on this server because email "
+    "delivery is not configured. Please contact the administrator."
+)
+
 
 # Pydantic models
 class ForgotPasswordRequest(BaseModel):
@@ -85,7 +92,7 @@ def _send_reset_email(user_id: int, ip_address: str, user_agent: str) -> None:
             data={
                 "sub": str(user.id),
                 "type": RESET_TOKEN_TYPE,
-                "pwd": auth_manager.password_fingerprint(user.hashed_password),
+                "pwd": auth_manager.password_fingerprint(user.hashed_password, user.email),
             },
             expires_delta=timedelta(hours=RESET_TOKEN_HOURS)
         )
@@ -126,6 +133,12 @@ def forgot_password(
 
     ip_address = get_client_ip(http_request)
     user_agent = http_request.headers.get("user-agent", "unknown")
+
+    # Promising a link that cannot be sent leaves the user waiting for nothing.
+    # Decided from configuration alone, before the address is looked at.
+    if not email_service.can_deliver:
+        raise ServiceUnavailableError(RESET_EMAIL_UNAVAILABLE_MESSAGE)
+
     try:
         # Both counters are touched on every call, whatever the address, so the
         # work done here does not depend on whether the account exists.
@@ -204,12 +217,14 @@ def reset_password(
         ):
             raise AuthenticationError(INVALID_RESET_MESSAGE)
 
-        # The token is bound to the password it was issued for. Using it, or
-        # changing the password any other way, changes the stored hash, which
-        # retires this token and every other reset link still outstanding.
+        # The token is bound to the password it was issued for and the address
+        # it was sent to. Using it, or changing the password any other way,
+        # changes the stored hash, which retires this token and every other
+        # reset link still outstanding; so does moving the account to another
+        # address, for links mailed to the old one.
         fingerprint = payload.get("pwd")
         if not isinstance(fingerprint, str) or not hmac.compare_digest(
-            fingerprint, auth_manager.password_fingerprint(user.hashed_password)
+            fingerprint, auth_manager.password_fingerprint(user.hashed_password, user.email)
         ):
             raise AuthenticationError(INVALID_RESET_MESSAGE)
 
@@ -222,8 +237,12 @@ def reset_password(
                 "Password reset is temporarily unavailable. Please try again shortly."
             )
 
+        # Every session ends in the same transaction as the password, so no
+        # refresh token issued under the old password outlives it.
+        username = user.username
         user.hashed_password = new_hashed_password
         user.updated_at = datetime.utcnow()
+        auth_manager.revoke_user_sessions(db, user_id, "password_reset")
         db.commit()
 
         # Belt and braces next to the fingerprint check above.
@@ -231,11 +250,9 @@ def reset_password(
             request.token, max(1, math.ceil(payload["exp"] - time.time()))
         )
 
-        auth_manager.invalidate_user_sessions(db, user.id)
-
-        log_audit_event(db, user.id, "password_reset_completed",
-                         f"Password reset completed for '{user.username}'",
-                         entity_type="user", entity_id=user.id,
+        log_audit_event(db, user_id, "password_reset_completed",
+                         f"Password reset completed for '{username}'",
+                         entity_type="user", entity_id=user_id,
                          ip_address=ip_address, user_agent=user_agent)
 
         return {

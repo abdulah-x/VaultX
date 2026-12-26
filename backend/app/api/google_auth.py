@@ -12,8 +12,10 @@ from google.auth import exceptions as google_exceptions
 from google.oauth2 import id_token
 from google.auth.transport import requests as google_requests
 from sqlalchemy import func
+from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 
+from api.auth import refresh_expires_in, sign_in
 from core.dependencies import ACCOUNT_DISABLED_MESSAGE, get_db
 from database.models import User
 from core.auth import auth_manager
@@ -156,7 +158,11 @@ def google_login(
             if not existing_user.is_active:
                 raise AuthorizationError(ACCOUNT_DISABLED_MESSAGE)
 
-            if not existing_user.is_verified:
+            # "Unverified" includes an account that was activated without a
+            # verification code because this server could not send one: its
+            # is_verified flag is set, but the address was taken on trust.
+            claimed = not existing_user.is_verified or auth_manager.email_is_unproven(db, existing_user.id)
+            if claimed:
                 # Nobody has ever proven they own this address to us, so whoever
                 # registered the account may not be the person Google has just
                 # vouched for. Their password and sessions must not survive the
@@ -165,24 +171,27 @@ def google_login(
                     raise ServiceUnavailableError("Google sign-in is temporarily unavailable")
                 existing_user.hashed_password = auth_manager.unusable_password_hash()
                 existing_user.is_verified = True
-                auth_manager.invalidate_user_sessions(db, existing_user.id)
-                log_audit_event(db, existing_user.id, "password_invalidated",
-                                 "Unverified account claimed via Google sign-in; password and sessions revoked",
-                                 entity_type="user", entity_id=existing_user.id,
-                                 ip_address=client_ip, user_agent=user_agent)
+                auth_manager.revoke_user_sessions(db, existing_user.id, "claimed_via_google")
+                # Google has now vouched for the address.
+                auth_manager.clear_email_unproven(db, existing_user.id)
 
-            existing_user.last_login = datetime.utcnow()
             if not existing_user.oauth_id:
                 existing_user.oauth_id = google_id
                 existing_user.oauth_provider = "google"
 
+            # Committed before the sign-in below, which is written never to
+            # fail: a hand-over that could not be saved must stop here, not
+            # let Google's user into an account whose old password still works.
             db.commit()
             db.refresh(existing_user)
 
-            access_token = auth_manager.create_access_token(
-                {"sub": str(existing_user.id), "username": existing_user.username}
-            )
+            access_token, refresh_token, session = sign_in(db, existing_user, user_agent, client_ip)
 
+            if claimed:
+                log_audit_event(db, existing_user.id, "password_invalidated",
+                                 "Unverified account claimed via Google sign-in; password and sessions revoked",
+                                 entity_type="user", entity_id=existing_user.id,
+                                 ip_address=client_ip, user_agent=user_agent)
             log_audit_event(db, existing_user.id, "login", f"User '{existing_user.username}' logged in via Google",
                              entity_type="user", entity_id=existing_user.id,
                              ip_address=client_ip, user_agent=user_agent)
@@ -205,12 +214,17 @@ def google_login(
             )
 
             db.add(new_user)
-            db.commit()
+            try:
+                db.commit()
+            except IntegrityError:
+                # Lost a race for the username or the address (two sign-ins
+                # for the same new Google account at once). Trying again finds
+                # the account the other request created.
+                db.rollback()
+                raise ServiceUnavailableError("Google sign-in is temporarily unavailable", retry_after=1)
             db.refresh(new_user)
 
-            access_token = auth_manager.create_access_token(
-                {"sub": str(new_user.id), "username": new_user.username}
-            )
+            access_token, refresh_token, session = sign_in(db, new_user, user_agent, client_ip)
 
             log_audit_event(db, new_user.id, "register", f"User '{new_user.username}' registered via Google",
                              entity_type="user", entity_id=new_user.id,
@@ -227,6 +241,11 @@ def google_login(
             data={
                 "access_token": access_token,
                 "token_type": "bearer",
+                "expires_in": auth_manager.access_token_expire_minutes * 60,
+                # See TokenResponse in api/auth.py: exchange at POST /api/auth/refresh.
+                "refresh_token": refresh_token,
+                "refresh_expires_in": refresh_expires_in(session),
+                "session_id": session.id if session is not None else None,
                 "user": _user_payload(user)
             }
         )

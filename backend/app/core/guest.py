@@ -24,9 +24,8 @@ blocked regardless of method.
 import logging
 from typing import Optional
 
-from jose import JWTError, jwt
-
 from core.config import settings
+from core.jwt_codec import TokenError, decode_token
 
 logger = logging.getLogger(__name__)
 
@@ -115,12 +114,15 @@ def token_is_guest(token: str) -> bool:
     would bypass the app's exception handlers. An invalid or expired token is
     simply "not a guest" here and gets rejected properly further down the stack
     by `get_current_user`, which does the real verification.
+
+    Decoded by the same function as that verification, so a token it accepts
+    as a guest's is never "not a guest" here.
     """
     if not token:
         return False
     try:
-        payload = jwt.decode(token, settings.secret_key, algorithms=[settings.algorithm])
-    except JWTError:
+        payload = decode_token(token, settings.secret_key, settings.algorithm)
+    except TokenError:
         return False
     return bool(payload.get(GUEST_CLAIM))
 

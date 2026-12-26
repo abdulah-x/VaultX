@@ -27,6 +27,37 @@ def _clean(value: Optional[str], max_length: int) -> Optional[str]:
     return strip_control_chars(str(value))[:max_length]
 
 
+def build_audit_entry(
+    user_id: Optional[int],
+    action_type: str,
+    description: str,
+    *,
+    entity_type: Optional[str] = None,
+    entity_id: Optional[int] = None,
+    ip_address: Optional[str] = None,
+    user_agent: Optional[str] = None,
+    success: bool = True,
+    error_message: Optional[str] = None,
+) -> AuditLog:
+    """An audit row, cleaned the same way as log_audit_event, not yet added.
+
+    For the rare caller that needs the row inside its own transaction, so the
+    record and the change it describes are saved or lost together (account
+    deletion). Everything else uses log_audit_event.
+    """
+    return AuditLog(
+        user_id=user_id,
+        action_type=action_type,
+        action_description=_clean(description, _MAX_TEXT_LENGTH),
+        entity_type=entity_type,
+        entity_id=entity_id,
+        ip_address=normalize_ip(ip_address) if ip_address is not None else None,
+        user_agent=_clean(user_agent, _MAX_USER_AGENT_LENGTH),
+        success=success,
+        error_message=_clean(error_message, _MAX_TEXT_LENGTH),
+    )
+
+
 def log_audit_event(
     db: Session,
     user_id: Optional[int],
@@ -43,16 +74,16 @@ def log_audit_event(
     """Write one audit log row. Never raises - a logging failure must not
     break the request it's observing."""
     try:
-        entry = AuditLog(
-            user_id=user_id,
-            action_type=action_type,
-            action_description=_clean(description, _MAX_TEXT_LENGTH),
+        entry = build_audit_entry(
+            user_id,
+            action_type,
+            description,
             entity_type=entity_type,
             entity_id=entity_id,
-            ip_address=normalize_ip(ip_address) if ip_address is not None else None,
-            user_agent=_clean(user_agent, _MAX_USER_AGENT_LENGTH),
+            ip_address=ip_address,
+            user_agent=user_agent,
             success=success,
-            error_message=_clean(error_message, _MAX_TEXT_LENGTH),
+            error_message=error_message,
         )
         # Committed straight away, as before, so the row survives whatever the
         # request does next. What the commit must not do is expire the caller's
