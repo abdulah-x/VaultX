@@ -3,6 +3,7 @@ Advanced Portfolio Sync Service
 Automatically sync Binance portfolio data with local database
 """
 from fastapi import APIRouter, Depends
+from fastapi.concurrency import run_in_threadpool
 from sqlalchemy.orm import Session
 from sqlalchemy.exc import IntegrityError
 from typing import Dict, Any, List, Optional
@@ -15,10 +16,12 @@ from binance.exceptions import BinanceAPIException
 from core.dependencies import get_db, get_current_active_user, require_not_guest
 from core.errors import APIError, DatabaseError, ExternalAPIError
 from core.audit import log_audit_event
+from core.cache import bump_user_version
 from core.decimal_utils import stringify_decimals
 from database.models import User, Holding, Asset
-from services.binance.client import get_user_connection, raw_redis, run_sync, utcnow_naive
+from services.binance.client import get_user_connection, raw_redis, release_db, run_sync, utcnow_naive
 from services.binance.account import get_balances
+from services.analytics.valuation import load_positions, summarize_positions, unpriced_fields
 
 router = APIRouter()
 logger = logging.getLogger(__name__)
@@ -232,6 +235,9 @@ class AdvancedPortfolioSync:
         raised, so a failed sync is never a 2xx.
         """
         user_id = user.id
+        # The Binance calls below must not pin a pooled connection: the session
+        # is released here and only takes a connection again for the writes.
+        release_db(db)
         token = await run_sync(acquire_sync_lock, user_id)
         if token is None:
             raise SyncInProgressError()
@@ -250,15 +256,23 @@ class AdvancedPortfolioSync:
             prices = {b['asset']: usd_price(b['asset'], tickers) for b in binance_balances}
 
             processed_assets = self._process_assets(binance_balances, prices)
-            sync_results = self._update_portfolio_database(user_id, processed_assets, db)
 
-            sync_end_time = utcnow_naive()
+            def write_results():
+                results = self._update_portfolio_database(user_id, processed_assets, db)
+                finished_at = utcnow_naive()
+                db.add(user)  # re-attach: released above
+                user.last_sync_at = finished_at
+                user.last_sync_status = "success"
+                user.sync_error_message = None
+                db.commit()
+                return results, finished_at
+
+            try:
+                sync_results, sync_end_time = await run_in_threadpool(write_results)
+            finally:
+                # Holdings may have been committed even if the status update failed.
+                await run_in_threadpool(bump_user_version, user_id)
             sync_duration = (sync_end_time - sync_start_time).total_seconds()
-
-            user.last_sync_at = sync_end_time
-            user.last_sync_status = "success"
-            user.sync_error_message = None
-            db.commit()
 
             logger.info(f"✅ Portfolio sync completed for user {user_id} in {sync_duration:.2f}s")
 
@@ -279,7 +293,6 @@ class AdvancedPortfolioSync:
             }
 
         except Exception as e:
-            db.rollback()
             if isinstance(e, BinanceAPIException):
                 error: APIError = ExternalAPIError(
                     f"Binance API error: {e.message}", {"binance_code": e.code}
@@ -290,12 +303,17 @@ class AdvancedPortfolioSync:
                 error = APIError("Portfolio sync failed", error_code="SYNC_FAILED")
             logger.error(f"❌ Portfolio sync failed for user {user_id}: {type(e).__name__}: {e}")
 
-            try:
-                user.last_sync_status = "failed"
-                user.sync_error_message = error.message[:500]
-                db.commit()
-            except Exception:
+            def record_failure():
                 db.rollback()
+                try:
+                    db.add(user)
+                    user.last_sync_status = "failed"
+                    user.sync_error_message = error.message[:500]
+                    db.commit()
+                except Exception:
+                    db.rollback()
+
+            await run_in_threadpool(record_failure)
             raise error from e
         finally:
             await run_sync(release_sync_lock, user_id, token)
@@ -441,23 +459,27 @@ async def sync_portfolio(
     try:
         result = await portfolio_sync_service.sync_user_portfolio(current_user, db)
     except APIError as e:
-        log_audit_event(db, user_id, "portfolio_sync", f"Portfolio sync failed for '{username}'",
-                         entity_type="user", entity_id=user_id, success=False, error_message=e.message)
+        await run_in_threadpool(
+            log_audit_event, db, user_id, "portfolio_sync", f"Portfolio sync failed for '{username}'",
+            entity_type="user", entity_id=user_id, success=False, error_message=e.message,
+        )
         raise
 
-    log_audit_event(db, user_id, "portfolio_sync",
-                     f"Portfolio sync for '{username}': {result.get('message', '')}",
-                     entity_type="user", entity_id=user_id, success=True)
+    await run_in_threadpool(
+        log_audit_event, db, user_id, "portfolio_sync",
+        f"Portfolio sync for '{username}': {result.get('message', '')}",
+        entity_type="user", entity_id=user_id, success=True,
+    )
     return result
 
 @router.get("/portfolio/sync/status", response_model=Dict[str, Any])
-async def get_sync_status(
+def get_sync_status(
     current_user: User = Depends(get_current_active_user)
 ):
     """
     Get current sync status for user
     """
-    is_syncing = await run_sync(sync_lock_held, current_user.id)
+    is_syncing = sync_lock_held(current_user.id)
 
     return {
         "success": True,
@@ -469,7 +491,7 @@ async def get_sync_status(
     }
 
 @router.get("/portfolio/enhanced", response_model=Dict[str, Any])
-async def get_enhanced_portfolio(
+def get_enhanced_portfolio(
     current_user: User = Depends(get_current_active_user),
     db: Session = Depends(get_db)
 ):
@@ -477,14 +499,12 @@ async def get_enhanced_portfolio(
     Get enhanced portfolio with categorization and analytics
     """
     try:
-        rows = (
-            db.query(Holding, Asset.symbol)
-            .join(Asset, Holding.asset_id == Asset.id)
-            .filter(Holding.user_id == current_user.id)
-            .all()
-        )
+        # Same holdings and price rules as /api/portfolio (live price, then the
+        # sync snapshot, then 1 for stablecoins). A holding with no usable price
+        # has null price and value and is left out of every total.
+        positions = load_positions(db, current_user.id, include_zero=True)
 
-        if not rows:
+        if not positions:
             return {
                 "success": True,
                 "message": "No portfolio data found. Run sync first.",
@@ -492,61 +512,50 @@ async def get_enhanced_portfolio(
                 "analytics": {}
             }
 
-        # Categorize and analyze
-        major_coins = []
-        stablecoins = []
-        altcoins = []
-        others = []
-        total_value = Decimal('0')
+        totals = summarize_positions(positions)
+        groups: Dict[str, List[Dict[str, Any]]] = {"major": [], "stable": [], "altcoin": [], "other": []}
 
-        for holding, symbol in rows:
-            quantity = holding.total_quantity or Decimal('0')
-            current_value = holding.current_value_usd or Decimal('0')
-            category = categorize_asset(symbol, float(quantity))
-            portfolio_data = {
-                "symbol": symbol,
-                "quantity": quantity,
-                "current_price": holding.current_price_usd or Decimal('0'),
-                "current_value": current_value,
+        for p in positions:
+            category = categorize_asset(p.symbol, float(p.quantity))
+            updated_at = p.holding.updated_at
+            groups[category if category in groups else "other"].append({
+                "symbol": p.symbol,
+                "quantity": p.quantity,
+                "current_price": p.price,
+                "price_available": p.price_available,
+                "current_value": p.value,
                 "category": category,
-                "last_updated": holding.updated_at.isoformat() if holding.updated_at else None
-            }
+                "last_updated": updated_at.isoformat() if updated_at else None
+            })
 
-            if category == 'major':
-                major_coins.append(portfolio_data)
-            elif category == 'stable':
-                stablecoins.append(portfolio_data)
-            elif category == 'altcoin':
-                altcoins.append(portfolio_data)
-            else:
-                others.append(portfolio_data)
-
-            total_value += current_value
+        def group_value(items: List[Dict[str, Any]]) -> Decimal:
+            return sum((i["current_value"] for i in items if i["current_value"] is not None), Decimal('0'))
 
         analytics = {
-            "total_value_usd": total_value,
+            "total_value_usd": totals.total_value,
+            **unpriced_fields(totals),
             "asset_counts": {
-                "major_coins": len(major_coins),
-                "stablecoins": len(stablecoins),
-                "altcoins": len(altcoins),
-                "others": len(others),
-                "total": len(rows)
+                "major_coins": len(groups["major"]),
+                "stablecoins": len(groups["stable"]),
+                "altcoins": len(groups["altcoin"]),
+                "others": len(groups["other"]),
+                "total": len(positions)
             },
             "allocation": {
-                "major_coins_value": sum((p['current_value'] for p in major_coins), Decimal('0')),
-                "stablecoins_value": sum((p['current_value'] for p in stablecoins), Decimal('0')),
-                "altcoins_value": sum((p['current_value'] for p in altcoins), Decimal('0')),
-                "others_value": sum((p['current_value'] for p in others), Decimal('0'))
+                "major_coins_value": group_value(groups["major"]),
+                "stablecoins_value": group_value(groups["stable"]),
+                "altcoins_value": group_value(groups["altcoin"]),
+                "others_value": group_value(groups["other"])
             }
         }
 
         return stringify_decimals({
             "success": True,
             "portfolios": {
-                "major_coins": major_coins,
-                "stablecoins": stablecoins,
-                "altcoins": altcoins,
-                "others": others
+                "major_coins": groups["major"],
+                "stablecoins": groups["stable"],
+                "altcoins": groups["altcoin"],
+                "others": groups["other"]
             },
             "analytics": analytics,
             "last_sync": current_user.last_sync_at.isoformat() if current_user.last_sync_at else None
