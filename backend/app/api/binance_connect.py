@@ -18,10 +18,12 @@ import logging
 from typing import Any, Dict
 
 from fastapi import APIRouter, Depends
+from fastapi.concurrency import run_in_threadpool
 from pydantic import BaseModel, Field
 from sqlalchemy.orm import Session
 
 from core.audit import log_audit_event
+from core.cache import bump_user_version
 from core.crypto import (
     EncryptionKeyMissingError,
     decrypt_secret,
@@ -40,6 +42,7 @@ from services.binance.client import (
     assert_binance_enabled,
     cache_connection,
     invalidate_user_clients,
+    release_db,
     run_sync,
 )
 
@@ -75,6 +78,9 @@ async def connect_binance(
         )
         raise CredentialStoreUnavailableError()
 
+    # Validating the key means several Binance calls; the auth lookup's pooled
+    # connection is not held across them.
+    release_db(db)
     await run_sync(assert_binance_enabled)
 
     manager = BinanceClientManager(
@@ -85,7 +91,8 @@ async def connect_binance(
     try:
         connection = await run_sync(manager.connect)
     except BinanceCredentialsRejectedError as e:
-        log_audit_event(
+        await run_in_threadpool(
+            log_audit_event,
             db, user_id, "binance_connect", "Binance connect failed: credentials rejected",
             entity_type="user", entity_id=user_id, success=False,
             error_message=f"binance_code={e.details.get('binance_code')}",
@@ -96,37 +103,49 @@ async def connect_binance(
             {"reason": e.error_code},
         )
     except BinanceKeyPermissionError as e:
-        log_audit_event(
+        await run_in_threadpool(
+            log_audit_event,
             db, user_id, "binance_connect", "Binance connect refused: key permissions",
             entity_type="user", entity_id=user_id, success=False, error_message=e.error_code,
         )
         raise ValidationError(e.message, {"reason": e.error_code})
     except APIError as e:
-        log_audit_event(
+        await run_in_threadpool(
+            log_audit_event,
             db, user_id, "binance_connect", "Binance connect failed",
             entity_type="user", entity_id=user_id, success=False, error_message=e.error_code,
         )
         raise
 
-    try:
-        current_user.encrypted_api_key = encrypt_secret(manager.api_key)
-        current_user.encrypted_api_secret = encrypt_secret(manager.secret_key)
-    except EncryptionKeyMissingError:
-        db.rollback()
-        raise CredentialStoreUnavailableError()
-    current_user.binance_testnet = payload.testnet
-    db.commit()
+    permissions = connection.permissions
 
+    def store_credentials():
+        try:
+            encrypted_key = encrypt_secret(manager.api_key)
+            encrypted_secret = encrypt_secret(manager.secret_key)
+        except EncryptionKeyMissingError:
+            db.rollback()
+            raise CredentialStoreUnavailableError()
+        db.add(current_user)  # re-attach: released above
+        current_user.encrypted_api_key = encrypted_key
+        current_user.encrypted_api_secret = encrypted_secret
+        current_user.binance_testnet = payload.testnet
+        db.commit()
+
+    def record_connected():
+        bump_user_version(user_id)
+        log_audit_event(
+            db, user_id, "binance_connect",
+            f"Binance account connected ({'testnet' if payload.testnet else 'mainnet'}, "
+            f"withdrawal check: {permissions['source']})",
+            entity_type="user", entity_id=user_id,
+        )
+
+    await run_in_threadpool(store_credentials)
+    # The client cache belongs to the event loop thread; it is not touched from workers.
     invalidate_user_clients(user_id)
     cache_connection(user_id, manager, connection)
-
-    permissions = connection.permissions
-    log_audit_event(
-        db, user_id, "binance_connect",
-        f"Binance account connected ({'testnet' if payload.testnet else 'mainnet'}, "
-        f"withdrawal check: {permissions['source']})",
-        entity_type="user", entity_id=user_id,
-    )
+    await run_in_threadpool(record_connected)
 
     return {
         "success": True,
@@ -189,15 +208,23 @@ async def disconnect_binance(
     own historical records and are left intact.
     """
     was_connected = bool(current_user.encrypted_api_key)
+    user_id = current_user.id
 
-    current_user.encrypted_api_key = None
-    current_user.encrypted_api_secret = None
-    db.commit()
-    invalidate_user_clients(current_user.id)
+    def clear_credentials():
+        current_user.encrypted_api_key = None
+        current_user.encrypted_api_secret = None
+        db.commit()
 
-    log_audit_event(
-        db, current_user.id, "binance_disconnect", "Binance account disconnected",
-        entity_type="user", entity_id=current_user.id,
-    )
+    def record_disconnected():
+        bump_user_version(user_id)
+        log_audit_event(
+            db, user_id, "binance_disconnect", "Binance account disconnected",
+            entity_type="user", entity_id=user_id,
+        )
+
+    await run_in_threadpool(clear_credentials)
+    # The client cache belongs to the event loop thread; it is not touched from workers.
+    invalidate_user_clients(user_id)
+    await run_in_threadpool(record_disconnected)
 
     return {"success": True, "connected": False, "was_connected": was_connected}

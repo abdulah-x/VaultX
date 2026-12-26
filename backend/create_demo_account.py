@@ -26,6 +26,7 @@ from decimal import Decimal
 sys.path.append(os.path.join(os.path.dirname(__file__), 'app'))
 
 from core.auth import auth_manager
+from core.cache import bump_user_version
 from core.config import settings
 from database.connection import SessionLocal
 from database.models import Asset, CurrentPrice, Holding, Trade, User
@@ -197,6 +198,8 @@ def seed_activity(db, user: User, assets: dict) -> None:
               f"{len(buys)} buy(s) / {len(sells)} sell(s)")
 
     db.commit()
+    # Cached P&L for the demo user is keyed by its data version.
+    bump_user_version(user.id)
 
 
 def _trade(user, base_asset, quote_asset, side, qty, price, executed_at, seq, realized):

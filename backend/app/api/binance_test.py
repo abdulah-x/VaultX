@@ -4,6 +4,7 @@ Binance connection status, account reads and operator controls.
 Account routes read the CALLING USER's own connected Binance account.
 """
 from fastapi import APIRouter, Depends
+from sqlalchemy.orm import Session
 from typing import Dict, Any
 from decimal import Decimal
 import re
@@ -11,7 +12,7 @@ import re
 from binance.exceptions import BinanceAPIException, BinanceRequestException
 from requests.exceptions import RequestException
 
-from core.dependencies import get_current_active_user, require_admin, require_not_guest
+from core.dependencies import get_current_active_user, get_db, require_admin, require_not_guest
 from core.decimal_utils import stringify_decimals
 from core.errors import APIError, ExternalAPIError, NotFoundError, ValidationError
 from core.guest import is_guest_user
@@ -22,6 +23,7 @@ from services.binance.client import (
     get_user_connection,
     public_testnet,
     read_control_flags,
+    release_db,
     run_sync,
     set_emergency_disabled,
     single_user_mode,
@@ -46,7 +48,8 @@ async def _account_call(func, client):
 
 @router.get("/binance/status", response_model=Dict[str, Any])
 async def get_binance_status(
-    current_user: User = Depends(get_current_active_user)
+    current_user: User = Depends(get_current_active_user),
+    db: Session = Depends(get_db),
 ):
     """
     The caller's own Binance connection state and the global switches.
@@ -55,6 +58,7 @@ async def get_binance_status(
     against Binance (now, or within the client cache window). Guests have no
     Binance account and are reported as not connected without any Binance call.
     """
+    release_db(db)  # no pooled connection is held while Binance is called
     flags = await run_sync(read_control_flags)
     status = {
         "connected": False,
@@ -88,7 +92,8 @@ async def get_binance_status(
 
 @router.post("/binance/test-connection", response_model=Dict[str, Any])
 async def test_binance_connection(
-    current_user: User = Depends(require_not_guest)
+    current_user: User = Depends(require_not_guest),
+    db: Session = Depends(get_db),
 ):
     """
     Re-validate the caller's stored key against Binance right now.
@@ -96,6 +101,7 @@ async def test_binance_connection(
     A failed test is reported in the body (`connected: false` with `error_code`),
     not as an HTTP error: the request itself succeeded.
     """
+    release_db(db)  # no pooled connection is held while Binance is called
     try:
         connection = await get_user_connection(current_user, force_refresh=True)
     except APIError as e:
@@ -122,11 +128,13 @@ async def test_binance_connection(
 
 @router.get("/binance/account", response_model=Dict[str, Any])
 async def get_binance_account_info(
-    current_user: User = Depends(require_not_guest)
+    current_user: User = Depends(require_not_guest),
+    db: Session = Depends(get_db),
 ):
     """
     The caller's own Binance account information
     """
+    release_db(db)  # no pooled connection is held while Binance is called
     connection = await get_user_connection(current_user)
     account_info = await _account_call(get_account_info, connection.client)
 
@@ -139,11 +147,13 @@ async def get_binance_account_info(
 
 @router.get("/binance/balances", response_model=Dict[str, Any])
 async def get_binance_balances(
-    current_user: User = Depends(require_not_guest)
+    current_user: User = Depends(require_not_guest),
+    db: Session = Depends(get_db),
 ):
     """
     The caller's own non-zero Binance balances
     """
+    release_db(db)  # no pooled connection is held while Binance is called
     connection = await get_user_connection(current_user)
     balances = await _account_call(get_balances, connection.client)
 
@@ -219,11 +229,13 @@ async def emergency_enable_binance(
 @router.get("/binance/prices/{symbol}", response_model=Dict[str, Any])
 async def get_symbol_price(
     symbol: str,
-    current_user: User = Depends(get_current_active_user)
+    current_user: User = Depends(get_current_active_user),
+    db: Session = Depends(get_db),
 ):
     """
     Current price for a trading symbol (public data, no account involved)
     """
+    release_db(db)  # no pooled connection is held while Binance is called
     symbol = symbol.strip().upper()
     if not SYMBOL_PATTERN.match(symbol):
         raise ValidationError("symbol must be 5-20 letters or digits, e.g. BTCUSDT")
@@ -248,10 +260,11 @@ async def get_symbol_price(
 
 @router.get("/binance/test", response_model=Dict[str, Any])
 async def test_binance_api(
-    current_user: User = Depends(get_current_active_user)
+    current_user: User = Depends(get_current_active_user),
+    db: Session = Depends(get_db),
 ):
     """
     Test Binance API connection - frontend compatibility endpoint
     Alias for /binance/status
     """
-    return await get_binance_status(current_user)
+    return await get_binance_status(current_user, db)

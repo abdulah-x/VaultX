@@ -10,6 +10,7 @@ connected account gets BINANCE_NOT_CONNECTED; guests are refused.
 A filled order is also recorded into VaultX's own Trade/Holding tables.
 """
 from fastapi import APIRouter, Depends, Query
+from fastapi.concurrency import run_in_threadpool
 from pydantic import BaseModel, Field, validator
 from typing import Dict, Any, List, Optional, Tuple
 from decimal import Decimal
@@ -21,6 +22,7 @@ from requests.exceptions import RequestException
 from sqlalchemy.orm import Session
 from sqlalchemy.exc import IntegrityError
 
+from core.cache import bump_user_version
 from core.dependencies import get_db, require_not_guest
 from core.decimal_utils import stringify_decimals
 from core.errors import APIError, ExternalAPIError, ValidationError
@@ -30,6 +32,7 @@ from services.binance.client import (
     get_user_client,
     get_user_connection,
     load_exchange_symbols,
+    release_db,
     run_sync,
     utc_from_ms,
     utcnow_naive,
@@ -349,12 +352,20 @@ def _record_fill(db: Session, user_id: int, order_result: Dict[str, Any],
         db.add(trade)
         trades.append(trade)
 
+    # Ids are read after the flush and before the commit: afterwards each
+    # object is expired and reading its id would cost a SELECT per trade.
+    db.flush()
+    trade_ids = [t.id for t in trades]
     db.commit()
+    try:
+        bump_user_version(user_id)
+    except Exception as e:  # the fill is recorded; a stale cache must not undo that
+        logger.warning("Could not invalidate cached results for user %s: %s", user_id, type(e).__name__)
 
     return {
         "recorded": True,
-        "trade_id": trades[0].id,
-        "trade_ids": [t.id for t in trades],
+        "trade_id": trade_ids[0],
+        "trade_ids": trade_ids,
         "executed_qty": format_decimal(executed_qty),
         "avg_price": format_decimal(avg_price),
         "quote_asset": quote_symbol,
@@ -380,8 +391,10 @@ async def _quote_usd_rate(client, quote_symbol: str) -> Optional[Decimal]:
 async def validate_order(
     payload: OrderRequest,
     current_user: User = Depends(require_not_guest),
+    db: Session = Depends(get_db),
 ):
     """Dry-run order validation -- checks the order against exchange rules without executing it."""
+    release_db(db)  # no pooled connection is held while Binance is called
     connection = await get_user_connection(current_user)
     await _symbol_rules(connection, payload)
     try:
@@ -410,6 +423,9 @@ async def place_order(
     `portfolio_update` rather than raised (which would wrongly imply the order failed).
     """
     user_id = current_user.id
+    # The auth lookup's connection goes back to the pool before any Binance
+    # call; recording the fill below takes a fresh one.
+    release_db(db)
     connection = await get_user_connection(current_user, for_trading=True)
     client = connection.client
     pair = await _symbol_rules(connection, payload)
@@ -432,9 +448,9 @@ async def place_order(
         if pair is None:
             pair = split_symbol(payload.symbol)
         rate = await _quote_usd_rate(client, pair[1])
-        portfolio_update = _record_fill(db, user_id, result, rate, pair)
+        portfolio_update = await run_in_threadpool(_record_fill, db, user_id, result, rate, pair)
     except Exception as e:
-        db.rollback()
+        await run_in_threadpool(db.rollback)
         logger.error("Failed to record order fill for user %s: %s", user_id, e)
         portfolio_update = {"recorded": False, "error": "The order executed but could not be recorded; run a trade import."}
 
@@ -449,8 +465,10 @@ async def place_order(
 async def get_open_orders(
     symbol: Optional[str] = Query(None),
     current_user: User = Depends(require_not_guest),
+    db: Session = Depends(get_db),
 ):
     """Currently open (unfilled) orders on the caller's account."""
+    release_db(db)
     kwargs = {"symbol": clean_symbol(symbol)} if symbol else {}
     client = await get_user_client(current_user)
     orders = await run_sync(client.get_open_orders, **kwargs)
@@ -466,8 +484,10 @@ async def cancel_order(
     symbol: str,
     order_id: int,
     current_user: User = Depends(require_not_guest),
+    db: Session = Depends(get_db),
 ):
     """Cancel an open order on the caller's account."""
+    release_db(db)
     symbol = clean_symbol(symbol)
     client = await get_user_client(current_user)
     try:
@@ -485,8 +505,10 @@ async def get_order_history(
     symbol: str = Query(..., description="Order history requires a symbol"),
     limit: int = Query(50, ge=1, le=1000),
     current_user: User = Depends(require_not_guest),
+    db: Session = Depends(get_db),
 ):
     """Full order history (all statuses) for a symbol, straight from the caller's Binance account."""
+    release_db(db)
     symbol = clean_symbol(symbol)
     client = await get_user_client(current_user)
     orders = await run_sync(client.get_all_orders, symbol=symbol, limit=limit)
@@ -503,8 +525,10 @@ async def get_trade_fills(
     symbol: str = Query(..., description="Trade history requires a symbol"),
     limit: int = Query(50, ge=1, le=1000),
     current_user: User = Depends(require_not_guest),
+    db: Session = Depends(get_db),
 ):
     """Executed trade fills for a symbol, straight from the caller's Binance account."""
+    release_db(db)
     symbol = clean_symbol(symbol)
     client = await get_user_client(current_user)
     trades = await run_sync(client.get_my_trades, symbol=symbol, limit=limit)
