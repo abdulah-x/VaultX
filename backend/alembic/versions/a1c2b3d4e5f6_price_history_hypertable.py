@@ -77,20 +77,87 @@ def upgrade() -> None:
     )
 
 
+TICK_ARCHIVE_TABLE = 'price_history_ticks_archive'
+
+
+def _has_table(name: str) -> bool:
+    return op.get_bind().execute(
+        sa.text("SELECT to_regclass(:name) IS NOT NULL"), {'name': name}
+    ).scalar()
+
+
 def downgrade() -> None:
-    # Reverting a hypertable back into a plain table isn't a supported
-    # Timescale operation; this only reverts the column/PK shape, which is
-    # sufficient since the table has never held real rows outside dev/test.
-    op.drop_index('ix_price_history_asset_timestamp', table_name='price_history')
-    op.execute("ALTER TABLE price_history DROP CONSTRAINT price_history_pkey")
-    op.execute("ALTER TABLE price_history ADD PRIMARY KEY (id)")
-    op.drop_column('price_history', 'timestamp')
-    op.add_column(
+    """Back to the baseline's daily-snapshot table.
+
+    TimescaleDB has no operation that turns a hypertable back into a plain
+    table, and the partitioning column cannot be dropped from one, so the
+    hypertable is dropped and the baseline table is created again in its place.
+
+    What happens to the rows: every tick is first copied, unchanged, into the
+    plain table `price_history_ticks_archive`. The recreated `price_history` is
+    left EMPTY on purpose. The baseline shape has only a date per row, and this
+    revision's upgrade() gives every existing row the same `timestamp`
+    (now()), so rows put back here would stop a later re-upgrade at the unique
+    (asset_id, timestamp) constraint.
+
+    Upgrading again moves the archived ticks back into the hypertable and drops
+    the archive (revision f3a4b5c6d7e8). Until then the archive is the only
+    copy of the price history: do not drop it by hand.
+
+    What a downgrade through this revision loses for good: nothing in the
+    rows. Gone are the chunk layout and the `price_history_id_seq` position
+    (reset from the restored rows on re-upgrade). Nothing reads the archive, so
+    the application has no price history while the database is at the baseline.
+    """
+    if not _has_table('price_history'):
+        return
+
+    has_timestamp = _has_column('timestamp')
+    if has_timestamp:
+        if not _has_table(TICK_ARCHIVE_TABLE):
+            op.execute(
+                f"""
+                CREATE TABLE {TICK_ARCHIVE_TABLE} (
+                    id INTEGER NOT NULL,
+                    asset_id INTEGER NOT NULL,
+                    price_usd NUMERIC(20, 8) NOT NULL,
+                    volume_24h INTEGER,
+                    "timestamp" TIMESTAMP WITH TIME ZONE NOT NULL,
+                    created_at TIMESTAMP WITHOUT TIME ZONE
+                )
+                """
+            )
+        # Decompresses on the fly if an earlier downgrade step was skipped.
+        op.execute(
+            f"""
+            INSERT INTO {TICK_ARCHIVE_TABLE} (id, asset_id, price_usd, volume_24h, "timestamp", created_at)
+            SELECT id, asset_id, price_usd, volume_24h, "timestamp", created_at
+            FROM price_history
+            """
+        )
+        # An archive made for a table that turned out to be empty is noise.
+        if op.get_bind().execute(sa.text(f"SELECT NOT EXISTS (SELECT 1 FROM {TICK_ARCHIVE_TABLE})")).scalar():
+            op.execute(f"DROP TABLE {TICK_ARCHIVE_TABLE}")
+    elif _has_column('snapshot_date'):
+        # Already in the baseline shape.
+        return
+
+    # Drops the hypertable with its chunks, indexes and id sequence. A
+    # continuous aggregate still defined on it (revision c9d0e1f2a3b4 was not
+    # downgraded first) makes this fail instead of being dropped silently.
+    op.execute("DROP TABLE price_history")
+
+    op.create_table(
         'price_history',
-        sa.Column('snapshot_date', sa.Date(), nullable=False, server_default=sa.func.current_date()),
+        sa.Column('id', sa.Integer(), nullable=False),
+        sa.Column('asset_id', sa.Integer(), nullable=False),
+        sa.Column('price_usd', sa.DECIMAL(precision=20, scale=8), nullable=False),
+        sa.Column('volume_24h', sa.Integer(), nullable=True),
+        sa.Column('snapshot_date', sa.Date(), nullable=False),
+        sa.Column('snapshot_type', sa.String(length=20), nullable=True),
+        sa.Column('created_at', sa.DateTime(), nullable=True),
+        sa.ForeignKeyConstraint(['asset_id'], ['assets.id'], ondelete='CASCADE'),
+        sa.PrimaryKeyConstraint('id'),
     )
-    op.alter_column('price_history', 'snapshot_date', server_default=None)
-    op.add_column(
-        'price_history', sa.Column('snapshot_type', sa.String(20), nullable=True, server_default='daily')
-    )
+    op.create_index('ix_price_history_asset_id', 'price_history', ['asset_id'], unique=False)
     op.create_index('ix_price_history_snapshot_date', 'price_history', ['snapshot_date'], unique=False)

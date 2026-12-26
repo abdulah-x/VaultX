@@ -10,7 +10,7 @@ from .connection import (
 
 from .models import (
     User, UserSession, Asset, CurrentPrice, PriceHistory,
-    Trade, Holding, PerformanceMetric, AuditLog
+    Trade, Holding, AuditLog
 )
 
 __all__ = [
@@ -20,5 +20,5 @@ __all__ = [
 
     # Models
     "User", "UserSession", "Asset", "CurrentPrice", "PriceHistory",
-    "Trade", "Holding", "PerformanceMetric", "AuditLog"
+    "Trade", "Holding", "AuditLog"
 ]

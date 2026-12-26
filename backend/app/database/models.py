@@ -1,6 +1,6 @@
 from sqlalchemy import Column, Integer, String, Float, DateTime, Boolean, Text, ForeignKey, DECIMAL, Date, Index, PrimaryKeyConstraint, UniqueConstraint
 from sqlalchemy.orm import relationship
-from sqlalchemy.sql import func
+from sqlalchemy.sql import expression, func
 from .connection import Base
 import datetime
 
@@ -32,8 +32,9 @@ class User(Base):
     encrypted_api_secret = Column(Text)
     binance_testnet = Column(Boolean, default=True)
     
-    # Auto-sync settings
-    auto_sync_enabled = Column(Boolean, default=True)
+    # Auto-sync settings. Off until the user switches it on (PUT /api/sync/auto):
+    # connecting a Binance account does not start background syncing by itself.
+    auto_sync_enabled = Column(Boolean, default=False, server_default=expression.false())
     sync_interval_minutes = Column(Integer, default=60)
     last_sync_at = Column(DateTime)
     last_sync_status = Column(String(20), default='pending')
@@ -48,21 +49,50 @@ class User(Base):
     trades = relationship("Trade", back_populates="user", cascade="all, delete-orphan")
     holdings = relationship("Holding", back_populates="user", cascade="all, delete-orphan")
 
-# Logins and sign-ups look accounts up by lower(email) / lower(username).
-# Not unique: rows created before emails were normalized may differ only by
-# case (see AuthManager.find_user_by_identifier).
-Index("ix_users_email_lower", func.lower(User.email))
-Index("ix_users_username_lower", func.lower(User.username))
+# Logins and sign-ups look accounts up by lower(email) / lower(username), and
+# these make that case-insensitive uniqueness a database rule. Revision
+# d1e2f3a4b5c6 creates them only where the data allows: a database that still
+# holds rows differing only by case keeps the older non-unique
+# ix_users_email_lower / ix_users_username_lower until those rows are merged
+# (see AuthManager.find_user_by_identifier for how lookups cope meanwhile).
+Index("uq_users_email_lower", func.lower(User.email), unique=True)
+Index("uq_users_username_lower", func.lower(User.username), unique=True)
 
+# One row per sign-in (core/auth.py). The row is the refresh-token family:
+# the token is rotated in place, and revoking the row ends the session.
 class UserSession(Base):
     __tablename__ = "user_sessions"
-    
+
     id = Column(Integer, primary_key=True)
     user_id = Column(Integer, ForeignKey("users.id", ondelete="CASCADE"), nullable=False, index=True)
+    # Random public half of the session: the lookup key inside a refresh token
+    # and the `sid` claim of the access tokens issued for it. Not a credential.
     session_token = Column(String(255), nullable=False, unique=True, index=True)
+    # SHA-256 of the secret half of the current refresh token, and of the one
+    # it replaced (kept to tell a concurrent retry from a replayed token).
+    refresh_token_hash = Column(String(64))
+    previous_token_hash = Column(String(64))
+    rotated_at = Column(DateTime)
     device_info = Column(Text)
-    ip_address = Column(String(45))  # IPv6 support
+    ip_address = Column(String(45))  # where the session was created (IPv6 fits)
+    last_ip_address = Column(String(45))
+    last_used_at = Column(DateTime)
     expires_at = Column(DateTime, nullable=False)
+    revoked_at = Column(DateTime)
+    revoked_reason = Column(String(40))
+    created_at = Column(DateTime, default=func.now())
+
+# Accounts whose address was accepted without proof of ownership, because the
+# server could not send a verification email at the time (see
+# services/email_service.py::email_verification_required). `users.is_verified`
+# is true for them so the account is usable; this row is what still tells
+# "nobody has shown they own this address" apart from a verified one. Deleted
+# once ownership is proven (a code sent to the address, or Google sign-in).
+class EmailVerificationWaiver(Base):
+    __tablename__ = "email_verification_waivers"
+
+    user_id = Column(Integer, ForeignKey("users.id", ondelete="CASCADE"), primary_key=True)
+    reason = Column(String(30), nullable=False)  # 'registration', 'login', 'email_change'
     created_at = Column(DateTime, default=func.now())
 
 # Assets and Market Data
@@ -76,11 +106,7 @@ class Asset(Base):
     # Asset classification
     asset_type = Column(String(20), default='cryptocurrency')
     is_base_currency = Column(Boolean, default=False)
-    
-    # Display information
-    logo_url = Column(Text)
-    decimals = Column(Integer, default=8)
-    
+
     # Status
     is_active = Column(Boolean, default=True)
     
@@ -118,6 +144,12 @@ class PriceHistory(Base):
     __tablename__ = "price_history"
     # TimescaleDB requires the hypertable partitioning column (`timestamp`) to be
     # part of any primary key, hence the composite key instead of a plain `id` PK.
+    # Nothing reads `id`. Its 32-bit sequence cycles (revision b5c6d7e8f9a0), so
+    # it wraps to 1 after 2^31 ticks instead of failing every insert; that is
+    # safe because the key is (id, timestamp) and rows are dropped after a year.
+    # The column stays because TimescaleDB 2.17.2 loses rows on a multi-row
+    # INSERT ... ON CONFLICT DO NOTHING into compressed chunks once the table is
+    # left with a single unique index (measured; see that revision).
     #
     # UNIQUE, not just an index, on (asset_id, timestamp): a Redis Streams
     # redelivery (XAUTOCLAIM reclaiming a tick the writer already committed
@@ -125,6 +157,9 @@ class PriceHistory(Base):
     # with no error at all -- chart/backtest noise that grows quietly forever.
     # A unique constraint on a hypertable must include the partitioning column,
     # which timestamp already is here.
+    #
+    # Bulk writes go through data_pipeline/tick_store.py::insert_ticks, which
+    # notices a batch that stored fewer rows than it carried.
     __table_args__ = (
         PrimaryKeyConstraint("id", "timestamp"),
         UniqueConstraint("asset_id", "timestamp", name="uq_price_history_asset_timestamp"),
@@ -145,6 +180,25 @@ class PriceHistory(Base):
 
     # Relationship
     asset = relationship("Asset", back_populates="price_history")
+
+# One closing price per asset per UTC day, kept for good
+# (services/analytics/historic_prices.py reads it, services/binance/
+# daily_closes.py fills it from Binance's public daily candles). price_history
+# cannot hold this: its retention policy drops everything older than a year,
+# and the daily-close continuous aggregate follows it. A trade from three years
+# ago still has to be valued at that day's price.
+class HistoricDailyClose(Base):
+    __tablename__ = "historic_daily_closes"
+
+    asset_id = Column(Integer, ForeignKey("assets.id", ondelete="CASCADE"), primary_key=True)
+    # The UTC day the candle covers; `close_usd` is the price at its end
+    # (00:00 UTC of the next day).
+    day = Column(Date, primary_key=True)
+    close_usd = Column(DECIMAL(20, 8), nullable=False)
+    # Where the price came from, e.g. "binance:BNBUSDT".
+    source = Column(String(50), nullable=False)
+    created_at = Column(DateTime, default=func.now())
+
 
 # Trading and Transactions
 class Trade(Base):
@@ -262,47 +316,77 @@ class Holding(Base):
     user = relationship("User", back_populates="holdings")
     asset = relationship("Asset")
 
-# Analytics and Performance
-class PerformanceMetric(Base):
-    __tablename__ = "performance_metrics"
-    
+# Deposits and withdrawals (services/ledger/transfers.py)
+class Transfer(Base):
+    __tablename__ = "transfers"
+    __table_args__ = (
+        # One row per source record. Binance ids are only unique within a
+        # direction (deposit ids and withdrawal ids are separate sequences), so
+        # the direction is part of the key. Manual rows carry a generated id.
+        UniqueConstraint(
+            "user_id", "source", "direction", "external_id",
+            name="uq_transfers_user_source_direction_external_id",
+        ),
+        Index("ix_transfers_user_occurred", "user_id", "occurred_at"),
+    )
+
     id = Column(Integer, primary_key=True)
-    user_id = Column(Integer, ForeignKey("users.id", ondelete="CASCADE"), nullable=False, index=True)
-    
-    # Time period
-    period_start = Column(Date, nullable=False)
-    period_end = Column(Date, nullable=False)
-    period_type = Column(String(20), nullable=False)
-    
-    # Portfolio performance
-    starting_value_usd = Column(DECIMAL(20, 8), nullable=False)
-    ending_value_usd = Column(DECIMAL(20, 8), nullable=False)
-    
-    # Returns
-    absolute_return_usd = Column(DECIMAL(20, 8))
-    percentage_return = Column(DECIMAL(10, 4))
-    
-    # Trading activity
-    total_trades = Column(Integer, default=0)
-    total_volume_usd = Column(DECIMAL(20, 8), default=0)
-    
-    # Best and worst performers
-    best_performing_asset = Column(String(20))
-    best_performer_return = Column(DECIMAL(10, 4))
-    worst_performing_asset = Column(String(20))
-    worst_performer_return = Column(DECIMAL(10, 4))
-    
+    user_id = Column(Integer, ForeignKey("users.id", ondelete="CASCADE"), nullable=False)
+    asset_id = Column(Integer, ForeignKey("assets.id"), nullable=False, index=True)
+
+    direction = Column(String(10), nullable=False)  # 'deposit', 'withdrawal'
+    amount = Column(DECIMAL(20, 8), nullable=False)
+    fee = Column(DECIMAL(20, 8), nullable=False, default=0)  # in the transferred asset
+    network = Column(String(50))
+    tx_id = Column(String(255))
+
+    status = Column(String(20), nullable=False, default='completed')  # completed/pending/failed/cancelled/rejected
+    source_status = Column(String(20))  # the status exactly as the source reported it
+
+    occurred_at = Column(DateTime, nullable=False)  # naive UTC: when the transfer was created
+    completed_at = Column(DateTime)
+
+    source = Column(String(20), nullable=False)  # 'binance', 'manual'
+    external_id = Column(String(150), nullable=False)
+
+    # amount x the asset's USD price around occurred_at; NULL when no price was known
+    usd_value = Column(DECIMAL(20, 8))
+
+    notes = Column(Text)
     created_at = Column(DateTime, default=func.now())
-    
-    # Relationships
-    user = relationship("User")
+    updated_at = Column(DateTime, default=func.now(), onupdate=func.now())
+
+    asset = relationship("Asset")
+
+# One row per trade/transfer import run, so "when did I last import, and what
+# happened" has an answer (GET /api/trades/import/status, GET /api/transfers).
+class ImportRun(Base):
+    __tablename__ = "import_runs"
+    __table_args__ = (
+        Index("ix_import_runs_user_kind_finished", "user_id", "kind", "finished_at"),
+    )
+
+    id = Column(Integer, primary_key=True)
+    user_id = Column(Integer, ForeignKey("users.id", ondelete="CASCADE"), nullable=False)
+
+    kind = Column(String(20), nullable=False)    # 'trades', 'transfers'
+    source = Column(String(20), nullable=False)  # 'binance_api', 'csv', 'binance'
+    status = Column(String(20), nullable=False)  # 'success', 'partial', 'failed'
+
+    started_at = Column(DateTime, nullable=False)
+    finished_at = Column(DateTime, nullable=False)
+
+    imported_count = Column(Integer, nullable=False, default=0)
+    updated_count = Column(Integer, nullable=False, default=0)
+    skipped_count = Column(Integer, nullable=False, default=0)
+    error_message = Column(Text)
 
 # System and Audit
 class AuditLog(Base):
     __tablename__ = "audit_logs"
     
     id = Column(Integer, primary_key=True)
-    user_id = Column(Integer, ForeignKey("users.id"), index=True)
+    user_id = Column(Integer, ForeignKey("users.id", ondelete="SET NULL"), index=True)
 
     # Action details
     action_type = Column(String(50), nullable=False)

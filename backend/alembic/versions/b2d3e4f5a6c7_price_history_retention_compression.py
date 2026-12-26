@@ -44,4 +44,12 @@ def upgrade() -> None:
 def downgrade() -> None:
     op.execute("SELECT remove_retention_policy('price_history', if_exists => TRUE)")
     op.execute("SELECT remove_compression_policy('price_history', if_exists => TRUE)")
+    # Compression cannot be switched off while a chunk is still compressed
+    # ("cannot disable compression on hypertable with compressed chunks"), so
+    # every chunk is decompressed first. No rows are lost; the table grows back
+    # to its uncompressed size, and on a large history this rewrite is the slow
+    # part of the downgrade.
+    op.execute(
+        "SELECT decompress_chunk(c, if_compressed => true) FROM show_chunks('price_history') c"
+    )
     op.execute("ALTER TABLE price_history SET (timescaledb.compress = false)")
