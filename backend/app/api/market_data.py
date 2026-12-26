@@ -62,6 +62,11 @@ _KLINES_TTL_SECONDS = {"1s": 1.0, "1m": 5.0, "3m": 10.0, "5m": 10.0, "15m": 20.0
 _KLINES_TTL_HOURLY = 30.0   # 1h .. 12h candles
 _KLINES_TTL_DAILY = 60.0    # 1d and longer
 _CACHE_MAX_ENTRIES = 512
+# Expired answers are dropped this often. Without it they stayed until the
+# table was full: up to 512 order books (1,000 levels a side each) per process,
+# seconds-old and never read again.
+_CACHE_SWEEP_SECONDS = 5.0
+_cache_sweep = {"next": 0.0}
 
 _CacheKey = Tuple[Any, ...]
 _market_cache: Dict[_CacheKey, Tuple[float, Any]] = {}
@@ -77,7 +82,8 @@ def klines_ttl(interval: str) -> float:
 
 def _remember(key: _CacheKey, value: Any, ttl: float) -> None:
     now = time.monotonic()
-    if len(_market_cache) >= _CACHE_MAX_ENTRIES:
+    if len(_market_cache) >= _CACHE_MAX_ENTRIES or now >= _cache_sweep["next"]:
+        _cache_sweep["next"] = now + _CACHE_SWEEP_SECONDS
         for stale in [k for k, (expires, _) in _market_cache.items() if expires <= now]:
             _market_cache.pop(stale, None)
         if len(_market_cache) >= _CACHE_MAX_ENTRIES:

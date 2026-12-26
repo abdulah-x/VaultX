@@ -18,17 +18,20 @@ import logging
 from core.dependencies import get_db, get_current_active_user
 from core.decimal_utils import ZERO, percent, stringify_decimals
 from database.models import User, Trade
-from services.analytics.symbols import resolve_symbol
+from services.analytics.symbols import USD_QUOTE_ASSETS, resolve_symbol
 from services.analytics.trade_stats import fee_breakdown
 from services.analytics.valuation import (
+    TRANSFER_DEPOSIT,
     AccountPnL,
     commission_prices,
     load_account_pnl,
+    merged_events,
     realized_totals,
+    transfer_quantity,
     unpriced_fields,
     usd_volume,
 )
-from api.portfolio import json_response, symbol_key, user_payload
+from api.portfolio import CACHED_DAY_WINDOWS, json_response, user_payload
 
 router = APIRouter()
 logger = logging.getLogger(__name__)
@@ -131,38 +134,141 @@ class AdvancedPnLCalculator:
         The replay always starts from the first trade, so a SELL inside the
         window is matched against buys that predate it; `period_*` fields then
         report only what happened inside the window. A trade whose quote asset
-        has no USD price cannot be costed and is left out (and counted).
+        has no USD price at the time (services/analytics/historic_prices.py)
+        cannot be costed: it is counted in `non_usd_trades_excluded`, books no
+        P&L, and only takes what it spent or sold out of the tracked position.
+
+        Fees follow `trade_import.replay_realized_pnl` exactly: none changes
+        the P&L of its own trade. A fee in the base asset or in the quote coin
+        of a pair not quoted in dollars changes how much of that coin is left,
+        a fee in a third coin leaves that coin's tracked position at its
+        average cost, and a fee in a USD stablecoin moves nothing.
+
+        Completed deposits and withdrawals are part of the same replay, by the
+        rule in `services/analytics/valuation.py`: a deposit is acquired at
+        its USD value at the time, a withdrawal takes its amount plus its fee
+        out at average cost with no P&L. A deposit whose USD value is unknown
+        cannot be costed and is left out (and counted), like such a trade.
         """
         converter = account.converter
         state: Dict[int, Dict[str, Any]] = {}
         excluded = 0
+        transfers_counted = 0
+        deposits_excluded = 0
 
-        for trade in account.trades:
+        tracked: Dict[str, Dict[str, Any]] = {}  # the same entries, by symbol
+
+        def entry(asset_id: int) -> Dict[str, Any]:
+            s = state.get(asset_id)
+            if s is None:
+                s = state[asset_id] = {
+                    "position": ZERO, "average_cost": ZERO,
+                    "realized_pnl": ZERO, "period_realized_pnl": ZERO,
+                    "period_bought": ZERO, "period_sold": ZERO,
+                    "period_trade_count": 0, "trade_count": 0,
+                    "unmatched_sell_quantity": ZERO,
+                }
+                tracked[converter.symbol(asset_id)] = s
+            return s
+
+        def acquire(s: Dict[str, Any], received: Decimal, cost_usd: Decimal) -> None:
+            if received <= 0:
+                return
+            held_cost = s["position"] * s["average_cost"]
+            s["position"] += received
+            s["average_cost"] = (held_cost + cost_usd) / s["position"]
+
+        def remove(s: Dict[str, Any], quantity: Decimal) -> None:
+            """Take quantity out at its average cost: no P&L is booked."""
+            s["position"] = max(s["position"] - quantity, ZERO)
+
+        for is_transfer, trade in merged_events(account.trades, account.transfers):
+            if is_transfer:
+                transfer = trade
+                if converter.symbol(transfer.asset_id) in USD_QUOTE_ASSETS:
+                    continue  # cash, like the stablecoin leg of a trade
+                moved = transfer_quantity(transfer.direction, transfer.amount, transfer.fee)
+                if moved <= 0:
+                    continue
+                if transfer.direction == TRANSFER_DEPOSIT:
+                    cost_usd = converter.transfer_usd(transfer)
+                    if cost_usd is None:
+                        deposits_excluded += 1
+                        continue
+                    acquire(entry(transfer.asset_id), moved, cost_usd)
+                else:
+                    remove(entry(transfer.asset_id), moved)
+                transfers_counted += 1
+                continue
+
+            # Which coin the fee was charged in decides what it moves.
+            commission = getattr(trade, "commission", None) or ZERO
+            fee_asset = getattr(trade, "commission_asset", None)
+            quote_id = trade.quote_asset_id
+            quote_symbol = converter.symbol(quote_id) if quote_id is not None else None
+            base_fee = quote_fee = ZERO
+            if commission > 0 and fee_asset:
+                if fee_asset == converter.symbol(trade.base_asset_id):
+                    base_fee = commission
+                elif fee_asset in USD_QUOTE_ASSETS:
+                    pass  # cash
+                elif fee_asset == quote_symbol:
+                    quote_fee = commission
+                elif fee_asset in tracked:
+                    # A third coin: gone at its average cost, priced or not.
+                    remove(tracked[fee_asset], commission)
+
             price = converter.price_usd(trade)
             if price is None or trade.quantity is None:
                 excluded += 1
+                # Not valued, but it still happened. What left the account
+                # leaves the replay too, at average cost and with no P&L, as
+                # in trade_import.replay_realized_pnl: otherwise a later sale
+                # would be matched against coins that were already gone. What
+                # arrived has no known cost and is not tracked.
+                if trade.quantity is not None:
+                    if trade.side == "BUY":
+                        spent = state.get(trade.quote_asset_id)
+                        if spent is not None:
+                            remove(spent, (trade.quote_quantity or ZERO) + quote_fee)
+                    else:
+                        sold = state.get(trade.base_asset_id)
+                        if sold is not None:
+                            remove(sold, trade.quantity + base_fee)
                 continue
 
-            s = state.setdefault(trade.base_asset_id, {
-                "position": ZERO, "average_cost": ZERO,
-                "realized_pnl": ZERO, "period_realized_pnl": ZERO,
-                "period_bought": ZERO, "period_sold": ZERO,
-                "period_trade_count": 0, "trade_count": 0,
-                "unmatched_sell_quantity": ZERO,
-            })
+            s = entry(trade.base_asset_id)
             in_period = window_start is None or trade.executed_at >= window_start
             quantity = trade.quantity
+            # The dollar value of the trade is its recorded quote amount (what
+            # the replay uses); price x quantity only when that is missing.
+            value_usd = converter.quote_usd(trade)
+            if value_usd is None:
+                value_usd = quantity * price
+            elif quantity > 0:
+                price = value_usd / quantity
+            # The same rules as trade_import.replay_realized_pnl, so this
+            # section cannot disagree with the recorded realized P&L:
+            # a fee charged in the traded asset changes how much of it is
+            # held, and on a pair not quoted in dollars the quote asset moves
+            # too (buying ETH with BTC spends BTC; selling ETH for BTC
+            # acquires BTC at its dollar value). No P&L is booked on that leg.
+            # A fee in that quote coin leaves that many fewer of them.
+            quote_moves = quote_id is not None and quote_symbol not in USD_QUOTE_ASSETS
+            quote_quantity = trade.quote_quantity
+            if quote_quantity is None and trade.price is not None:
+                quote_quantity = quantity * trade.price
+
             s["trade_count"] += 1
             if in_period:
                 s["period_trade_count"] += 1
 
             if trade.side == "BUY":
-                held_cost = s["position"] * s["average_cost"]
-                s["position"] += quantity
-                if s["position"] > 0:
-                    s["average_cost"] = (held_cost + quantity * price) / s["position"]
+                acquire(s, quantity - base_fee, value_usd)
                 if in_period:
-                    s["period_bought"] += quantity * price
+                    s["period_bought"] += value_usd
+                if quote_moves and (quote_quantity or quote_fee):
+                    remove(entry(quote_id), (quote_quantity or ZERO) + quote_fee)
             else:  # SELL
                 # Only the quantity matched against the tracked position
                 # realizes P&L; the rest was never bought in this history.
@@ -171,9 +277,13 @@ class AdvancedPnLCalculator:
                 s["position"] -= matched
                 s["realized_pnl"] += gain
                 s["unmatched_sell_quantity"] += quantity - matched
+                if base_fee > 0:
+                    remove(s, base_fee)
                 if in_period:
                     s["period_realized_pnl"] += gain
                     s["period_sold"] += matched * price
+                if quote_moves and quote_quantity:
+                    acquire(entry(quote_id), quote_quantity - quote_fee, value_usd)
 
         price_by_asset = {p.asset_id: p.price for p in account.positions}
         assets = []
@@ -222,6 +332,8 @@ class AdvancedPnLCalculator:
             "total_pnl": realized + unrealized,
             "unpriced_assets": sorted(unpriced),
             "non_usd_trades_excluded": excluded,
+            "transfers_counted": transfers_counted,
+            "deposits_without_usd_value": deposits_excluded,
             "assets": sorted(assets, key=lambda a: a["symbol"]),
         }
 
@@ -347,10 +459,15 @@ def _comprehensive_payload(db: Session, user_id: int, symbol: Optional[str], day
 
     /pnl/advanced-summary and /pnl/performance are subsets of it, so a
     dashboard that asks for all three replays the trade history once.
+
+    Cached for the unfiltered analysis over a common window only (`days` runs
+    to 3650 and `symbol` is free text: a key per combination would be
+    unbounded); anything else is computed for the request and not stored.
     """
     return user_payload(
-        db, user_id, "pnl_comprehensive", (days, symbol_key(symbol)),
+        db, user_id, "pnl_comprehensive", (days,),
         lambda: pnl_calculator.calculate_comprehensive_pnl(user_id, db, symbol, days),
+        cacheable=not symbol and days in CACHED_DAY_WINDOWS,
     )
 
 

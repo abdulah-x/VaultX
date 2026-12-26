@@ -2,19 +2,37 @@
 Tax & audit exports — CSV / PDF downloads of spot history.
 
 Two endpoints:
-- /api/export/transactions : the user's stored trades (always available).
+- /api/export/transactions : the user's stored trades.
 - /api/export/tax          : trades + deposits + withdrawals + conversions,
   laid out for tax.
 
-Deposits, withdrawals, and conversions are fetched live from the CALLING USER's
-own Binance account and are best-effort — a user with no connected account (or
-a guest), or a testnet key, still gets the export of their stored trades, and
-the `X-Export-Warnings` header lists what is missing. Conversions cover both the
-Convert tradeFlow endpoint and the dust log (small balances swept into BNB),
-since both are disposals that a tax report has to account for.
+Both are built from what the account has STORED, whatever its source: trades
+imported from Binance, from a CSV file or entered by hand, and the completed
+deposits and withdrawals of the `transfers` table (imported or entered by
+hand). So an account that never connected Binance gets its full report, and an
+account with nothing recorded gets a valid file with the header row only. The
+USD figures come from the shared rules and nowhere else: a trade's realized
+P&L is its stored `Trade.realized_pnl_usd`, its USD value is
+`QuoteConverter.quote_usd`, a transfer's USD value is the one stored with it.
+A figure that is unknown is an empty cell, never 0.
 
-Binance bounds the time span of each history call (90 days for deposits and
-withdrawals, 30 for convert), so every source is fetched in windows and paged.
+Conversions (the Convert tradeFlow endpoint and the dust log, small balances
+swept into BNB) are disposals a tax report has to account for, and they are
+stored nowhere: they exist only on Binance. They are the one part still
+fetched live, from the CALLING USER's own Binance account, for accounts that
+have one connected, and are best-effort: when a source cannot be read the
+export is still delivered and the `X-Export-Warnings` header names what is
+missing. An account with no Binance connection has no conversions to miss, so
+it gets no warning. Guest sessions never trigger a live call.
+
+Binance bounds the time span of each convert-history call (30 days), so it is
+fetched in windows. The requested range is bounded for the same reason and to
+bound the size of a report: nothing before `EXPORT_EARLIEST`, nothing past
+tomorrow (UTC), and at most `TAX_MAX_SPAN_DAYS` per tax export.
+
+A PDF is rendered by at most `PDF_RENDER_SLOTS` requests per process at a time,
+one per user; a request that cannot get a slot within a few seconds is answered
+429 `RATE_LIMITED` with `Retry-After` instead of holding a worker thread.
 
 All timestamps are UTC, written as ISO-8601 with a trailing Z.
 """
@@ -22,7 +40,8 @@ import csv
 import io
 import logging
 import re
-import threading
+import time
+from contextlib import nullcontext
 from datetime import datetime, timedelta, timezone
 from decimal import Decimal
 from typing import Optional, Tuple
@@ -32,11 +51,14 @@ from fastapi.responses import StreamingResponse, Response
 from sqlalchemy.orm import Session
 from starlette.concurrency import run_in_threadpool
 
+from api.portfolio import ConcurrencyGate
 from core.dependencies import get_db, get_current_active_user
 from core.errors import APIError, ValidationError
 from core.guest import is_guest_user
 from database.models import User, Trade, Asset
+from services.analytics.valuation import QuoteConverter
 from services.binance.client import get_user_client, ms_from_utc, run_sync
+from services.ledger.transfers import load_transfers
 
 router = APIRouter()
 logger = logging.getLogger(__name__)
@@ -45,17 +67,30 @@ TRADE_COLUMNS = [
     "executed_at", "symbol", "side", "order_type", "quantity", "price",
     "quote_quantity", "commission", "commission_asset", "realized_pnl_usd",
 ]
+# usd_value: what the row's amount was worth in USD when it happened (a trade's
+# quote amount, a transfer's amount). realized_pnl_usd: only on a SELL. Both are
+# empty when unknown.
 TAX_COLUMNS = [
     "record_type", "datetime", "asset", "side", "amount", "price",
     "quote_amount", "quote_asset", "fee", "fee_asset", "status", "reference",
+    "usd_value", "realized_pnl_usd",
 ]
 
-# Binance rejects wider spans: convert/tradeFlow 30 days, deposit and withdrawal
-# history "less than 90 days".
+# Binance rejects wider spans: convert/tradeFlow 30 days.
 CONVERT_WINDOW_DAYS = 30
-TRANSFER_WINDOW_DAYS = 89
-TRANSFER_PAGE_LIMIT = 1000
 CONVERT_PAGE_LIMIT = 1000
+
+# Requested ranges. Binance opened in July 2017, so nothing can predate that
+# year; an end date may run one day past today (UTC) so that "today" in any
+# time zone is accepted.
+EXPORT_EARLIEST = datetime(2017, 1, 1, tzinfo=timezone.utc)
+EXPORT_FUTURE_SLACK = timedelta(days=1)
+# Three tax years (with a leap day) per tax export. For an account with Binance
+# connected every 30 days of it is one convert-history call, made one after the
+# other while the request waits.
+TAX_MAX_SPAN_DAYS = 1096
+# Hard ceiling on the windows one source is fetched in, whatever the range.
+MAX_UPSTREAM_WINDOWS = 40
 
 _PLAIN_NUMBER = re.compile(r"^[+-]?\d+(\.\d+)?$")
 _FORMULA_PREFIXES = ("=", "+", "-", "@", "\t", "\r")
@@ -102,29 +137,59 @@ def _plain(value) -> str:
         return str(value)
 
 
+def _bounded_utc(value: datetime, name: str, latest: datetime) -> datetime:
+    """`value` as aware UTC, or a 422 when it lies outside what an export can cover."""
+    earliest_text = f"{EXPORT_EARLIEST:%Y-%m-%d}"
+    try:
+        moment = _utc(value)
+    except (OverflowError, ValueError):
+        # Year 1 or 9999 with a UTC offset has no UTC equivalent.
+        raise ValidationError(
+            f"{name} is out of range: use a date between {earliest_text} and today"
+        )
+    if moment < EXPORT_EARLIEST:
+        raise ValidationError(f"{name} must not be earlier than {earliest_text}")
+    if moment > latest:
+        raise ValidationError(f"{name} must not be in the future")
+    return moment
+
+
 def resolve_range(start_date: Optional[datetime], end_date: Optional[datetime],
-                  default_days: Optional[int] = None) -> Tuple[Optional[datetime], Optional[datetime]]:
+                  default_days: Optional[int] = None,
+                  max_span_days: Optional[int] = None) -> Tuple[Optional[datetime], Optional[datetime]]:
     """Normalize a requested range to aware-UTC [start, end) bounds.
 
     The end date is inclusive: a date with no time of day covers that whole day,
     so start_date == end_date selects one full day. An end with a time of day is
-    included to the millisecond. Raises ValidationError for a reversed range.
+    included to the millisecond.
+
+    Raises ValidationError (422) for a date before `EXPORT_EARLIEST`, a start
+    after now, an end later than tomorrow (UTC), a reversed range, and a range
+    longer than `max_span_days` when that is given.
     """
-    start = _utc(start_date) if start_date else None
+    now = datetime.now(timezone.utc)
+    start = _bounded_utc(start_date, "start_date", now) if start_date else None
     end = None
     if end_date:
-        end = _utc(end_date)
+        # Checked before any arithmetic: adding a day to 9999-12-31 overflows.
+        end = _bounded_utc(end_date, "end_date", now + EXPORT_FUTURE_SLACK)
         if end_date.time() == datetime.min.time():
             end = end + timedelta(days=1)
         else:
             end = end + timedelta(milliseconds=1)
     if default_days is not None:
         if end is None:
-            end = datetime.now(timezone.utc)
+            end = now
         if start is None:
-            start = end - timedelta(days=default_days)
-    if start is not None and end is not None and start >= end:
-        raise ValidationError("start_date must not be after end_date")
+            start = max(end - timedelta(days=default_days), EXPORT_EARLIEST)
+    if start is not None and end is not None:
+        if start >= end:
+            raise ValidationError("start_date must not be after end_date")
+        if max_span_days is not None and end - start > timedelta(days=max_span_days, milliseconds=1):
+            raise ValidationError(
+                f"Date range too long: at most {max_span_days} days per export. "
+                "Pass start_date and end_date for a shorter period and export the rest separately."
+            )
     return start, end
 
 
@@ -133,8 +198,15 @@ def _naive(dt: Optional[datetime]) -> Optional[datetime]:
     return _utc(dt).replace(tzinfo=None) if dt is not None else None
 
 
-def _trade_rows(db: Session, user_id: int, start: datetime = None, end: datetime = None):
-    """Stored trades with start <= executed_at < end."""
+def _trade_rows(db: Session, user_id: int, start: datetime = None, end: datetime = None,
+                with_usd_value: bool = False):
+    """Stored trades with start <= executed_at < end.
+
+    `with_usd_value` adds `usd_value`, the quote amount in USD by the shared
+    rule (`QuoteConverter.quote_usd`: the amount itself for a USD stablecoin
+    quote, otherwise at the quote asset's price around the trade), empty when
+    that is unknown. Two extra statements for the whole export.
+    """
     # Plain column rows: an export reads thousands of trades and never needs
     # them as ORM entities.
     query = db.query(
@@ -150,8 +222,10 @@ def _trade_rows(db: Session, user_id: int, start: datetime = None, end: datetime
     trades = query.order_by(Trade.executed_at, Trade.id).all()
     asset_ids = {t.base_asset_id for t in trades} | {t.quote_asset_id for t in trades}
     symbols = dict(db.query(Asset.id, Asset.symbol).filter(Asset.id.in_(asset_ids)).all()) if asset_ids else {}
+    converter = QuoteConverter(db).seed(symbols=symbols).preload(trades) if with_usd_value and trades else None
     for t in trades:
         yield {
+            "usd_value": _plain(converter.quote_usd(t)) if converter is not None else "",
             "executed_at": _iso(t.executed_at),
             "symbol": t.symbol,
             "side": t.side,
@@ -176,6 +250,16 @@ def _tax_row(**fields):
 
 
 def _windows(start: datetime, end: datetime, days: int):
+    """Consecutive [start, end) windows of at most `days` days covering the range.
+
+    Raises ValueError for a range that needs more than `MAX_UPSTREAM_WINDOWS`
+    windows, before any of them is yielded: each window is at least one call to
+    Binance, and a partly fetched source would read as a complete one.
+    `resolve_range` keeps valid requests far below the ceiling.
+    """
+    needed = -(-(end - start) // timedelta(days=days))  # ceiling division
+    if needed > MAX_UPSTREAM_WINDOWS:
+        raise ValueError(f"range needs {needed} windows of {days} days; the limit is {MAX_UPSTREAM_WINDOWS}")
     window_start = start
     while window_start < end:
         window_end = min(window_start + timedelta(days=days), end)
@@ -183,59 +267,38 @@ def _windows(start: datetime, end: datetime, days: int):
         window_start = window_end
 
 
-async def _paged_transfers(method, list_key: str, start: datetime, end: datetime):
-    """Deposit/withdrawal history over any range: 89-day windows, offset-paged."""
-    records = []
-    for window_start, window_end in _windows(start, end, TRANSFER_WINDOW_DAYS):
-        offset = 0
-        while True:
-            page = await run_sync(
-                method,
-                startTime=ms_from_utc(window_start),
-                # endTime is inclusive on Binance; windows must not overlap.
-                endTime=ms_from_utc(window_end) - 1,
-                offset=offset,
-                limit=TRANSFER_PAGE_LIMIT,
-            ) or []
-            if not isinstance(page, list):
-                page = page.get(list_key, [])
-            records.extend(page)
-            if len(page) < TRANSFER_PAGE_LIMIT:
-                break
-            offset += len(page)
-    return records
+def _stored_moment(text: Optional[str]) -> str:
+    """A transfer's `occurred_at` (ISO 8601 with a trailing Z, as
+    `services.ledger.transfers.load_transfers` gives it) in the export's own
+    fixed-width format, so every row sorts as text."""
+    if not text:
+        return ""
+    return _iso(datetime.fromisoformat(text.rstrip("Z")))
 
 
-async def _deposit_rows(client, start: datetime, end: datetime):
-    deposits = await _paged_transfers(client.get_deposit_history, "depositList", start, end)
-    return [
-        _tax_row(
-            record_type="DEPOSIT",
-            datetime=_iso_from_binance(d.get("insertTime")),
-            asset=d.get("coin", ""),
-            amount=_plain(d.get("amount", "")),
-            status=str(d.get("status", "")),
-            reference=str(d.get("txId", "") or ""),
+def _transfer_rows(db: Session, user_id: int, start: datetime, end: datetime):
+    """Stored deposits and withdrawals with start <= occurred_at < end.
+
+    Completed ones only: a pending, failed or cancelled transfer moved no
+    balance, and it is the completed ones the cost basis is built on. The fee
+    is in the transferred asset. `usd_value` is the value stored with the
+    transfer, empty when none was.
+    """
+    for t in load_transfers(db, user_id, start, end):
+        fee = t["fee"] if t["fee"] else None
+        yield _tax_row(
+            record_type="DEPOSIT" if t["direction"] == "deposit" else "WITHDRAWAL",
+            datetime=_stored_moment(t["occurred_at"]),
+            asset=t["asset"],
+            amount=_plain(t["amount"]),
+            fee=_plain(fee),
+            fee_asset=t["asset"] if fee else "",
+            status=t["status"],
+            # A manual transfer's external id is generated: it identifies
+            # nothing outside this application.
+            reference=t["tx_id"] or (t["external_id"] if t["source"] != "manual" else "") or "",
+            usd_value=_plain(t["usd_value"]),
         )
-        for d in deposits
-    ]
-
-
-async def _withdrawal_rows(client, start: datetime, end: datetime):
-    withdrawals = await _paged_transfers(client.get_withdraw_history, "withdrawList", start, end)
-    return [
-        _tax_row(
-            record_type="WITHDRAWAL",
-            datetime=_iso_from_binance(w.get("applyTime")),
-            asset=w.get("coin", ""),
-            amount=_plain(w.get("amount", "")),
-            fee=_plain(w.get("transactionFee", "")),
-            fee_asset=w.get("coin", "") if w.get("transactionFee") not in (None, "") else "",
-            status=str(w.get("status", "")),
-            reference=str(w.get("txId") or w.get("id") or ""),
-        )
-        for w in withdrawals
-    ]
 
 
 async def _convert_window(client, start_ms: int, end_ms: int):
@@ -340,7 +403,8 @@ def _csv_response(columns, rows, filename):
 def _latin1(text) -> str:
     """fpdf's built-in Helvetica is latin-1 only.
 
-    Row data comes from Binance (asset names, txIds, statuses), so a single
+    Row data comes from Binance and from what users typed in (asset names,
+    txIds, statuses), so a single
     non-latin-1 character anywhere would otherwise raise and 500 the whole
     export. Substitute rather than fail — a mangled character in one cell beats
     losing the report.
@@ -499,24 +563,77 @@ def _pdf_response(title, columns, rows, filename):
 # Rendering a PDF is pure Python under the GIL: twenty at once take as long in
 # total as twenty in a row, but every one of them then finishes last. A couple
 # at a time per process lets the early ones return early.
-_PDF_RENDER_SLOTS = threading.BoundedSemaphore(2)
+PDF_RENDER_SLOTS = 2
+# How long a PDF request may wait for a render slot before it is answered 429.
+PDF_RENDER_WAIT_SECONDS = 5.0
+
+# Per process: two renders at a time, one per user, so a single account never
+# holds both slots. A user's second PDF request waits for their first (for
+# PDF_RENDER_WAIT_SECONDS at most); a third is refused at once, as is any
+# request that would be the ninth thread waiting here. Requests used to queue
+# on a semaphore inside the threadpool with no bound: 90 exports from one
+# account parked every worker thread and other users' requests timed out.
+_PDF_GATE = ConcurrencyGate(
+    "PDF export", slots=PDF_RENDER_SLOTS, owner_slots=1, owner_in_flight=2,
+    max_waiting=8, retry_after=2,
+)
 
 
-def _export_response(format: str, title, columns, rows, filename):
+def _pdf_admission(format: str, user_id: int):
+    """Counts a PDF request as in flight for its user from the first line of
+    the handler, so one that is refused costs neither a query nor a render."""
+    return _PDF_GATE.admitted(user_id) if format == "pdf" else nullcontext()
+
+
+def _export_response(format: str, title, columns, rows, filename, user_id: Optional[int] = None):
     """Build the download body. Blocking and CPU-bound (the PDF especially):
-    call it from a worker thread, after the database session has been released."""
+    call it from a worker thread, after the database session has been released.
+
+    A PDF waits for a render slot for PDF_RENDER_WAIT_SECONDS at most and
+    raises RateLimitError (429) after that.
+    """
     if format == "csv":
         return _csv_response(columns, rows, filename)
-    with _PDF_RENDER_SLOTS:
+    with _PDF_GATE.slot(user_id, time.monotonic() + PDF_RENDER_WAIT_SECONDS):
         return _pdf_response(title, columns, rows, filename)
 
 
 def _load_trade_rows(db: Session, user_id: int, start, end):
     """Read the trades, then give the connection back: nothing after this point
-    (Binance calls, CSV/PDF rendering) needs the database, and a PDF can take
-    seconds to render."""
+    (CSV/PDF rendering) needs the database, and a PDF can take seconds to
+    render."""
     try:
         return list(_trade_rows(db, user_id, start, end))
+    finally:
+        db.close()
+
+
+def _load_tax_rows(db: Session, user_id: int, start, end):
+    """Everything the tax sheet takes from the database (trades, deposits,
+    withdrawals), then give the connection back: nothing after this point
+    (Binance calls, CSV/PDF rendering) needs it."""
+    try:
+        rows = [
+            _tax_row(
+                record_type="TRADE",
+                datetime=t["executed_at"],
+                asset=t["base_asset"] or t["symbol"],
+                side=t["side"],
+                amount=t["quantity"],
+                price=t["price"],
+                quote_amount=t["quote_quantity"],
+                quote_asset=t["quote_asset"],
+                fee=t["commission"],
+                fee_asset=t["commission_asset"],
+                status=t["status"],
+                reference=t["reference"],
+                usd_value=t["usd_value"],
+                realized_pnl_usd=t["realized_pnl_usd"],
+            )
+            for t in _trade_rows(db, user_id, start, end, with_usd_value=True)
+        ]
+        rows.extend(_transfer_rows(db, user_id, start, end))
+        return rows
     finally:
         db.close()
 
@@ -533,9 +650,11 @@ def export_transactions(
     # A plain `def`: the query and the rendering are blocking, so FastAPI runs
     # the whole handler in its threadpool.
     start, end = resolve_range(start_date, end_date)
-    rows = _load_trade_rows(db, current_user.id, start, end)
-    fname = f"vaultx_transactions_{datetime.now(timezone.utc):%Y%m%d}.{format}"
-    return _export_response(format, "VaultX Transactions", TRADE_COLUMNS, rows, fname)
+    user_id = current_user.id
+    with _pdf_admission(format, user_id):
+        rows = _load_trade_rows(db, user_id, start, end)
+        fname = f"vaultx_transactions_{datetime.now(timezone.utc):%Y%m%d}.{format}"
+        return _export_response(format, "VaultX Transactions", TRADE_COLUMNS, rows, fname, user_id)
 
 
 @router.get("/export/tax")
@@ -548,52 +667,50 @@ async def export_tax(
 ):
     """Tax/audit sheet: trades, deposits, withdrawals, and conversions.
 
-    Trades come from our own DB and are always present. The other three are
-    fetched live from the caller's own Binance account and are best-effort —
-    each is isolated so one failing source can't sink the export. Anything
-    unavailable is named in the `X-Export-Warnings` response header
-    (`binance_not_connected` when the caller has no connected account).
-    """
-    start, end = resolve_range(start_date, end_date, default_days=365)
+    Trades, deposits and withdrawals come from what the account has stored
+    (imported from Binance or a CSV file, or entered by hand), so the sheet
+    does not need a Binance connection; with nothing recorded in the period it
+    is a valid file with the header row only. Each trade carries its USD value
+    and, on a sell, its realized P&L; each transfer its stored USD value. An
+    unknown figure is an empty cell.
 
-    rows = []
+    Conversions exist only on Binance. For an account with Binance connected
+    they are fetched live, best-effort: each source is isolated so one failing
+    cannot sink the export, and anything unavailable is named in the
+    `X-Export-Warnings` response header.
+
+    The period may not start before 2017 or end in the future, and covers at
+    most `TAX_MAX_SPAN_DAYS` days (three tax years); anything else is a 422.
+    """
+    start, end = resolve_range(
+        start_date, end_date, default_days=365, max_span_days=TAX_MAX_SPAN_DAYS
+    )
+    with _pdf_admission(format, current_user.id):
+        return await _tax_export(format, start, end, current_user, db)
+
+
+async def _tax_export(format: str, start: datetime, end: datetime, current_user: User, db: Session):
     warnings = []
 
-    # Trades (always available, from our own DB). Loaded in a worker thread;
-    # the session is closed there, so no connection is held while Binance is
-    # awaited or the document is rendered. `current_user` stays readable: its
-    # columns are already loaded.
+    # Stored records, loaded in a worker thread; the session is closed there,
+    # so no connection is held while Binance is awaited or the document is
+    # rendered. `current_user` stays readable: its columns are already loaded.
     user_id = current_user.id
-    for t in await run_in_threadpool(_load_trade_rows, db, user_id, start, end):
-        rows.append(_tax_row(
-            record_type="TRADE",
-            datetime=t["executed_at"],
-            asset=t["base_asset"] or t["symbol"],
-            side=t["side"],
-            amount=t["quantity"],
-            price=t["price"],
-            quote_amount=t["quote_quantity"],
-            quote_asset=t["quote_asset"],
-            fee=t["commission"],
-            fee_asset=t["commission_asset"],
-            status=t["status"],
-            reference=t["reference"],
-        ))
+    rows = await run_in_threadpool(_load_tax_rows, db, user_id, start, end)
 
+    # Conversions are stored nowhere; only a connected account can have any.
     client = None
-    if is_guest_user(current_user):
-        warnings.append("binance_not_connected")
-    else:
+    if not is_guest_user(current_user):
         try:
             client = await get_user_client(current_user)
         except APIError as e:
-            logger.info("Tax export without Binance data for user %s: %s", user_id, e.error_code)
-            warnings.append(e.error_code.lower())
+            if e.error_code != "BINANCE_NOT_CONNECTED":
+                # Connected, but unreachable right now: its conversions are missing.
+                logger.info("Tax export without conversions for user %s: %s", user_id, e.error_code)
+                warnings.append(e.error_code.lower())
 
     if client is not None:
         sources = [
-            ("deposits", _deposit_rows),
-            ("withdrawals", _withdrawal_rows),
             ("conversions", _convert_rows),
             ("dust_conversions", _dust_rows),
         ]
@@ -611,7 +728,9 @@ async def export_tax(
     fname = f"vaultx_tax_{datetime.now(timezone.utc):%Y%m%d}.{format}"
     last_day = end - timedelta(milliseconds=1)
     title = f"VaultX Tax & Audit Export - {start:%Y-%m-%d} to {last_day:%Y-%m-%d} (UTC)"
-    response = await run_in_threadpool(_export_response, format, title, TAX_COLUMNS, rows, fname)
+    response = await run_in_threadpool(
+        _export_response, format, title, TAX_COLUMNS, rows, fname, user_id
+    )
 
     if warnings:
         response.headers["X-Export-Warnings"] = ",".join(warnings)

@@ -9,7 +9,7 @@ endpoints by construction. Money is Decimal throughout and serialized as
 strings at the response boundary.
 """
 
-from fastapi import APIRouter, Depends, Query
+from fastapi import APIRouter, Depends, Query, Request
 from typing import List, Dict, Any, Optional
 from decimal import Decimal
 from datetime import datetime, time, timedelta
@@ -31,7 +31,12 @@ from services.analytics.valuation import (
     load_account_pnl,
     usd_volume,
 )
-from api.portfolio import json_response, symbol_key, user_payload
+from api.portfolio import (
+    CACHED_DAY_WINDOWS,
+    json_response,
+    reject_static_route_name,
+    user_payload,
+)
 from pydantic import BaseModel
 
 router = APIRouter()
@@ -338,9 +343,12 @@ def _realized_report(
 
 
 def _realized_payload(db, user_id: int, days: int, symbol: Optional[str]) -> Dict[str, Any]:
+    # Cached for the unfiltered report over a common window only: a key per
+    # (days, symbol) would be thousands of entries, each a list of trades.
     return user_payload(
-        db, user_id, "pnl_realized", (days, symbol_key(symbol)),
+        db, user_id, "pnl_realized", (days,),
         lambda: _realized_report(db, user_id, days, symbol),
+        cacheable=not symbol and days in CACHED_DAY_WINDOWS,
     )
 
 
@@ -360,17 +368,16 @@ def get_realized_pnl(
     return json_response(_realized_payload(db, current_user.id, days, symbol))
 
 
+# The same handler under its older path: one implementation, one cache entry.
 # Declared before /pnl/{symbol}: a static path after the catch-all is unreachable.
-@router.get("/pnl/realized-summary", response_model=Dict[str, Any])
-def get_realized_pnl_summary(
-    current_user: User = Depends(get_current_active_user),
-    days: int = Query(30, ge=1, le=365, description="Number of days to analyze"),
-    db = Depends(get_db)
-):
-    """
-    Get realized P&L from completed trades
-    """
-    return json_response(_realized_payload(db, current_user.id, days, None))
+router.get(
+    "/pnl/realized-summary",
+    response_model=Dict[str, Any],
+    deprecated=True,
+    summary="Get Realized Pnl (deprecated alias)",
+    description="Deprecated alias of `GET /api/pnl/realized`: same handler, same parameters, "
+                "same response. Use `/api/pnl/realized`.",
+)(get_realized_pnl)
 
 
 def _history_report(db, user_id: int, days: int) -> Dict[str, Any]:
@@ -457,7 +464,8 @@ def get_pnl_history(
     """
     user_id = current_user.id
     return json_response(user_payload(
-        db, user_id, "pnl_history", (days,), lambda: _history_report(db, user_id, days)
+        db, user_id, "pnl_history", (days,), lambda: _history_report(db, user_id, days),
+        cacheable=days in CACHED_DAY_WINDOWS,
     ))
 
 
@@ -521,9 +529,8 @@ def get_unrealized_pnl(
     ))
 
 
-def _asset_report(db, user_id: int, symbol: str) -> Dict[str, Any]:
-    resolved = resolve_symbol(db, symbol, required=True)
-    account = load_account_pnl(db, user_id, include_zero=True, asset_id=resolved.asset.id)
+def _asset_report(db, user_id: int, base: str, asset_id: int) -> Dict[str, Any]:
+    account = load_account_pnl(db, user_id, include_zero=True, asset_id=asset_id)
     position = account.positions[0] if account.positions else None
     trades = account.trades
 
@@ -543,7 +550,7 @@ def _asset_report(db, user_id: int, symbol: str) -> Dict[str, Any]:
 
     return _stringify_decimals({
         "success": True,
-        "symbol": resolved.base,
+        "symbol": base,
         "user_id": user_id,
         "timestamp": datetime.utcnow().isoformat(),
         "message": None if position else "No holdings found for this asset",
@@ -583,6 +590,7 @@ def _asset_report(db, user_id: int, symbol: str) -> Dict[str, Any]:
 @router.get("/pnl/{symbol}", response_model=Dict[str, Any])
 def get_asset_pnl(
     symbol: str,
+    request: Request,
     current_user: User = Depends(get_current_active_user),
     db = Depends(get_db)
 ):
@@ -590,9 +598,16 @@ def get_asset_pnl(
     Get detailed P&L analysis for a specific asset
 
     `symbol` may be the asset (BTC) or any of its trading pairs (BTCUSDT); the
-    analysis always covers every pair of that asset.
+    analysis always covers every pair of that asset. An unknown symbol is a 404.
     """
+    # This route catches every single-segment path under /pnl/.
+    reject_static_route_name(request)
     user_id = current_user.id
+    # Resolved before the cache is consulted: the report is the same for BTC
+    # and every BTC pair, so it is keyed by the asset, not by what was typed
+    # (and nothing is stored for a symbol that does not exist).
+    resolved = resolve_symbol(db, symbol, required=True)
+    base, asset_id = resolved.base, resolved.asset.id
     return json_response(user_payload(
-        db, user_id, "pnl_asset", (symbol_key(symbol),), lambda: _asset_report(db, user_id, symbol)
+        db, user_id, "pnl_asset", (asset_id,), lambda: _asset_report(db, user_id, base, asset_id)
     ))

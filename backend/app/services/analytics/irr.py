@@ -15,28 +15,78 @@ Cash-flow model (`portfolio_growth`)
       asset changes that asset's ledger quantity. A crypto-to-crypto trade
       (ETHBTC) is therefore a swap between two ledger positions with no cash
       flow, and a stablecoin-to-stablecoin trade is ignored.
-    * Fees: a fee in a USD stablecoin reduces the cash flow; a fee in the
-      trade's own base or quote asset reduces that leg's ledger quantity; a fee
-      in a third asset (BNB) is a cash outflow at that asset's USD price.
+    * Fees are money that left, so the rate is net of every fee, each counted
+      exactly once:
+        - a fee in a USD stablecoin is cash: it adds to what a buy cost and
+          comes off what a sale returned;
+        - a fee in the trade's own base or quote asset reduces that leg's
+          ledger quantity (the coins never arrived, or left with the trade);
+        - a fee in a third asset (BNB on a BTCUSDT trade) is taken out of that
+          asset's ledger position as far as the ledger holds it. No cash flow
+          is booked for that part: the money left when those coins were
+          bought or deposited, and they no longer count in the terminal
+          value. Booking their USD value as well would count the fee twice.
+          Whatever part the ledger does not hold was brought in from outside
+          the recorded history and spent at once: a cash outflow at the
+          asset's USD price at that moment;
+        - a withdrawal's fee leaves the ledger with the withdrawal and is
+          nobody's inflow.
+      A fee that cannot be valued (the part paid from outside the ledger in an
+      asset with no USD price at that time, or a fee recorded without its
+      asset) leaves the rate unknown; it is never dropped.
+    * Transfers (completed deposits and withdrawals of non-stablecoin assets)
+      cross the same boundary the stablecoin legs do, in kind instead of in
+      cash. A deposit is a contribution: the ledger gains its amount and its
+      USD value at that time is an outflow (money put in). A withdrawal is a
+      distribution: the ledger loses amount + fee, and the USD value of the
+      amount at that time is an inflow (money taken out); the fee is simply
+      lost, as a fee paid in the traded asset is. Both are valued at the
+      market price of the day, never at cost. Transfers of USD stablecoins are
+      ignored: stablecoins are the cash side, which this model never holds, so
+      a USDT deposit is counted when (and only when) a trade spends it.
+      Counting it at the deposit as well would put the same money in twice.
+    * Trades and transfers are replayed in one time-ordered stream
+      (`valuation.merged_events`).
     * Terminal value is the ledger quantity of each non-stablecoin asset at its
       current price, as one final inflow dated now.
 
-    The model only holds when the recorded trades explain the holdings. If the
-    ledger ever goes negative (a sale of coins never bought) or ends away from
-    the actual holding (deposits, withdrawals, an incomplete import), there is
-    no honest rate, and the result is null with a note saying why.
+    The model only holds when the recorded trades and transfers explain the
+    holdings and every amount in it is known. There is no honest rate, and the
+    result is null with a note naming the assets concerned (never a figure
+    built on the part that could be valued), when:
+
+    * the ledger ever goes negative (coins sold or withdrawn that were never
+      bought or deposited);
+    * the ledger ends away from the actual holding (unrecorded deposits or
+      withdrawals, an incomplete import). Fees taken out of the ledger in a
+      trade's quote asset or in a third asset widen the allowed difference
+      upwards by exactly their amount, for a holding that has not caught up
+      with them yet. A synced balance and a holding rebuilt from the trade
+      list (`api/trade_import.replay_realized_pnl`) both have those fees
+      taken out and equal the ledger; a live order fill moves only the traded
+      asset's holding until the next balance sync (`api/orders._record_fill`),
+      and a holding rebuilt before the replay deducted these fees keeps them
+      until that account's next ledger write. Either is explained;
+    * a transfer has no known USD value;
+    * a fee cannot be valued (see above);
+    * a held asset has no current price, so the terminal value is unknown.
+
+    A `None` from the converter (`asset_usd_price`, `transfer_usd`) always
+    means "unknown" here, never zero.
 """
 import logging
 import math
+from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from decimal import Decimal
-from typing import Any, Dict, List, Optional, Tuple
+from typing import Any, Dict, List, Optional, Set, Tuple
 
 import numpy as np
 
-from core.cache import cache_get, cache_set, user_key
+from core.cache import cache_get, cache_set
 from core.decimal_utils import ZERO, PERCENT_QUANTUM
 from services.analytics.symbols import USD_QUOTE_ASSETS
+from services.analytics.valuation import TRANSFER_DEPOSIT, merged_events, transfer_quantity
 
 logger = logging.getLogger(__name__)
 
@@ -173,22 +223,50 @@ def _empty_result(note: Optional[str]) -> Dict[str, Any]:
 TRADE_FLOWS_TTL_SECONDS = 30
 
 
-def _compute_trade_flows(trades, converter):
-    """Replay the trades into dated USD cash flows and a per-asset ledger."""
-    ledger: Dict[int, Decimal] = {}
+# Named in the note when a fee was recorded with an amount but no asset.
+UNKNOWN_FEE_ASSET = "an unrecorded asset"
+
+
+@dataclass
+class TradeFlows:
+    """What the trades and transfers replay into (`_compute_trade_flows`)."""
+    # Dated USD cash flows: money put in is negative, money taken out positive.
+    flows: List[Tuple[datetime, Decimal]] = field(default_factory=list)
+    # Quantity of each non-stablecoin asset the history leaves, by asset id.
+    ledger: Dict[int, Decimal] = field(default_factory=dict)
+    # Assets whose ledger went negative at some point.
+    oversold: Set[int] = field(default_factory=set)
+    # Assets with a transfer whose USD value is unknown.
+    unvalued: Set[int] = field(default_factory=set)
+    # Symbols of fee assets a fee could not be valued in.
+    unpriced_fees: Set[str] = field(default_factory=set)
+    # Fee quantity taken out of the ledger in a quote or third asset, by asset
+    # id: what a holding that has not caught up yet may still carry.
+    fee_spent: Dict[int, Decimal] = field(default_factory=dict)
+
+
+def _compute_trade_flows(trades, converter, transfers=None) -> TradeFlows:
+    """Replay the trades and transfers into dated USD cash flows and a
+    per-asset ledger, per the model in the module docstring."""
+    result = TradeFlows()
+    ledger = result.ledger
+    flows = result.flows
     peak: Dict[int, Decimal] = {}
-    oversold = set()
-    flows: List[Tuple[datetime, Decimal]] = []
 
     def move(asset_id: int, delta: Decimal) -> None:
         quantity = ledger.get(asset_id, ZERO) + delta
         ledger[asset_id] = quantity
         peak[asset_id] = max(peak.get(asset_id, ZERO), quantity)
         if quantity < -(LEDGER_DUST + peak[asset_id] * LEDGER_TOLERANCE):
-            oversold.add(asset_id)
+            result.oversold.add(asset_id)
 
-    # Fees charged in a third asset are priced at the trade's moment: resolve
-    # all of those prices in one statement instead of one query per trade.
+    def spend_fee(asset_id: int, quantity: Decimal) -> None:
+        result.fee_spent[asset_id] = result.fee_spent.get(asset_id, ZERO) + quantity
+
+    # A fee charged in a third asset is priced at the trade's moment when the
+    # ledger cannot cover it: resolve all of those prices in one statement
+    # instead of one query per trade. (Which fees the ledger covers is only
+    # known during the replay, so this asks for every candidate.)
     preload_prices = getattr(converter, "preload_prices", None)
     if preload_prices is not None:
         fee_ids: Dict[str, Optional[int]] = {}
@@ -210,7 +288,21 @@ def _compute_trade_flows(trades, converter):
                 pairs.append((fee_ids[fee_asset], t.executed_at))
         preload_prices(pairs)
 
-    for t in trades:
+    for is_transfer, t in merged_events(trades, transfers):
+        if is_transfer:
+            if t.occurred_at is None or t.amount is None or t.amount <= 0:
+                continue
+            if converter.symbol(t.asset_id) in USD_QUOTE_ASSETS:
+                continue  # cash: counted when a trade spends or produces it
+            value = converter.transfer_usd(t)
+            deposit = t.direction == TRANSFER_DEPOSIT
+            moved = transfer_quantity(t.direction, t.amount, t.fee)
+            move(t.asset_id, moved if deposit else -moved)
+            if value is None:
+                result.unvalued.add(t.asset_id)
+            elif value != 0:
+                flows.append((_naive_utc(t.occurred_at), -value if deposit else value))
+            continue
         if t.executed_at is None or t.quantity is None or t.quote_quantity is None:
             continue
         if t.side not in ("BUY", "SELL"):
@@ -229,20 +321,38 @@ def _compute_trade_flows(trades, converter):
 
         commission = t.commission or ZERO
         fee_asset = t.commission_asset
-        if commission > 0 and fee_asset:
-            if fee_asset in USD_QUOTE_ASSETS:
+        if commission > 0:
+            if not fee_asset:
+                # An amount without a currency cannot be valued at all.
+                result.unpriced_fees.add(UNKNOWN_FEE_ASSET)
+            elif fee_asset in USD_QUOTE_ASSETS:
                 cash -= commission
             elif fee_asset == base_symbol:
                 base_delta -= commission
             elif fee_asset == quote_symbol:
                 quote_delta -= commission
+                spend_fee(t.quote_asset_id, commission)
             else:
                 fee_asset_id = converter.asset_id(fee_asset)
-                fee_price = (
-                    converter.asset_usd_price(fee_asset_id, t.executed_at) if fee_asset_id else None
-                )
-                if fee_price is not None:
-                    cash -= commission * fee_price
+                # Paid out of what the ledger holds of that asset first: those
+                # coins were already paid for, and stop counting as held.
+                covered = ZERO
+                if fee_asset_id:
+                    covered = min(commission, max(ledger.get(fee_asset_id, ZERO), ZERO))
+                    if covered > 0:
+                        move(fee_asset_id, -covered)
+                        spend_fee(fee_asset_id, covered)
+                uncovered = commission - covered
+                if uncovered > 0:
+                    # The rest came from outside the recorded history and was
+                    # spent here: money in and gone at once, at market value.
+                    fee_price = (
+                        converter.asset_usd_price(fee_asset_id, t.executed_at) if fee_asset_id else None
+                    )
+                    if fee_price is None:
+                        result.unpriced_fees.add(fee_asset)
+                    else:
+                        cash -= uncovered * fee_price
 
         if base_is_cash:
             cash += base_delta
@@ -256,67 +366,104 @@ def _compute_trade_flows(trades, converter):
         if cash != 0:
             flows.append((_naive_utc(t.executed_at), cash))
 
-    return flows, ledger, oversold
+    return result
 
 
-def _trade_flows(trades, converter):
+def _trade_flows(trades, converter, transfers=None) -> TradeFlows:
     """`_compute_trade_flows`, cached per user when that is safe.
 
-    Cached only for a history that says whose it is (`cache_scope`, set by
-    `valuation.TradeHistory`) and only when no fee had to be priced at a
+    Cached only for a history that can name its own cache key
+    (`valuation.TradeHistory.cache_key`: whose trades these are and the data
+    version they were read under), and only when no fee had to be priced at a
     *current* price, so the cached part depends on trades and stored historical
     prices alone. Decimals and datetimes are stored as their exact strings.
-    """
-    scope = getattr(trades, "cache_scope", None)
-    if scope is None or not hasattr(converter, "current_price_fallbacks"):
-        return _compute_trade_flows(trades, converter)
+    Transfers are part of the cached result: a write to them bumps the same
+    data version the key carries.
 
-    user_id, asset_id = scope
-    key = user_key(user_id, "irr_flows1", asset_id if asset_id is not None else "all")
+    The key comes from the history, never from `core.cache.user_key` here: that
+    reads the user's data version as it is now, and a write that landed after
+    the rows were loaded has bumped it. Keying these (older) flows by the new
+    version would serve them as current until the entry expired.
+
+    The key's name changes whenever the cached shape or its meaning does
+    (`irr_flows3`: third-asset fees come out of the ledger, unvalued fees and
+    the fee quantities are part of the result).
+    """
+    cache_key = getattr(trades, "cache_key", None)
+    key = cache_key("irr_flows3") if callable(cache_key) else None
+    if key is None or not hasattr(converter, "current_price_fallbacks"):
+        return _compute_trade_flows(trades, converter, transfers)
+
     cached = cache_get(key)
     if isinstance(cached, dict):
         try:
-            return (
-                [(datetime.fromisoformat(moment), Decimal(amount)) for moment, amount in cached["flows"]],
-                {int(asset): Decimal(quantity) for asset, quantity in cached["ledger"]},
-                {int(asset) for asset in cached["oversold"]},
+            return TradeFlows(
+                flows=[(datetime.fromisoformat(moment), Decimal(amount)) for moment, amount in cached["flows"]],
+                ledger={int(asset): Decimal(quantity) for asset, quantity in cached["ledger"]},
+                oversold={int(asset) for asset in cached["oversold"]},
+                unvalued={int(asset) for asset in cached["unvalued"]},
+                unpriced_fees={str(symbol) for symbol in cached["unpriced_fees"]},
+                fee_spent={int(asset): Decimal(quantity) for asset, quantity in cached["fee_spent"]},
             )
         except (KeyError, TypeError, ValueError, ArithmeticError) as e:
             logger.warning("ignoring malformed cached cash flows: %s", e)
 
     fallbacks_before = converter.current_price_fallbacks
-    flows, ledger, oversold = _compute_trade_flows(trades, converter)
+    result = _compute_trade_flows(trades, converter, transfers)
     if converter.current_price_fallbacks == fallbacks_before:
         cache_set(
             key,
             {
-                "flows": [[moment.isoformat(), str(amount)] for moment, amount in flows],
-                "ledger": [[asset, str(quantity)] for asset, quantity in ledger.items()],
-                "oversold": sorted(oversold),
+                "flows": [[moment.isoformat(), str(amount)] for moment, amount in result.flows],
+                "ledger": [[asset, str(quantity)] for asset, quantity in result.ledger.items()],
+                "oversold": sorted(result.oversold),
+                "unvalued": sorted(result.unvalued),
+                "unpriced_fees": sorted(result.unpriced_fees),
+                "fee_spent": [[asset, str(quantity)] for asset, quantity in result.fee_spent.items()],
             },
             TRADE_FLOWS_TTL_SECONDS,
         )
-    return flows, ledger, oversold
+    return result
 
 
-def portfolio_growth(trades, positions, converter, now: Optional[datetime] = None) -> Dict[str, Any]:
+def portfolio_growth(trades, positions, converter, now: Optional[datetime] = None,
+                     transfers=None) -> Dict[str, Any]:
     """Growth-rate block for the KPI endpoint, per the model in the module docstring.
 
     `trades` is the user's full history in execution order, `positions` their
-    current holdings (`valuation.Position`), `converter` a `QuoteConverter`.
+    current holdings (`valuation.Position`), `converter` a `QuoteConverter`,
+    `transfers` their completed transfers (`valuation.load_transfer_events`).
     """
     now = _naive_utc(now or datetime.utcnow())
 
-    flows, ledger, oversold = _trade_flows(trades, converter)
+    replayed = _trade_flows(trades, converter, transfers)
+    flows, ledger, oversold, unvalued = replayed.flows, replayed.ledger, replayed.oversold, replayed.unvalued
+
+    if unvalued:
+        names = ", ".join(sorted(converter.symbol(a) for a in unvalued))
+        return _empty_result(
+            f"A deposit or withdrawal of {names} has no known USD value, so what was put in "
+            "or taken out is unknown. Set its USD value to see a growth rate."
+        )
+
+    if replayed.unpriced_fees:
+        names = ", ".join(sorted(replayed.unpriced_fees))
+        return _empty_result(
+            f"A trading fee was paid in {names}, which has no known USD price at that time, so "
+            "what the trades cost is unknown and there is no growth rate."
+        )
 
     if not flows:
-        return _empty_result("No trades against a USD stablecoin are recorded, so there is no growth rate yet.")
+        return _empty_result(
+            "No trades against a USD stablecoin and no deposits or withdrawals are recorded, "
+            "so there is no growth rate yet."
+        )
 
     if oversold:
         names = ", ".join(sorted(converter.symbol(a) for a in oversold))
         return _empty_result(
-            f"Recorded sells exceed recorded buys for {names}, so the trade history "
-            "does not explain what was invested. Import the full history to see a growth rate."
+            f"Recorded sells and withdrawals exceed recorded buys and deposits for {names}, so the "
+            "history does not explain what was invested. Import the full history to see a growth rate."
         )
 
     held = {
@@ -330,13 +477,18 @@ def portfolio_growth(trades, positions, converter, now: Optional[datetime] = Non
         ledger_qty = ledger.get(asset_id, ZERO)
         held_qty = held[asset_id].quantity if asset_id in held else ZERO
         slack = LEDGER_DUST + max(abs(ledger_qty), held_qty) * LEDGER_TOLERANCE
-        if abs(ledger_qty - held_qty) > slack:
+        # A holding may still carry the fees this ledger took out of it in a
+        # quote or third asset (after a live order fill until the next sync,
+        # or rebuilt before the replay deducted them; a synced or freshly
+        # rebuilt one does not): anywhere in between is explained.
+        fees_out = replayed.fee_spent.get(asset_id, ZERO)
+        if held_qty < ledger_qty - slack or held_qty > ledger_qty + fees_out + slack:
             mismatched.append(symbol)
     if mismatched:
         return _empty_result(
-            "Recorded trades do not account for the current holdings of "
-            f"{', '.join(sorted(mismatched))} (deposits, withdrawals or missing history), "
-            "so a growth rate would be misleading."
+            "Recorded trades and transfers do not account for the current holdings of "
+            f"{', '.join(sorted(mismatched))} (unrecorded deposits or withdrawals, or missing "
+            "history), so a growth rate would be misleading."
         )
 
     terminal = ZERO

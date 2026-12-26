@@ -17,7 +17,7 @@ from typing import Any, Dict
 
 from fastapi import APIRouter, Depends, Query
 
-from api.portfolio import cached_payload, json_response, key_part, user_payload
+from api.portfolio import CACHED_LOOKBACK_DAYS, cached_payload, json_response, user_payload
 from core.decimal_utils import stringify_decimals
 from core.dependencies import get_current_active_user, get_db
 from core.errors import ValidationError
@@ -35,6 +35,21 @@ MAX_CONTRIBUTION = Decimal("1000000")
 # ranking also depends on which assets the caller holds, and a change there
 # bumps the user's cache version.
 BACKTEST_TTL_SECONDS = 300
+
+# Backtests are cached for these per-buy amounts only (the ones the app's
+# preset buttons send, written the way they are sent) and for the lookbacks in
+# CACHED_LOOKBACK_DAYS. `contribution` is any decimal up to a million: cached
+# per value, each distinct amount was one more 5-minute entry (~13 kB for a
+# preset ranking) in the Redis that also holds sessions. Other amounts are
+# computed for the request and not stored. A result is not derived from a
+# cached per-unit one by scaling: the two agreed on every value tried, but
+# `amount / price` per buy and `amount * (1 / price)` round in different
+# places, so equality after the 8-place rounding cannot be guaranteed.
+CACHED_CONTRIBUTIONS = frozenset({"50", "100", "250", "500"})
+
+
+def _cacheable(contribution: Decimal, lookback_days: int) -> bool:
+    return str(contribution) in CACHED_CONTRIBUTIONS and lookback_days in CACHED_LOOKBACK_DAYS
 
 DISCLAIMER = (
     "This is a backtest over historical price data, not a prediction. Past performance "
@@ -106,11 +121,12 @@ def dca_backtest(
     resolved = resolve_symbol(db, symbol, required=True)
     base, asset_id = resolved.base, resolved.asset.id
     # Not user data: one entry serves every caller asking for the same backtest.
-    # `contribution` is keyed as written ("100" and "100.0" are echoed back differently).
-    key = f"dca_backtest:{asset_id}:{base}:{key_part(contribution)}:{frequency}:{lookback_days}"
+    key = f"dca_backtest:{asset_id}:{base}:{contribution}:{frequency}:{lookback_days}"
     return json_response(cached_payload(
         db, key, BACKTEST_TTL_SECONDS,
         lambda: _backtest(db, base, asset_id, contribution, frequency, lookback_days),
+        owner=current_user.id,
+        cacheable=_cacheable(contribution, lookback_days),
     ))
 
 
@@ -170,4 +186,5 @@ def dca_presets(
         db, user_id, "dca_presets", (contribution, lookback_days),
         lambda: _presets(db, user_id, contribution, lookback_days),
         ttl_seconds=BACKTEST_TTL_SECONDS,
+        cacheable=_cacheable(contribution, lookback_days),
     ))

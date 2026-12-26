@@ -63,9 +63,17 @@ _DAILY_CLOSES_SQL = text(
     """
 ).bindparams(bindparam("asset_ids", expanding=True))
 
-# Complete days do not change, so the closes are cached per (assets, lookback,
+# Complete days do not change, so the closes are cached per (assets, window,
 # UTC date). The TTL stays short because a backfill can add older history.
 _CLOSES_CACHE_TTL_SECONDS = 300
+
+# The cached window is the smallest of these that covers the requested
+# lookback; a shorter lookback is cut out of it. One entry per lookback value
+# (7..365, up to ~180 kB each for a large portfolio) was hundreds of entries per
+# asset set in the Redis that also holds sessions; this is three at most. The
+# rows of a longer window that fall inside a shorter one are exactly the rows
+# the shorter query returns: same view, same per-day filter.
+_CLOSES_CACHE_WINDOWS = (90, 180, 365)
 
 # Right after UTC midnight the writer may still be persisting the last ticks of
 # the day that just ended; nothing is cached until that has settled.
@@ -95,19 +103,26 @@ def get_daily_prices(db: Session, asset_ids: List[int], lookback_days: int = 90)
 
     now = datetime.now(timezone.utc)
     today = now.replace(hour=0, minute=0, second=0, microsecond=0)
+    lookback_days = int(lookback_days)
     start = today - timedelta(days=lookback_days)
     ids = sorted({int(asset_id) for asset_id in asset_ids})
+    window = next((w for w in _CLOSES_CACHE_WINDOWS if w >= lookback_days), None)
 
-    def load() -> Optional[List[list]]:
-        # None (an empty window) is returned as is but never cached.
-        return _load_daily_closes(db, ids, start, today) or None
-
-    if now - today < _CLOSES_CACHE_SETTLE:
-        rows = load()
+    if window is None or now - today < _CLOSES_CACHE_SETTLE:
+        # Longer than any cached window, or too soon after midnight to cache.
+        rows = _load_daily_closes(db, ids, start, today)
     else:
+        def load() -> Optional[List[list]]:
+            # None (an empty window) is returned as is but never cached.
+            return _load_daily_closes(db, ids, today - timedelta(days=window), today) or None
+
         digest = hashlib.sha1(",".join(map(str, ids)).encode("ascii")).hexdigest()
-        key = f"daily_closes:v1:{digest}:{int(lookback_days)}:{today.date().isoformat()}"
+        key = f"daily_closes:v2:{digest}:{window}:{today.date().isoformat()}"
         rows = cached(key, _CLOSES_CACHE_TTL_SECONDS, load)
+        if rows and window != lookback_days:
+            # ISO dates compare as text in date order.
+            first_day = start.date().isoformat()
+            rows = [row for row in rows if row[1] >= first_day]
 
     if not rows:
         return pd.DataFrame()

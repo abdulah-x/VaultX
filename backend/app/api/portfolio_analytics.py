@@ -14,7 +14,7 @@ from typing import Any, Dict
 
 from fastapi import APIRouter, Depends, Query
 
-from api.portfolio import json_response, user_payload
+from api.portfolio import CACHED_LOOKBACK_DAYS, json_response, user_payload
 from core.decimal_utils import stringify_decimals
 from core.dependencies import get_current_active_user, get_db
 from database.models import User
@@ -157,4 +157,6 @@ def optimize_portfolio(
         db, user_id, "portfolio_optimize", (lookback_days,),
         lambda: _optimize(db, user_id, lookback_days),
         ttl_seconds=OPTIMIZE_TTL_SECONDS,
+        # One entry per common window, not one per value of 7..365.
+        cacheable=lookback_days in CACHED_LOOKBACK_DAYS,
     ))

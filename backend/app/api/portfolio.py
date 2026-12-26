@@ -8,16 +8,18 @@ no price has null value/P&L, is flagged `price_available: false`, and is left
 out of every total (the totals list it under `unpriced_assets`).
 """
 
-from fastapi import APIRouter, Depends
+from fastapi import APIRouter, Depends, Request
 from fastapi.encoders import jsonable_encoder
 from fastapi.responses import JSONResponse
 from typing import List, Dict, Any, Callable, Optional
+from contextlib import contextmanager
 from decimal import Decimal
 from datetime import datetime, timedelta, timezone
 import hashlib
 import re
 import sys
 import threading
+import time
 from pathlib import Path
 
 # Add database to path
@@ -27,6 +29,7 @@ from database import User
 from core.cache import cache_get, cache_set, user_key
 from core.dependencies import get_db, get_current_active_user
 from core.decimal_utils import ZERO, percent, stringify_decimals
+from core.errors import APIError, RateLimitError
 from services.analytics.irr import portfolio_growth
 from services.analytics.valuation import (
     load_account_pnl,
@@ -63,14 +66,167 @@ RESPONSE_TTL_SECONDS = 10
 # Python-side aggregation is CPU-bound and serialized by the GIL, so running
 # many at once only makes each of them slower while every one holds a database
 # connection. Per process.
-_COMPUTE_SLOTS = threading.BoundedSemaphore(4)
+COMPUTE_SLOTS = 4
+
+# A request that cannot compute at once (every slot taken, or an identical
+# request already computing) waits this long at most, then gets a 429.
+COMPUTE_WAIT_SECONDS = 5.0
+
+
+class ConcurrencyGate:
+    """Bounded admission to a blocking, CPU-heavy section. Per process.
+
+    Handlers that use it run in FastAPI's threadpool, which every request
+    shares (the auth dependency included). A plain semaphore parks one worker
+    thread per queued request for as long as the queue is, so one account
+    sending a burst used to stall everybody else's requests. Here:
+
+    * `slots` callers run at once, at most `owner_slots` of them for one owner,
+      so a single account never holds every slot;
+    * an owner with `owner_in_flight` requests inside (running or waiting) has
+      further ones refused at once;
+    * a caller that has to wait does so until its deadline at most, and only
+      while fewer than `max_waiting` threads are parked here already.
+
+    Every refusal is a 429 `RATE_LIMITED` with `Retry-After`. `owner` is a user
+    id, or None for work that belongs to no single user (no per-owner limits).
+    """
+
+    def __init__(
+        self, what: str, slots: int, owner_slots: int, owner_in_flight: int,
+        max_waiting: int, retry_after: int = 1,
+    ):
+        self.what = what
+        self.slots = slots
+        self.owner_slots = owner_slots
+        self.owner_in_flight = owner_in_flight
+        self.max_waiting = max_waiting
+        self.retry_after = retry_after
+        self._changed = threading.Condition()
+        self._running = 0
+        self._waiting = 0
+        self._running_by_owner: Dict[Any, int] = {}
+        self._in_flight_by_owner: Dict[Any, int] = {}
+
+    def busy(self) -> RateLimitError:
+        return RateLimitError(
+            f"Too many concurrent {self.what} requests. Please retry shortly.",
+            retry_after=self.retry_after,
+        )
+
+    @staticmethod
+    def _add(counts: Dict[Any, int], owner: Any, delta: int) -> None:
+        value = counts.get(owner, 0) + delta
+        if value > 0:
+            counts[owner] = value
+        else:
+            counts.pop(owner, None)
+
+    def snapshot(self) -> Dict[str, int]:
+        """Current load, for tests and diagnostics."""
+        with self._changed:
+            return {
+                "running": self._running,
+                "waiting": self._waiting,
+                "in_flight": sum(self._in_flight_by_owner.values()),
+            }
+
+    @contextmanager
+    def admitted(self, owner: Any):
+        """Count one request of `owner` as in flight for the duration, or refuse it."""
+        if owner is None:
+            yield
+            return
+        with self._changed:
+            if self._in_flight_by_owner.get(owner, 0) >= self.owner_in_flight:
+                raise self.busy()
+            self._add(self._in_flight_by_owner, owner, 1)
+        try:
+            yield
+        finally:
+            with self._changed:
+                self._add(self._in_flight_by_owner, owner, -1)
+
+    @contextmanager
+    def parked(self):
+        """Count the calling thread as waiting (on anything, for a bounded
+        time), or refuse it when too many already are."""
+        with self._changed:
+            if self._waiting >= self.max_waiting:
+                raise self.busy()
+            self._waiting += 1
+        try:
+            yield
+        finally:
+            with self._changed:
+                self._waiting -= 1
+
+    def _free(self, owner: Any) -> bool:
+        if self._running >= self.slots:
+            return False
+        return owner is None or self._running_by_owner.get(owner, 0) < self.owner_slots
+
+    @contextmanager
+    def slot(self, owner: Any, deadline: float):
+        """Hold one of the slots, waiting for it until `deadline`
+        (`time.monotonic()` based) at most."""
+        with self._changed:
+            if not self._free(owner):
+                if self._waiting >= self.max_waiting:
+                    raise self.busy()
+                self._waiting += 1
+                try:
+                    while not self._free(owner):
+                        remaining = deadline - time.monotonic()
+                        if remaining <= 0:
+                            raise self.busy()
+                        self._changed.wait(remaining)
+                finally:
+                    self._waiting -= 1
+            self._running += 1
+            if owner is not None:
+                self._add(self._running_by_owner, owner, 1)
+        try:
+            yield
+        finally:
+            with self._changed:
+                self._running -= 1
+                if owner is not None:
+                    self._add(self._running_by_owner, owner, -1)
+                self._changed.notify_all()
+
+
+# One user may run half of the slots (the work is serialized by the GIL, so
+# more would not finish their dashboard sooner, only slow everyone else's
+# requests in the process) and have a page's worth of distinct computations in
+# flight: twice what the app's busiest page asks for at once. At most 4 + 24
+# of the process's 40 threadpool threads can ever be inside the gate, so the
+# rest stay free for requests that compute nothing (the auth dependency, the
+# profile).
+_COMPUTE_GATE = ConcurrencyGate(
+    "analytics", slots=COMPUTE_SLOTS, owner_slots=COMPUTE_SLOTS // 2,
+    owner_in_flight=8, max_waiting=24, retry_after=1,
+)
 
 # One computation per key at a time: concurrent identical requests wait for the
 # first and are then answered from the cache. key -> [lock, interested threads].
 _in_flight: Dict[str, list] = {}
 _in_flight_guard = threading.Lock()
 
+# Requests that may wait on one key (the one computing included). They cost a
+# parked thread each and nothing else, and every guest shares one account, so
+# they are not counted against their owner; this keeps a single key from
+# filling the whole waiting room.
+MAX_REQUESTS_PER_KEY = 16
+
 _PLAIN_KEY_PART = re.compile(r"^[A-Za-z0-9_.\-]{0,40}$")
+
+# Cache keys must stay low-cardinality: the cache lives in the Redis that also
+# holds sessions and rate limits, and every distinct parameter value would be
+# one more entry. Only these windows are cached; any other value is computed
+# for the request and not stored.
+CACHED_DAY_WINDOWS = frozenset({0, 7, 30, 90, 365})       # `days` (0 = all history)
+CACHED_LOOKBACK_DAYS = frozenset({30, 90, 180, 365})      # `lookback_days`
 
 
 def key_part(value: Any) -> str:
@@ -81,40 +237,71 @@ def key_part(value: Any) -> str:
     return "h" + hashlib.sha256(text.encode("utf-8", "replace")).hexdigest()[:24]
 
 
-def cached_payload(db, key: str, ttl_seconds: int, compute: Callable[[], Any]) -> Any:
+def _compute(db, owner: Any, deadline: float, compute: Callable[[], Any]) -> Any:
+    with _COMPUTE_GATE.slot(owner, deadline):
+        try:
+            return jsonable_encoder(compute())
+        finally:
+            db.close()
+
+
+def cached_payload(
+    db, key: str, ttl_seconds: int, compute: Callable[[], Any],
+    owner: Any = None, cacheable: bool = True,
+) -> Any:
     """The JSON payload cached under `key`, computed (and stored) on a miss.
 
     `compute` returns the response body; it is passed through
     `jsonable_encoder`, so what is cached and returned is exactly what FastAPI
     would have serialized. Blocking: call from a threadpool handler only.
+
+    `owner` is the user the work is done for (see `ConcurrencyGate`): each
+    computation counts against that user's limits, a request that only waits
+    for an identical one does not. With `cacheable=False` the payload is
+    computed under the same admission rules but neither looked up nor stored:
+    for parameter values outside the cached set.
+
+    Never queues without bound. Raises `RateLimitError` (429 with Retry-After)
+    when the owner already has too many computations in flight, when too many
+    threads are waiting, or when the wait (for a slot, or for the identical
+    request that is computing) exceeds COMPUTE_WAIT_SECONDS.
     """
-    hit = cache_get(key)
-    if hit is not None:
-        return hit
+    if cacheable:
+        hit = cache_get(key)
+        if hit is not None:
+            return hit
 
     # The auth dependency has already used this session. Give its connection
     # back while this request queues; `compute` checks one out again.
     db.close()
+    deadline = time.monotonic() + COMPUTE_WAIT_SECONDS
+
+    if not cacheable:
+        with _COMPUTE_GATE.admitted(owner):
+            return _compute(db, owner, deadline, compute)
 
     with _in_flight_guard:
         flight = _in_flight.get(key)
         if flight is None:
             flight = _in_flight[key] = [threading.Lock(), 0]
+        elif flight[1] >= MAX_REQUESTS_PER_KEY:
+            raise _COMPUTE_GATE.busy()
         flight[1] += 1
     try:
         waited = not flight[0].acquire(blocking=False)
         if waited:
-            flight[0].acquire()
+            # An identical request is computing: wait for its result, but not
+            # forever and not as one more of too many parked threads.
+            with _COMPUTE_GATE.parked():
+                if not flight[0].acquire(timeout=max(deadline - time.monotonic(), 0.001)):
+                    raise _COMPUTE_GATE.busy()
         try:
             if waited:
                 hit = cache_get(key)
                 if hit is not None:
                     return hit
-            with _COMPUTE_SLOTS:
-                try:
-                    payload = jsonable_encoder(compute())
-                finally:
-                    db.close()
+            with _COMPUTE_GATE.admitted(owner):
+                payload = _compute(db, owner, deadline, compute)
             cache_set(key, payload, ttl_seconds)
             return payload
         finally:
@@ -128,22 +315,40 @@ def cached_payload(db, key: str, ttl_seconds: int, compute: Callable[[], Any]) -
 
 def user_payload(
     db, user_id: int, name: str, parts: tuple, compute: Callable[[], Any],
-    ttl_seconds: int = RESPONSE_TTL_SECONDS,
+    ttl_seconds: int = RESPONSE_TTL_SECONDS, cacheable: bool = True,
 ) -> Any:
     """`cached_payload` under a per-user, per-data-version key."""
-    key = user_key(user_id, name, *[key_part(p) for p in parts])
-    return cached_payload(db, key, ttl_seconds, compute)
-
-
-def symbol_key(symbol: Optional[str]) -> str:
-    """Cache-key form of an optional symbol filter. No filter and a blank one
-    stay distinct: the first selects everything, the second is a 422."""
-    return "s." + symbol.strip().upper() if symbol else ""
+    key = user_key(user_id, name, *[key_part(p) for p in parts]) if cacheable else ""
+    return cached_payload(db, key, ttl_seconds, compute, owner=user_id, cacheable=cacheable)
 
 
 def json_response(payload: Any) -> JSONResponse:
     """Send an already-JSON payload as is, skipping a second encoding pass."""
     return JSONResponse(content=payload)
+
+
+def reject_static_route_name(request: Request) -> None:
+    """For a `/{symbol}` catch-all: refuse a path that is another route's own.
+
+    `GET /api/trades/import` has no GET handler (the import is a POST), so the
+    request fell through to `/trades/{symbol}` and was answered as if IMPORT
+    were an asset. When the requested path is exactly a static route that is
+    registered for other methods, this raises the 405 (with `Allow`) the router
+    would have sent had the catch-all not matched first.
+    """
+    path = request.scope.get("path", "")
+    allowed = set()
+    for route in request.app.router.routes:
+        route_path = getattr(route, "path", None)
+        if route_path == path and "{" not in route_path:
+            allowed.update(getattr(route, "methods", None) or ())
+    if allowed:
+        raise APIError(
+            "Method Not Allowed",
+            status_code=405,
+            error_code="METHOD_NOT_ALLOWED",
+            headers={"Allow": ", ".join(sorted(allowed))},
+        )
 
 
 # Pydantic models for responses
@@ -214,13 +419,13 @@ def _build_portfolio(db, user_id: int) -> Dict[str, Any]:
 
 
 def _portfolio_payload(db, user_id: int) -> Dict[str, Any]:
-    """The cached /portfolio body (shared with /portfolio/summary and /portfolio/holdings)."""
+    """The cached /portfolio/summary body (shared with /portfolio and /portfolio/holdings)."""
     return user_payload(
         db, user_id, "portfolio", (), lambda: stringify_decimals(_build_portfolio(db, user_id))
     )
 
 
-@router.get("/portfolio", response_model=Dict[str, Any])
+@router.get("/portfolio/summary", response_model=Dict[str, Any])
 def get_portfolio_summary(
     current_user: User = Depends(get_current_active_user),
     db = Depends(get_db)
@@ -238,6 +443,18 @@ def get_portfolio_summary(
     the cost of holdings without a price is reported as `unpriced_cost_basis`.
     """
     return json_response(_portfolio_payload(db, current_user.id))
+
+
+# The same handler under its older path: one implementation, one cache entry.
+router.get(
+    "/portfolio",
+    response_model=Dict[str, Any],
+    deprecated=True,
+    summary="Get Portfolio Summary (deprecated alias)",
+    description="Deprecated alias of `GET /api/portfolio/summary`: same handler, same response. "
+                "Use `/api/portfolio/summary`.",
+)(get_portfolio_summary)
+
 
 @router.get("/overview", response_model=Dict[str, Any])
 def get_portfolio_overview(
@@ -268,17 +485,6 @@ def get_portfolio_overview(
         })
 
     return json_response(user_payload(db, user_id, "overview", (), compute))
-
-@router.get("/portfolio/summary", response_model=Dict[str, Any])
-def get_portfolio_summary_alias(
-    current_user: User = Depends(get_current_active_user),
-    db = Depends(get_db)
-):
-    """
-    Portfolio summary (alias to main portfolio endpoint)
-    Returns the same data as /api/portfolio
-    """
-    return json_response(_portfolio_payload(db, current_user.id))
 
 @router.get("/portfolio/holdings", response_model=Dict[str, Any])
 def get_portfolio_holdings(
@@ -431,9 +637,12 @@ def get_portfolio_kpis(
                     "today_usd": today_usd,
                     "today_percent": percent(today_usd, value_24h_ago),
                 },
-                "growth_rate": portfolio_growth(account.trades, account.positions, account.converter),
+                "growth_rate": portfolio_growth(
+                    account.trades, account.positions, account.converter, transfers=account.transfers
+                ),
                 "unknown_realized_trades": account.realized.unknown_realized_trades,
                 "non_usd_trades_excluded": account.capital.non_usd_trades_excluded,
+                "deposits_without_usd_value": account.capital.deposits_without_usd_value,
                 **unpriced_fields(totals),
             },
             "holdings": holdings_list,
