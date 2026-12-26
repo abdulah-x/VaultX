@@ -3,10 +3,12 @@ Trade History Import Service
 Import and process trade history from Binance
 """
 from fastapi import APIRouter, Depends, HTTPException, Query
+from fastapi.concurrency import run_in_threadpool
+from sqlalchemy import text
+from sqlalchemy.dialects.postgresql import insert as pg_insert
 from sqlalchemy.orm import Session
-from sqlalchemy.exc import IntegrityError
 from typing import Dict, Any, Callable, Iterable, List, Optional, Tuple
-from decimal import Decimal
+from decimal import Decimal, InvalidOperation, ROUND_HALF_UP
 from datetime import datetime, timedelta, timezone
 import logging
 import os
@@ -16,8 +18,11 @@ from binance.exceptions import BinanceAPIException
 from core.dependencies import get_db, get_current_active_user, require_not_guest
 from core.errors import APIError, DatabaseError, ExternalAPIError, ValidationError
 from core.audit import log_audit_event
+from core.cache import bump_user_version
 from core.decimal_utils import stringify_decimals
 from services.analytics.trade_stats import average_holding_times, fee_breakdown, win_rate
+from services.analytics.symbols import resolve_symbol
+from services.analytics.valuation import QuoteConverter, usd_volume
 from database.models import User, Trade, Asset, CurrentPrice, Holding, PriceHistory
 from services.binance.client import (
     BinanceCredentialsRejectedError,
@@ -25,6 +30,7 @@ from services.binance.client import (
     get_user_connection,
     load_exchange_symbols,
     ms_from_utc,
+    release_db,
     run_sync,
     utcnow_naive,
 )
@@ -56,6 +62,47 @@ MAX_IMPORT_SYMBOLS = int(os.getenv('TRADE_IMPORT_MAX_SYMBOLS', '100'))
 
 # Binance codes that mean "stop calling": IP rate limit / ban.
 _RATE_LIMIT_CODES = {-1003, -1015}
+
+# Rows per statement for the bulk insert / bulk update / existing-row lookup.
+_BULK_CHUNK = 1000
+_RATE_LOOKUP_CHUNK = 500
+# trades.realized_pnl_usd is DECIMAL(20, 8); PostgreSQL rounds half away from zero.
+_PNL_QUANTUM = Decimal('0.00000001')
+_TRADE_FIELDS_UPDATED_ON_REIMPORT = (
+    'quantity', 'price', 'quote_quantity', 'commission', 'commission_asset', 'is_maker',
+)
+
+# Nearest stored price to each moment, for one asset, in one round trip. The
+# "after" side is only searched when the "before" side is missing or more than
+# an hour old, exactly as the single-moment lookup does.
+_RATE_LOOKUP_SQL = text("""
+    SELECT m.i, b.price_usd, b.ts, a.price_usd, a.ts
+    FROM unnest(CAST(:moments AS timestamptz[])) WITH ORDINALITY AS m(moment, i)
+    LEFT JOIN LATERAL (
+        SELECT price_usd, "timestamp" AS ts FROM price_history
+        WHERE asset_id = :asset_id AND "timestamp" <= m.moment
+          AND "timestamp" >= m.moment - CAST(:gap AS interval)
+        ORDER BY "timestamp" DESC LIMIT 1
+    ) b ON TRUE
+    LEFT JOIN LATERAL (
+        SELECT price_usd, "timestamp" AS ts FROM price_history
+        WHERE asset_id = :asset_id AND "timestamp" > m.moment
+          AND "timestamp" <= m.moment + CAST(:gap AS interval)
+          AND (b.ts IS NULL OR m.moment - b.ts > interval '1 hour')
+        ORDER BY "timestamp" ASC LIMIT 1
+    ) a ON TRUE
+""")
+
+_PNL_UPDATE_SQL = text("""
+    UPDATE trades SET realized_pnl_usd = CAST(v.pnl AS NUMERIC(20, 8))
+    FROM unnest(CAST(:ids AS integer[]), CAST(:pnls AS numeric[])) AS v(id, pnl)
+    WHERE trades.id = v.id AND trades.user_id = :user_id
+""")
+
+
+def _chunks(items: list, size: int):
+    for start in range(0, len(items), size):
+        yield items[start:start + size]
 
 
 class SymbolSplitError(ValueError):
@@ -172,6 +219,16 @@ def history_usd_rate(db: Session, max_gap: timedelta = timedelta(hours=48)) -> C
     asset_ids: Dict[str, Optional[int]] = {}
     cache: Dict[Tuple[str, datetime], Optional[Decimal]] = {}
 
+    def as_utc(when: datetime) -> datetime:
+        return when if when.tzinfo else when.replace(tzinfo=timezone.utc)
+
+    def pick(moment: datetime, before, after) -> Optional[Decimal]:
+        candidates = [r for r in (before, after) if r is not None]
+        if not candidates:
+            return None
+        nearest = min(candidates, key=lambda r: abs(r[1] - moment))
+        return Decimal(nearest[0]) if nearest[0] and nearest[0] > 0 else None
+
     def lookup(symbol: str, when: datetime) -> Optional[Decimal]:
         if symbol in USD_QUOTE_ASSETS:
             return Decimal('1')
@@ -181,7 +238,7 @@ def history_usd_rate(db: Session, max_gap: timedelta = timedelta(hours=48)) -> C
         asset_id = asset_ids[symbol]
         if asset_id is None or when is None:
             return None
-        moment = when if when.tzinfo else when.replace(tzinfo=timezone.utc)
+        moment = as_utc(when)
         bucket = (symbol, moment.replace(minute=0, second=0, microsecond=0))
         if bucket in cache:
             return cache[bucket]
@@ -199,14 +256,51 @@ def history_usd_rate(db: Session, max_gap: timedelta = timedelta(hours=48)) -> C
                         PriceHistory.timestamp <= moment + max_gap)
                 .order_by(PriceHistory.timestamp.asc()).first()
             )
-        candidates = [r for r in (before, after) if r is not None]
-        price = None
-        if candidates:
-            nearest = min(candidates, key=lambda r: abs(r[1] - moment))
-            price = Decimal(nearest[0]) if nearest[0] and nearest[0] > 0 else None
+        price = pick(moment, before, after)
         cache[bucket] = price
         return price
 
+    def preload(requests: Iterable[Tuple[str, datetime]]) -> None:
+        """Answer many lookups up front, in a few queries instead of two per
+        symbol-hour. `requests` are (symbol, when) in the order `lookup` will
+        be called: an hour bucket is priced at the first moment asked for in
+        it, as it is when the lookups are made one at a time.
+        """
+        wanted: Dict[str, Dict[datetime, datetime]] = {}
+        for symbol, when in requests:
+            if symbol is None or when is None or symbol in USD_QUOTE_ASSETS:
+                continue
+            moment = as_utc(when)
+            hour = moment.replace(minute=0, second=0, microsecond=0)
+            if (symbol, hour) not in cache:
+                wanted.setdefault(symbol, {}).setdefault(hour, moment)
+        if not wanted:
+            return
+
+        unknown = [symbol for symbol in wanted if symbol not in asset_ids]
+        if unknown:
+            found = dict(db.query(Asset.symbol, Asset.id).filter(Asset.symbol.in_(unknown)).all())
+            for symbol in unknown:
+                asset_ids[symbol] = found.get(symbol)
+
+        for symbol, buckets in wanted.items():
+            asset_id = asset_ids[symbol]
+            if asset_id is None:
+                continue
+            pending = list(buckets.items())
+            for chunk in _chunks(pending, _RATE_LOOKUP_CHUNK):
+                rows = db.execute(_RATE_LOOKUP_SQL, {
+                    "moments": [moment for _hour, moment in chunk],
+                    "asset_id": asset_id,
+                    "gap": max_gap,
+                }).all()
+                for i, before_price, before_ts, after_price, after_ts in rows:
+                    hour, moment = chunk[i - 1]
+                    before = (before_price, before_ts) if before_ts is not None else None
+                    after = (after_price, after_ts) if after_ts is not None else None
+                    cache[(symbol, hour)] = pick(moment, before, after)
+
+    lookup.preload = preload
     return lookup
 
 
@@ -225,7 +319,11 @@ def recompute_realized_pnl(db: Session, user_id: int, symbols: Optional[set] = N
     Does not touch the Holding table.
     """
     trades = (
-        db.query(Trade)
+        db.query(
+            Trade.id, Trade.side, Trade.base_asset_id, Trade.quote_asset_id,
+            Trade.quantity, Trade.quote_quantity, Trade.commission,
+            Trade.commission_asset, Trade.executed_at, Trade.realized_pnl_usd,
+        )
         .filter(Trade.user_id == user_id)
         .order_by(Trade.executed_at.asc(), Trade.id.asc())
         .all()
@@ -249,9 +347,44 @@ def recompute_realized_pnl(db: Session, user_id: int, symbols: Optional[set] = N
         }
         for t in trades
     ]
-    results = replay_realized_pnl(rows, usd_rate or history_usd_rate(db))
+    if usd_rate is None:
+        usd_rate = history_usd_rate(db)
+        # The replay asks for the quote asset's rate once per non-USD trade.
+        usd_rate.preload((row['quote'], row['executed_at']) for row in rows)
+    results = replay_realized_pnl(rows, usd_rate)
+
+    # Write only the rows whose stored value actually changes, in bulk.
+    ids: List[int] = []
+    values: List[Optional[Decimal]] = []
     for trade in trades:
-        trade.realized_pnl_usd = results.get(trade.id)
+        new_value = results.get(trade.id)
+        stored = trade.realized_pnl_usd
+        if new_value is not None:
+            try:
+                new_value = new_value.quantize(_PNL_QUANTUM, rounding=ROUND_HALF_UP)
+            except InvalidOperation:
+                pass  # too wide to round here; the database decides, as before
+        if new_value is None:
+            if stored is None:
+                continue
+        elif stored is not None and stored == new_value:
+            continue
+        ids.append(trade.id)
+        values.append(new_value)
+
+    if ids:
+        # Pending ORM changes go first so the bulk statement sees them, and any
+        # Trade objects already loaded in this session are refreshed afterwards.
+        db.flush()
+        for start in range(0, len(ids), _BULK_CHUNK * 5):
+            db.execute(_PNL_UPDATE_SQL, {
+                "ids": ids[start:start + _BULK_CHUNK * 5],
+                "pnls": values[start:start + _BULK_CHUNK * 5],
+                "user_id": user_id,
+            })
+        for obj in list(db.identity_map.values()):
+            if isinstance(obj, Trade):
+                db.expire(obj, ['realized_pnl_usd'])
 
 
 def candidate_symbols(exchange_symbols: Dict[str, Dict[str, Any]], assets: Iterable[str],
@@ -307,6 +440,9 @@ class TradeHistoryImporter:
         whose `status` is "success" or "partial" otherwise.
         """
         user_id = user.id
+        # Nothing below may hold a pooled connection across a Binance call: an
+        # import makes up to MAX_IMPORT_SYMBOLS of them, one after another.
+        release_db(db)
         connection = await get_user_connection(user)
         client = connection.client
 
@@ -327,17 +463,8 @@ class TradeHistoryImporter:
         else:
             balances = await run_sync(get_balances, client)
             assets = {b['asset'] for b in balances}
-            assets.update(
-                s for (s,) in db.query(Asset.symbol)
-                .join(Holding, Holding.asset_id == Asset.id)
-                .filter(Holding.user_id == user_id).all()
-            )
-            assets.update(
-                s for (s,) in db.query(Asset.symbol)
-                .join(Trade, Trade.base_asset_id == Asset.id)
-                .filter(Trade.user_id == user_id).distinct().all()
-            )
-            traded = [s for (s,) in db.query(Trade.symbol).filter(Trade.user_id == user_id).distinct().all()]
+            known_assets, traded = await run_in_threadpool(self._known_assets_and_pairs, db, user_id)
+            assets.update(known_assets)
             symbols_to_process, skipped_symbols = candidate_symbols(exchange_symbols, assets, traded)
 
         all_trades = []
@@ -380,7 +507,7 @@ class TradeHistoryImporter:
                 {"failed_symbols": failed_symbols, "skipped_symbols": skipped_symbols},
             )
 
-        import_results = self._import_trades_to_db(all_trades, user_id, db)
+        import_results = await run_in_threadpool(self._import_trades_to_db, all_trades, user_id, db)
 
         logger.info(f"✅ Trade import completed for user {user_id}")
 
@@ -404,72 +531,155 @@ class TradeHistoryImporter:
             }
         }
 
+    @staticmethod
+    def _known_assets_and_pairs(db: Session, user_id: int) -> Tuple[set, List[str]]:
+        """Assets the user holds or has traded, and the pairs already traded.
+        Blocking; leaves no transaction open on the session."""
+        try:
+            assets = {
+                s for (s,) in db.query(Asset.symbol)
+                .join(Holding, Holding.asset_id == Asset.id)
+                .filter(Holding.user_id == user_id).all()
+            }
+            assets.update(
+                s for (s,) in db.query(Asset.symbol)
+                .join(Trade, Trade.base_asset_id == Asset.id)
+                .filter(Trade.user_id == user_id).distinct().all()
+            )
+            traded = [s for (s,) in db.query(Trade.symbol).filter(Trade.user_id == user_id).distinct().all()]
+            return assets, traded
+        finally:
+            release_db(db)
+
+    @staticmethod
+    def _existing_trades(db: Session, user_id: int, trades: List[Dict]) -> Dict[Tuple[str, str], list]:
+        """{(symbol, binance_trade_id): [id, quantity, price]} for the stored
+        rows any of `trades` could collide with. Binance trade IDs are only
+        unique *within a symbol* (BTCUSDT trade #123 and ETHUSDT trade #123 are
+        different trades), so the dedup key includes the symbol."""
+        symbols = sorted({t['symbol'] for t in trades})
+        trade_ids = sorted({t['binance_trade_id'] for t in trades})
+        existing: Dict[Tuple[str, str], list] = {}
+        for chunk in _chunks(trade_ids, _BULK_CHUNK * 5):
+            rows = (
+                db.query(Trade.id, Trade.symbol, Trade.binance_trade_id, Trade.quantity, Trade.price)
+                .filter(
+                    Trade.user_id == user_id,
+                    Trade.symbol.in_(symbols),
+                    Trade.binance_trade_id.in_(chunk),
+                )
+                .all()
+            )
+            for trade_id, symbol, binance_trade_id, quantity, price in rows:
+                existing[(symbol, binance_trade_id)] = [trade_id, quantity, price]
+        return existing
+
     def _import_trades_to_db(self, trades: List[Dict], user_id: int, db: Session) -> Dict[str, Any]:
-        """Import processed trades to database"""
+        """Import processed trades to database.
+
+        Set-based: one lookup of the rows already stored, one multi-row insert
+        of the new ones, and updates only for stored rows whose quantity or
+        price differs. What ends up stored and the counts returned are those of
+        handling the trades one at a time, in order.
+        """
+        wrote = False
         try:
             imported_count = 0
             updated_count = 0
             skipped_count = 0
 
+            existing = self._existing_trades(db, user_id, trades) if trades else {}
+            new_rows: Dict[Tuple[str, str], Dict[str, Any]] = {}
+            changed: Dict[int, Dict[str, Any]] = {}
+
             for trade_data in trades:
-                # Check if trade already exists. Binance trade IDs are only unique
-                # *within a symbol* (BTCUSDT trade #123 and ETHUSDT trade #123 are
-                # different trades), so the dedup key must include the symbol.
-                existing = db.query(Trade).filter(
-                    Trade.user_id == user_id,
-                    Trade.symbol == trade_data['symbol'],
-                    Trade.binance_trade_id == trade_data['binance_trade_id']
-                ).first()
-
-                if existing:
-                    if (existing.quantity != trade_data['quantity'] or
-                        existing.price != trade_data['price']):
-
-                        existing.quantity = trade_data['quantity']
-                        existing.price = trade_data['price']
-                        existing.quote_quantity = trade_data['quote_quantity']
-                        existing.commission = trade_data['commission']
-                        existing.commission_asset = trade_data['commission_asset']
-                        existing.is_maker = trade_data.get('is_maker')
+                key = (trade_data['symbol'], trade_data['binance_trade_id'])
+                fields = {
+                    'quantity': trade_data['quantity'],
+                    'price': trade_data['price'],
+                    'quote_quantity': trade_data['quote_quantity'],
+                    'commission': trade_data['commission'],
+                    'commission_asset': trade_data['commission_asset'],
+                    'is_maker': trade_data.get('is_maker'),
+                }
+                stored = existing.get(key)
+                if stored is not None:
+                    if stored[1] != fields['quantity'] or stored[2] != fields['price']:
+                        stored[1], stored[2] = fields['quantity'], fields['price']
+                        changed[stored[0]] = fields
+                        updated_count += 1
+                    else:
+                        skipped_count += 1
+                elif key in new_rows:
+                    # The same trade twice in one batch: the second is compared
+                    # with the first, like a row that is already stored.
+                    row = new_rows[key]
+                    if row['quantity'] != fields['quantity'] or row['price'] != fields['price']:
+                        row.update(fields)
                         updated_count += 1
                     else:
                         skipped_count += 1
                 else:
-                    # Resolve the base/quote assets (required FKs on Trade).
-                    base_asset = get_or_create_asset(db, trade_data['base_symbol'])
-                    quote_asset = get_or_create_asset(db, trade_data['quote_symbol'])
+                    new_rows[key] = {
+                        'user_id': user_id,
+                        'binance_order_id': trade_data['binance_order_id'],
+                        'binance_trade_id': trade_data['binance_trade_id'],
+                        'symbol': trade_data['symbol'],
+                        'base_symbol': trade_data['base_symbol'],
+                        'quote_symbol': trade_data['quote_symbol'],
+                        'side': trade_data['side'],
+                        'order_type': UNKNOWN_ORDER_TYPE,
+                        'executed_at': trade_data['executed_at'],
+                        'status': 'FILLED',
+                        'import_source': 'binance_api',
+                        **fields,
+                    }
 
-                    new_trade = Trade(
-                        user_id=user_id,
-                        binance_order_id=trade_data['binance_order_id'],
-                        binance_trade_id=trade_data['binance_trade_id'],
-                        symbol=trade_data['symbol'],
-                        base_asset_id=base_asset.id,
-                        quote_asset_id=quote_asset.id,
-                        side=trade_data['side'],
-                        order_type=UNKNOWN_ORDER_TYPE,
-                        quantity=trade_data['quantity'],
-                        price=trade_data['price'],
-                        quote_quantity=trade_data['quote_quantity'],
-                        commission=trade_data['commission'],
-                        commission_asset=trade_data['commission_asset'],
-                        is_maker=trade_data.get('is_maker'),
-                        executed_at=trade_data['executed_at'],
-                    )
-                    # SAVEPOINT + flush per trade: the "existing" check above has
-                    # a race window (two concurrent imports can both see no row)
-                    # and the unique constraint is what catches it. Without a
-                    # per-trade SAVEPOINT that IntegrityError would surface at
-                    # the final commit and roll back the entire batch.
-                    try:
-                        with db.begin_nested():
-                            db.add(new_trade)
-                            db.flush()
-                        imported_count += 1
-                    except IntegrityError:
-                        skipped_count += 1
+            if new_rows:
+                # Resolve the base/quote assets (required FKs on Trade) once,
+                # creating missing ones in the order the trades name them.
+                asset_symbols: List[str] = []
+                for row in new_rows.values():
+                    for asset_symbol in (row['base_symbol'], row['quote_symbol']):
+                        if asset_symbol not in asset_symbols:
+                            asset_symbols.append(asset_symbol)
+                asset_ids = dict(
+                    db.query(Asset.symbol, Asset.id).filter(Asset.symbol.in_(asset_symbols)).all()
+                )
+                for asset_symbol in asset_symbols:
+                    if asset_symbol not in asset_ids:
+                        asset_ids[asset_symbol] = get_or_create_asset(db, asset_symbol).id
+
+                insert_rows = []
+                for row in new_rows.values():
+                    row = dict(row)
+                    row['base_asset_id'] = asset_ids[row.pop('base_symbol')]
+                    row['quote_asset_id'] = asset_ids[row.pop('quote_symbol')]
+                    insert_rows.append(row)
+
+                # ON CONFLICT DO NOTHING on the dedup constraint: the lookup
+                # above has a race window (two concurrent imports can both see
+                # no row) and the unique constraint is what catches it. A row
+                # another import got in first is skipped, not an error.
+                table = Trade.__table__
+                statement = (
+                    pg_insert(table)
+                    .on_conflict_do_nothing(constraint="uq_trades_user_symbol_binance_trade_id")
+                    .returning(table.c.id)
+                )
+                inserted = 0
+                for chunk in _chunks(insert_rows, _BULK_CHUNK):
+                    inserted += len(db.execute(statement, chunk).all())
+                imported_count += inserted
+                skipped_count += len(insert_rows) - inserted
+
+            if changed:
+                for stored_trade in db.query(Trade).filter(Trade.id.in_(list(changed))).all():
+                    for name, value in changed[stored_trade.id].items():
+                        setattr(stored_trade, name, value)
 
             db.commit()
+            wrote = bool(imported_count or updated_count)
 
             if imported_count or updated_count:
                 recompute_realized_pnl(db, user_id)
@@ -485,6 +695,9 @@ class TradeHistoryImporter:
         except Exception as e:
             db.rollback()
             raise e
+        finally:
+            if wrote:
+                bump_user_version(user_id)
 
 # Global trade importer instance (stateless: the client is resolved per call)
 trade_importer = TradeHistoryImporter()
@@ -507,15 +720,21 @@ async def import_trade_history(
             current_user, db, symbol, limit, days_back
         )
     except Exception as e:
-        db.rollback()
         message = e.message if isinstance(e, APIError) else type(e).__name__
-        log_audit_event(db, user_id, "trade_import", f"Trade import failed for '{username}'",
-                         entity_type="user", entity_id=user_id, success=False, error_message=message)
+
+        def record_failure():
+            db.rollback()
+            log_audit_event(db, user_id, "trade_import", f"Trade import failed for '{username}'",
+                            entity_type="user", entity_id=user_id, success=False, error_message=message)
+
+        await run_in_threadpool(record_failure)
         raise
 
-    log_audit_event(db, user_id, "trade_import",
-                     f"Trade import for '{username}': {result.get('message', '')}",
-                     entity_type="user", entity_id=user_id, success=True)
+    await run_in_threadpool(
+        log_audit_event, db, user_id, "trade_import",
+        f"Trade import for '{username}': {result.get('message', '')}",
+        entity_type="user", entity_id=user_id, success=True,
+    )
     return result
 
 def _commission_prices(db: Session, trades) -> Dict[str, Decimal]:
@@ -536,7 +755,7 @@ def _commission_prices(db: Session, trades) -> Dict[str, Decimal]:
 
 
 @router.get("/trades/analysis", response_model=Dict[str, Any])
-async def get_trade_analysis(
+def get_trade_analysis(
     symbol: Optional[str] = Query(None, description="Filter by symbol"),
     days: int = Query(30, ge=1, le=365, description="Analysis period in days"),
     current_user: User = Depends(get_current_active_user),
@@ -546,19 +765,25 @@ async def get_trade_analysis(
     Get comprehensive trade analysis and statistics
     """
     try:
-        # Build query
-        query = db.query(Trade).filter(Trade.user_id == current_user.id)
-        
-        # Date filter
         start_date = datetime.utcnow() - timedelta(days=days)
-        query = query.filter(Trade.executed_at >= start_date)
-        
-        # Symbol filter
+        query = db.query(Trade).filter(
+            Trade.user_id == current_user.id,
+            Trade.executed_at >= start_date,
+        )
+
+        # A base asset (BTC: every BTC pair) or one trading pair (BTCUSDT), the
+        # same way the other trade and P&L endpoints read a symbol.
         if symbol:
-            query = query.filter(Trade.symbol == symbol.upper())
-        
+            resolved = resolve_symbol(db, symbol)
+            if resolved.pair:
+                query = query.filter(Trade.symbol == resolved.pair)
+            elif resolved.asset is None:
+                query = query.filter(Trade.symbol == resolved.requested)
+            else:
+                query = query.filter(Trade.base_asset_id == resolved.asset.id)
+
         trades = query.all()
-        
+
         if not trades:
             return {
                 "success": True,
@@ -566,61 +791,54 @@ async def get_trade_analysis(
                 "analysis": {},
                 "trades_count": 0
             }
-        
-        # Perform analysis (kept in Decimal throughout; stringified at the
-        # response boundary below to avoid float precision loss on money fields)
+
+        # Every volume figure is in USD: a trade quoted in BTC, ETH or BNB is
+        # converted at the quote asset's price when it executed. A trade whose
+        # quote value cannot be priced is counted as a trade but left out of the
+        # volume figures and reported in `non_usd_trades_excluded`.
+        converter = QuoteConverter(db).preload(trades)
+        usd_by_trade = {t.id: converter.quote_usd(t) for t in trades}
+        volumes = [usd for usd in usd_by_trade.values() if usd is not None]
+        volume = usd_volume(trades, converter)
+        fees = fee_breakdown(trades, _commission_prices(db, trades))
+
         analysis = {
             "total_trades": len(trades),
-            "total_volume": sum((trade.quote_quantity for trade in trades if trade.quote_quantity), Decimal('0')),
-            "total_commission": sum((trade.commission for trade in trades if trade.commission), Decimal('0')),
+            "total_volume": volume.total_usd,
+            "non_usd_trades_excluded": volume.non_usd_trades_excluded,
+            "total_commission": fees["total_usd"],
             "buy_trades": len([t for t in trades if t.side == "BUY"]),
             "sell_trades": len([t for t in trades if t.side == "SELL"]),
             "symbols_traded": len(set(trade.symbol for trade in trades)),
-            "average_trade_size": Decimal('0'),
-            "largest_trade": Decimal('0'),
-            "smallest_trade": None,
+            "average_trade_size": volume.average_usd,
+            "largest_trade": max(volumes) if volumes else Decimal('0'),
+            "smallest_trade": min(volumes) if volumes else None,
             "trading_frequency": {},
             "symbol_breakdown": {},
             "daily_volume": {}
         }
 
-        # Calculate averages and extremes
-        if trades:
-            volumes = [trade.quote_quantity for trade in trades if trade.quote_quantity]
-            if volumes:
-                analysis["average_trade_size"] = sum(volumes, Decimal('0')) / len(volumes)
-                analysis["largest_trade"] = max(volumes)
-                analysis["smallest_trade"] = min(volumes)
-
-        # Symbol breakdown
-        symbol_stats = {}
+        symbol_stats: Dict[str, Dict[str, Any]] = {}
+        daily_volumes: Dict[str, Decimal] = {}
         for trade in trades:
-            symbol = trade.symbol
-            if symbol not in symbol_stats:
-                symbol_stats[symbol] = {
-                    "trades": 0,
-                    "volume": Decimal('0'),
-                    "buy_trades": 0,
-                    "sell_trades": 0
-                }
-
-            symbol_stats[symbol]["trades"] += 1
-            symbol_stats[symbol]["volume"] += trade.quote_quantity or Decimal('0')
+            usd = usd_by_trade[trade.id]
+            stats = symbol_stats.setdefault(trade.symbol, {
+                "trades": 0,
+                "volume": Decimal('0'),
+                "buy_trades": 0,
+                "sell_trades": 0
+            })
+            stats["trades"] += 1
+            stats["volume"] += usd or Decimal('0')
             if trade.side == "BUY":
-                symbol_stats[symbol]["buy_trades"] += 1
+                stats["buy_trades"] += 1
             else:
-                symbol_stats[symbol]["sell_trades"] += 1
+                stats["sell_trades"] += 1
+
+            date_key = trade.executed_at.strftime('%Y-%m-%d')
+            daily_volumes[date_key] = daily_volumes.get(date_key, Decimal('0')) + (usd or Decimal('0'))
 
         analysis["symbol_breakdown"] = symbol_stats
-
-        # Daily volume
-        daily_volumes = {}
-        for trade in trades:
-            date_key = trade.executed_at.strftime('%Y-%m-%d')
-            if date_key not in daily_volumes:
-                daily_volumes[date_key] = Decimal('0')
-            daily_volumes[date_key] += trade.quote_quantity or Decimal('0')
-
         analysis["daily_volume"] = daily_volumes
 
         # The three questions this endpoint exists to answer, all over the same
@@ -628,7 +846,7 @@ async def get_trade_analysis(
         # it costs you.
         analysis["holding_time"] = average_holding_times(trades)
         analysis["win_rate"] = win_rate(trades)
-        analysis["fees"] = fee_breakdown(trades, _commission_prices(db, trades))
+        analysis["fees"] = fees
 
         return stringify_decimals({
             "success": True,
@@ -641,12 +859,14 @@ async def get_trade_analysis(
             "symbol_filter": symbol
         })
 
+    except APIError:
+        raise
     except Exception as e:
         raise HTTPException(status_code=500, detail=f"Analysis failed: {str(e)}")
 
 
 @router.get("/trades/fees", response_model=Dict[str, Any])
-async def get_fee_breakdown(
+def get_fee_breakdown(
     days: int = Query(365, ge=1, le=3650, description="Look-back window in days"),
     current_user: User = Depends(get_current_active_user),
     db: Session = Depends(get_db)
@@ -679,7 +899,7 @@ async def get_fee_breakdown(
         raise HTTPException(status_code=500, detail=f"Fee breakdown failed: {str(e)}")
 
 @router.get("/trades/import/status", response_model=Dict[str, Any])
-async def get_import_status(
+def get_import_status(
     current_user: User = Depends(get_current_active_user),
     db: Session = Depends(get_db)
 ):
