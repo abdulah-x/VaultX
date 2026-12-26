@@ -15,15 +15,19 @@ import os
 
 from binance.exceptions import BinanceAPIException
 
-from core.dependencies import get_db, get_current_active_user, require_not_guest
+from core.dependencies import enforce_rate_limit, get_db, get_current_active_user, rate_limited, require_not_guest
 from core.errors import APIError, DatabaseError, ExternalAPIError, ValidationError
 from core.audit import log_audit_event
 from core.cache import bump_user_version
 from core.decimal_utils import stringify_decimals
 from services.analytics.trade_stats import average_holding_times, fee_breakdown, win_rate
+from services.analytics.historic_prices import PRICE_MAX_GAP, HistoricPrices
 from services.analytics.symbols import resolve_symbol
-from services.analytics.valuation import QuoteConverter, usd_volume
-from database.models import User, Trade, Asset, CurrentPrice, Holding, PriceHistory
+from services.analytics.valuation import (
+    EVENT_RANK_TRADE, TRANSFER_DEPOSIT, TRANSFER_WITHDRAWAL, QuoteConverter, event_order,
+    load_transfer_events, transfer_quantity, transfer_rank, usd_volume,
+)
+from database.models import User, Trade, Asset, CurrentPrice, Holding
 from services.binance.client import (
     BinanceCredentialsRejectedError,
     cached_symbol_info,
@@ -34,8 +38,11 @@ from services.binance.client import (
     run_sync,
     utcnow_naive,
 )
+from services.binance import daily_closes
 from services.binance.account import get_balances
 from services.binance.trading import fetch_my_trades, format_trade
+from services.ledger.import_runs import KIND_TRADES, last_import_run, record_import_run
+from services.scheduler.locks import UserSyncBusyError, user_sync_guard
 from api.portfolio_sync import get_or_create_asset
 
 router = APIRouter()
@@ -65,33 +72,11 @@ _RATE_LIMIT_CODES = {-1003, -1015}
 
 # Rows per statement for the bulk insert / bulk update / existing-row lookup.
 _BULK_CHUNK = 1000
-_RATE_LOOKUP_CHUNK = 500
 # trades.realized_pnl_usd is DECIMAL(20, 8); PostgreSQL rounds half away from zero.
 _PNL_QUANTUM = Decimal('0.00000001')
 _TRADE_FIELDS_UPDATED_ON_REIMPORT = (
     'quantity', 'price', 'quote_quantity', 'commission', 'commission_asset', 'is_maker',
 )
-
-# Nearest stored price to each moment, for one asset, in one round trip. The
-# "after" side is only searched when the "before" side is missing or more than
-# an hour old, exactly as the single-moment lookup does.
-_RATE_LOOKUP_SQL = text("""
-    SELECT m.i, b.price_usd, b.ts, a.price_usd, a.ts
-    FROM unnest(CAST(:moments AS timestamptz[])) WITH ORDINALITY AS m(moment, i)
-    LEFT JOIN LATERAL (
-        SELECT price_usd, "timestamp" AS ts FROM price_history
-        WHERE asset_id = :asset_id AND "timestamp" <= m.moment
-          AND "timestamp" >= m.moment - CAST(:gap AS interval)
-        ORDER BY "timestamp" DESC LIMIT 1
-    ) b ON TRUE
-    LEFT JOIN LATERAL (
-        SELECT price_usd, "timestamp" AS ts FROM price_history
-        WHERE asset_id = :asset_id AND "timestamp" > m.moment
-          AND "timestamp" <= m.moment + CAST(:gap AS interval)
-          AND (b.ts IS NULL OR m.moment - b.ts > interval '1 hour')
-        ORDER BY "timestamp" ASC LIMIT 1
-    ) a ON TRUE
-""")
 
 _PNL_UPDATE_SQL = text("""
     UPDATE trades SET realized_pnl_usd = CAST(v.pnl AS NUMERIC(20, 8))
@@ -149,13 +134,25 @@ def realize_sell(position_qty: Decimal, position_cost_usd: Decimal,
 
 
 def replay_realized_pnl(trades: Iterable[Dict[str, Any]],
-                        usd_rate: Callable[[str, datetime], Optional[Decimal]]) -> Dict[Any, Optional[Decimal]]:
-    """Chronological moving-average replay of one user's trades.
+                        usd_rate: Callable[[str, datetime], Optional[Decimal]],
+                        positions: Optional[Dict[str, List[Any]]] = None,
+                        fees_in_other_coins: bool = True) -> Dict[Any, Optional[Decimal]]:
+    """Chronological moving-average replay of one user's trades and transfers.
 
     `trades` are dicts with key, side, base, quote, quantity, quote_quantity,
     commission, commission_asset, executed_at, already in chronological order.
     Positions are tracked per asset across every pair, in USD. Returns
     {key: realized_pnl_usd or None}; BUYs are always None.
+
+    A row whose side is DEPOSIT or WITHDRAWAL is a transfer (see
+    `transfer_replay_row`): asset, quantity, usd_value, executed_at. A deposit
+    acquires `quantity` at `usd_value`, or, when that is None, at the asset's
+    `usd_rate` at that time; with no rate either it is quantity without a
+    known cost, like a buy on an unpriced quote. A withdrawal removes
+    `quantity` at the position's average cost and realizes nothing; more than
+    the position holds leaves it at zero, as an oversized sale does. Transfers
+    of USD stablecoins are cash and move nothing. Transfers get no entry in
+    the result.
 
     Only quantity with a known USD cost is tracked. A buy whose quote has no USD
     rate adds nothing, so a later sale of it is uncovered (None) rather than
@@ -164,18 +161,54 @@ def replay_realized_pnl(trades: Iterable[Dict[str, Any]],
     buying ETH with BTC disposes of BTC at its average cost) so later sales of
     the quote asset see the right quantity; no P&L is booked on a trade row for
     that leg.
+
+    Fees. A fee never changes the realized figure of the trade it was charged
+    on (the proceeds are the trade's gross quote amount); it only changes what
+    is held afterwards:
+
+    * in a USD stablecoin: cash, which is not tracked, so nothing moves;
+    * in the base asset: a BUY acquires `quantity - fee` at the full cost, a
+      SELL takes the fee out after the sale at average cost;
+    * in the quote coin of a pair not quoted in dollars: that many fewer quote
+      coins are left, on the same pattern. A BUY takes `quote_quantity + fee`
+      out of the quote coin at its average cost, a SELL acquires
+      `quote_quantity - fee` at the full USD value of the sale;
+    * in a third coin (BNB on BTCUSDT): the fee leaves that coin's position at
+      its average cost with nothing realized, as a withdrawal's fee does; more
+      than is held leaves the position at zero.
+
+    `fees_in_other_coins=False` leaves the last two out, as this replay did
+    before it knew them. Only `services/ledger/holdings.py` asks for that, to
+    recognise holdings it rebuilt under the older rule.
+
+    `positions`, when given, receives the end state per asset as
+    [quantity with a known cost, its USD cost, quantity acquired without a
+    known cost, first acquired at, last moved at] (see POSITION_* below). The
+    last three are bookkeeping for services/ledger/holdings.py and never
+    affect a realized figure: a sale draws on costed quantity first and only
+    its uncovered remainder reduces the uncosted quantity.
     """
-    positions: Dict[str, List[Decimal]] = {}
+    if positions is None:
+        positions = {}
     results: Dict[Any, Optional[Decimal]] = {}
+    zero = Decimal('0')
+    when = None
 
     def position(asset):
-        return positions.setdefault(asset, [Decimal('0'), Decimal('0')])
+        return positions.setdefault(asset, [Decimal('0'), Decimal('0'), Decimal('0'), None, None])
 
     def acquire(asset, qty, cost_usd):
-        if qty > 0 and cost_usd is not None:
-            pos = position(asset)
+        if qty <= 0:
+            return
+        pos = position(asset)
+        if pos[0] <= 0 and pos[2] <= 0:
+            pos[3] = when
+        if cost_usd is not None:
             pos[0] += qty
             pos[1] += cost_usd
+        else:
+            pos[2] += qty
+        pos[4] = when
 
     def dispose(asset, qty, proceeds_usd):
         pos = position(asset)
@@ -184,14 +217,43 @@ def replay_realized_pnl(trades: Iterable[Dict[str, Any]],
         pos[1] -= cost_removed
         if pos[0] <= 0:
             pos[0], pos[1] = Decimal('0'), Decimal('0')
+        if qty > 0:
+            uncovered = qty - covered
+            if uncovered > 0 and pos[2] > 0:
+                pos[2] = max(pos[2] - uncovered, zero)
+            pos[4] = when
         return realized
 
     for trade in trades:
+        when = trade['executed_at']
+        side = trade['side']
+        if side in TRANSFER_SIDES:
+            asset = trade['asset']
+            qty = trade['quantity'] or Decimal('0')
+            if asset in USD_QUOTE_ASSETS or qty <= 0:
+                continue
+            if side == SIDE_DEPOSIT:
+                cost_usd = trade.get('usd_value')
+                if cost_usd is None:
+                    rate = usd_rate(asset, when)
+                    cost_usd = (qty * rate) if rate is not None else None
+                acquire(asset, qty, cost_usd)
+            else:
+                dispose(asset, qty, None)
+            continue
         base, quote = trade['base'], trade['quote']
         qty = trade['quantity'] or Decimal('0')
         quote_qty = trade['quote_quantity'] or Decimal('0')
         commission = trade.get('commission') or Decimal('0')
-        base_fee = commission if trade.get('commission_asset') == base else Decimal('0')
+        fee_asset = trade.get('commission_asset')
+        base_fee = commission if fee_asset == base else Decimal('0')
+        quote_fee = third_fee = zero
+        if (fees_in_other_coins and commission > 0 and fee_asset
+                and fee_asset != base and fee_asset not in USD_QUOTE_ASSETS):
+            if fee_asset == quote:
+                quote_fee = commission
+            else:
+                third_fee = commission
         quote_is_usd = quote in USD_QUOTE_ASSETS
         rate = Decimal('1') if quote_is_usd else usd_rate(quote, trade['executed_at'])
         quote_usd = (quote_qty * rate) if rate is not None else None
@@ -199,124 +261,108 @@ def replay_realized_pnl(trades: Iterable[Dict[str, Any]],
         if trade['side'] == 'BUY':
             acquire(base, qty - base_fee, quote_usd)
             if not quote_is_usd:
-                dispose(quote, quote_qty, quote_usd)
+                dispose(quote, quote_qty + quote_fee, quote_usd)
             results[trade['key']] = None
         else:
             results[trade['key']] = dispose(base, qty, quote_usd)
             if base_fee > 0:
                 dispose(base, base_fee, None)
             if not quote_is_usd:
-                acquire(quote, quote_qty, quote_usd)
+                acquire(quote, quote_qty - quote_fee, quote_usd)
+        # A coin that was never held has no position to take the fee from.
+        if third_fee > 0 and fee_asset in positions:
+            dispose(fee_asset, third_fee, None)
     return results
 
 
-def history_usd_rate(db: Session, max_gap: timedelta = timedelta(hours=48)) -> Callable[[str, datetime], Optional[Decimal]]:
-    """USD price of an asset at a past moment, from the stored price history.
+# Indexes into a `positions` entry of replay_realized_pnl.
+POSITION_QTY, POSITION_COST, POSITION_UNCOSTED_QTY, POSITION_FIRST_AT, POSITION_LAST_AT = range(5)
 
-    Returns None when no stored price lies within `max_gap` of the moment, so a
-    trade is left without a USD value rather than converted at an unrelated rate.
+# `side` of a transfer row in the replay.
+SIDE_DEPOSIT, SIDE_WITHDRAWAL = 'DEPOSIT', 'WITHDRAWAL'
+TRANSFER_SIDES = (SIDE_DEPOSIT, SIDE_WITHDRAWAL)
+
+
+def transfer_replay_row(transfer, symbol: Optional[str]) -> Dict[str, Any]:
+    """A stored transfer (`valuation.load_transfer_events` row) as replay input.
+
+    `quantity` is what moved in or out of the account (`transfer_quantity`: a
+    withdrawal's fee is on top of its amount); `usd_value` is the stored USD
+    value of a deposit's amount, its cost when known.
     """
+    deposit = transfer.direction == TRANSFER_DEPOSIT
+    return {
+        'key': ('transfer', transfer.id),
+        'side': SIDE_DEPOSIT if deposit else SIDE_WITHDRAWAL,
+        'asset': symbol,
+        'quantity': transfer_quantity(transfer.direction, transfer.amount, transfer.fee),
+        'usd_value': transfer.usd_value if deposit else None,
+        'executed_at': transfer.occurred_at,
+    }
+
+
+def _replay_order(row: Dict[str, Any]):
+    """Replay position of a row: time, then deposits, trades, withdrawals
+    (`valuation.event_order`), then id."""
+    key = row['key']
+    if row['side'] in TRANSFER_SIDES:
+        direction = TRANSFER_DEPOSIT if row['side'] == SIDE_DEPOSIT else TRANSFER_WITHDRAWAL
+        return event_order(row['executed_at'], transfer_rank(direction), key[1])
+    return event_order(row['executed_at'], EVENT_RANK_TRADE, key)
+
+
+def history_usd_rate(db: Session, max_gap: timedelta = PRICE_MAX_GAP) -> Callable[[str, datetime], Optional[Decimal]]:
+    """USD price of an asset (by symbol) at a past moment.
+
+    The rule is `services/analytics/historic_prices.py`, the same one the
+    analytics read through `QuoteConverter`: a stored tick within `max_gap` of
+    the moment, else that day's stored close, else the current price when the
+    moment itself is within `max_gap` of now, else None, so a trade is left
+    without a USD value rather than converted at an unrelated rate.
+
+    The returned function has a `preload` attribute that answers many lookups
+    up front in a fixed number of statements.
+    """
+    prices = HistoricPrices(db, max_gap)
     asset_ids: Dict[str, Optional[int]] = {}
-    cache: Dict[Tuple[str, datetime], Optional[Decimal]] = {}
 
-    def as_utc(when: datetime) -> datetime:
-        return when if when.tzinfo else when.replace(tzinfo=timezone.utc)
-
-    def pick(moment: datetime, before, after) -> Optional[Decimal]:
-        candidates = [r for r in (before, after) if r is not None]
-        if not candidates:
-            return None
-        nearest = min(candidates, key=lambda r: abs(r[1] - moment))
-        return Decimal(nearest[0]) if nearest[0] and nearest[0] > 0 else None
-
-    def lookup(symbol: str, when: datetime) -> Optional[Decimal]:
-        if symbol in USD_QUOTE_ASSETS:
-            return Decimal('1')
-        if symbol not in asset_ids:
-            asset = db.query(Asset.id).filter(Asset.symbol == symbol).first()
-            asset_ids[symbol] = asset[0] if asset else None
-        asset_id = asset_ids[symbol]
-        if asset_id is None or when is None:
-            return None
-        moment = as_utc(when)
-        bucket = (symbol, moment.replace(minute=0, second=0, microsecond=0))
-        if bucket in cache:
-            return cache[bucket]
-        before = (
-            db.query(PriceHistory.price_usd, PriceHistory.timestamp)
-            .filter(PriceHistory.asset_id == asset_id, PriceHistory.timestamp <= moment,
-                    PriceHistory.timestamp >= moment - max_gap)
-            .order_by(PriceHistory.timestamp.desc()).first()
-        )
-        after = None
-        if before is None or (moment - before[1]) > timedelta(hours=1):
-            after = (
-                db.query(PriceHistory.price_usd, PriceHistory.timestamp)
-                .filter(PriceHistory.asset_id == asset_id, PriceHistory.timestamp > moment,
-                        PriceHistory.timestamp <= moment + max_gap)
-                .order_by(PriceHistory.timestamp.asc()).first()
-            )
-        price = pick(moment, before, after)
-        cache[bucket] = price
-        return price
-
-    def preload(requests: Iterable[Tuple[str, datetime]]) -> None:
-        """Answer many lookups up front, in a few queries instead of two per
-        symbol-hour. `requests` are (symbol, when) in the order `lookup` will
-        be called: an hour bucket is priced at the first moment asked for in
-        it, as it is when the lookups are made one at a time.
-        """
-        wanted: Dict[str, Dict[datetime, datetime]] = {}
-        for symbol, when in requests:
-            if symbol is None or when is None or symbol in USD_QUOTE_ASSETS:
-                continue
-            moment = as_utc(when)
-            hour = moment.replace(minute=0, second=0, microsecond=0)
-            if (symbol, hour) not in cache:
-                wanted.setdefault(symbol, {}).setdefault(hour, moment)
-        if not wanted:
-            return
-
-        unknown = [symbol for symbol in wanted if symbol not in asset_ids]
+    def resolve(symbols: Iterable[str]) -> None:
+        unknown = sorted({symbol for symbol in symbols if symbol and symbol not in asset_ids})
         if unknown:
             found = dict(db.query(Asset.symbol, Asset.id).filter(Asset.symbol.in_(unknown)).all())
             for symbol in unknown:
                 asset_ids[symbol] = found.get(symbol)
 
-        for symbol, buckets in wanted.items():
-            asset_id = asset_ids[symbol]
-            if asset_id is None:
-                continue
-            pending = list(buckets.items())
-            for chunk in _chunks(pending, _RATE_LOOKUP_CHUNK):
-                rows = db.execute(_RATE_LOOKUP_SQL, {
-                    "moments": [moment for _hour, moment in chunk],
-                    "asset_id": asset_id,
-                    "gap": max_gap,
-                }).all()
-                for i, before_price, before_ts, after_price, after_ts in rows:
-                    hour, moment = chunk[i - 1]
-                    before = (before_price, before_ts) if before_ts is not None else None
-                    after = (after_price, after_ts) if after_ts is not None else None
-                    cache[(symbol, hour)] = pick(moment, before, after)
+    def lookup(symbol: str, when: datetime) -> Optional[Decimal]:
+        if symbol in USD_QUOTE_ASSETS:
+            return Decimal('1')
+        if symbol is None or when is None:
+            return None
+        if symbol not in asset_ids:
+            resolve([symbol])
+        asset_id = asset_ids[symbol]
+        if asset_id is None:
+            return None
+        return prices.price_at(asset_id, when)[0]
+
+    def preload(requests: Iterable[Tuple[str, datetime]]) -> None:
+        """Answer many lookups up front. `requests` are (symbol, when)."""
+        wanted = [
+            (symbol, when) for symbol, when in requests
+            if symbol is not None and when is not None and symbol not in USD_QUOTE_ASSETS
+        ]
+        resolve(symbol for symbol, _when in wanted)
+        prices.preload((asset_ids[symbol], when) for symbol, when in wanted)
 
     lookup.preload = preload
     return lookup
 
 
-def recompute_realized_pnl(db: Session, user_id: int, symbols: Optional[set] = None,
-                           usd_rate: Optional[Callable[[str, datetime], Optional[Decimal]]] = None) -> None:
-    """Set Trade.realized_pnl_usd on the user's trades by replaying all of them.
+def load_replay_rows(db: Session, user_id: int) -> Tuple[list, List[Dict[str, Any]]]:
+    """(trade rows, replay_realized_pnl input), both in replay order.
 
-    Moving-average cost, per base asset across every pair the user traded (see
-    replay_realized_pnl), the same rule orders.py applies to a live fill through
-    realize_sell. The whole history is replayed whatever `symbols` says, because
-    a trade on one pair changes the position that a sale on another pair is
-    measured against. A sale (or the part of one) that exceeds the tracked
-    position has no known cost: it is left out, and realized_pnl_usd is NULL
-    when nothing is covered or the trade has no USD value.
-
-    Does not touch the Holding table.
+    The replay input is the trades plus the user's completed transfers, merged
+    into one time-ordered stream; without transfers it is the trades alone.
     """
     trades = (
         db.query(
@@ -328,9 +374,13 @@ def recompute_realized_pnl(db: Session, user_id: int, symbols: Optional[set] = N
         .order_by(Trade.executed_at.asc(), Trade.id.asc())
         .all()
     )
-    if not trades:
-        return
-    asset_ids = {t.base_asset_id for t in trades} | {t.quote_asset_id for t in trades}
+    transfers = load_transfer_events(db, user_id)
+    if not trades and not transfers:
+        return [], []
+    asset_ids = (
+        {t.base_asset_id for t in trades} | {t.quote_asset_id for t in trades}
+        | {x.asset_id for x in transfers}
+    )
     symbol_by_id = dict(db.query(Asset.id, Asset.symbol).filter(Asset.id.in_(asset_ids)).all())
 
     rows = [
@@ -347,11 +397,43 @@ def recompute_realized_pnl(db: Session, user_id: int, symbols: Optional[set] = N
         }
         for t in trades
     ]
+    if transfers:
+        rows.extend(transfer_replay_row(x, symbol_by_id.get(x.asset_id)) for x in transfers)
+        rows.sort(key=_replay_order)
+    return trades, rows
+
+
+def recompute_realized_pnl(db: Session, user_id: int, symbols: Optional[set] = None,
+                           usd_rate: Optional[Callable[[str, datetime], Optional[Decimal]]] = None,
+                           positions: Optional[Dict[str, List[Any]]] = None) -> None:
+    """Set Trade.realized_pnl_usd on the user's trades by replaying all of them,
+    together with the user's completed deposits and withdrawals.
+
+    Moving-average cost, per base asset across every pair the user traded (see
+    replay_realized_pnl), the same rule orders.py applies to a live fill through
+    realize_sell. The whole history is replayed whatever `symbols` says, because
+    a trade on one pair changes the position that a sale on another pair is
+    measured against. A sale (or the part of one) that exceeds the tracked
+    position has no known cost: it is left out, and realized_pnl_usd is NULL
+    when nothing is covered or the trade has no USD value.
+
+    Does not touch the Holding table. `positions`, when given, receives the
+    replay's end positions (see replay_realized_pnl); it is left empty when the
+    user has neither trades nor transfers.
+    """
+    trades, rows = load_replay_rows(db, user_id)
+    if not rows:
+        return
     if usd_rate is None:
         usd_rate = history_usd_rate(db)
-        # The replay asks for the quote asset's rate once per non-USD trade.
-        usd_rate.preload((row['quote'], row['executed_at']) for row in rows)
-    results = replay_realized_pnl(rows, usd_rate)
+        # The replay asks for the quote asset's rate once per non-USD trade,
+        # and for the asset's rate once per deposit stored without a USD value.
+        usd_rate.preload(
+            (row['asset'], row['executed_at']) if row['side'] in TRANSFER_SIDES else (row['quote'], row['executed_at'])
+            for row in rows
+            if row['side'] not in TRANSFER_SIDES or (row['side'] == SIDE_DEPOSIT and row['usd_value'] is None)
+        )
+    results = replay_realized_pnl(rows, usd_rate, positions)
 
     # Write only the rows whose stored value actually changes, in bulk.
     ids: List[int] = []
@@ -507,7 +589,21 @@ class TradeHistoryImporter:
                 {"failed_symbols": failed_symbols, "skipped_symbols": skipped_symbols},
             )
 
+        # Trades on pairs that are not quoted in dollars, and fees charged in
+        # another coin, are valued at that coin's price on the day. Those daily
+        # closes are fetched (public candles, best effort) BEFORE the trades are
+        # stored, so the realized P&L recorded below is computed with them.
+        price_report = await daily_closes.ensure_user_closes_async(
+            user_id, daily_closes.trade_row_needs(all_trades), client
+        )
+
         import_results = await run_in_threadpool(self._import_trades_to_db, all_trades, user_id, db)
+        if price_report.get("stored_days") and not (
+            import_results["imported_new"] or import_results["updated_existing"]
+        ):
+            # Nothing new to import, but prices that were missing have arrived:
+            # the trades already stored are valued again with them.
+            await run_in_threadpool(daily_closes.reprice_user, user_id)
 
         logger.info(f"✅ Trade import completed for user {user_id}")
 
@@ -524,6 +620,8 @@ class TradeHistoryImporter:
             "failed_symbols": failed_symbols,
             "skipped_symbols": skipped_symbols,
             "total_trades_found": len(all_trades),
+            # What could not be priced is listed under `unavailable`.
+            "historic_prices": price_report,
             "time_range": {
                 "start": start_time.isoformat() + "Z",
                 "end": end_time.isoformat() + "Z",
@@ -715,10 +813,15 @@ async def import_trade_history(
     """
     username = current_user.username
     user_id = current_user.id
+    started_at = utcnow_naive()
     try:
-        result = await trade_importer.import_trade_history(
-            current_user, db, symbol, limit, days_back
-        )
+        # Same lock the auto-sync scheduler takes, so the two never overlap.
+        async with user_sync_guard(user_id):
+            result = await trade_importer.import_trade_history(
+                current_user, db, symbol, limit, days_back
+            )
+    except UserSyncBusyError:
+        raise  # nothing ran, so there is no failed import to record
     except Exception as e:
         message = e.message if isinstance(e, APIError) else type(e).__name__
 
@@ -726,16 +829,61 @@ async def import_trade_history(
             db.rollback()
             log_audit_event(db, user_id, "trade_import", f"Trade import failed for '{username}'",
                             entity_type="user", entity_id=user_id, success=False, error_message=message)
+            record_import_run(db, user_id, KIND_TRADES, "binance_api", "failed", started_at, error=message)
 
         await run_in_threadpool(record_failure)
         raise
 
-    await run_in_threadpool(
-        log_audit_event, db, user_id, "trade_import",
-        f"Trade import for '{username}': {result.get('message', '')}",
-        entity_type="user", entity_id=user_id, success=True,
-    )
+    def record_success():
+        log_audit_event(
+            db, user_id, "trade_import",
+            f"Trade import for '{username}': {result.get('message', '')}",
+            entity_type="user", entity_id=user_id, success=True,
+        )
+        counts = result.get("import_results") or {}
+        record_import_run(
+            db, user_id, KIND_TRADES, "binance_api", result.get("status", "success"), started_at,
+            imported=counts.get("imported_new", 0), updated=counts.get("updated_existing", 0),
+            skipped=counts.get("skipped_duplicates", 0),
+        )
+
+    await run_in_threadpool(record_success)
     return result
+
+# One refresh makes up to HISTORIC_PRICE_MAX_CALLS public requests to Binance.
+HISTORIC_PRICE_REFRESHES_PER_MINUTE = int(os.getenv('HISTORIC_PRICE_REFRESHES_PER_MINUTE', '4'))
+
+
+@router.post(
+    "/trades/historic-prices/refresh",
+    response_model=Dict[str, Any],
+    dependencies=[Depends(rate_limited("heavy"))],
+)
+async def refresh_historic_prices(
+    current_user: User = Depends(require_not_guest),
+    db: Session = Depends(get_db),
+):
+    """Fetch the daily closing prices the caller's history still lacks, and
+    value the history again with whatever is stored now.
+
+    Trades on pairs that are not quoted in dollars, fees charged in another
+    coin and deposits recorded without a USD value are valued at the coin's
+    price on the day. Those prices are fetched whenever trades or transfers
+    arrive; this route is the retry for when that could not be done (Binance
+    unreachable at the time) and asks again even for days that were found empty
+    recently. `historic_prices.unavailable` lists what still cannot be priced
+    and why; such trades keep an unknown USD value, never a guessed one.
+    """
+    user_id = current_user.id
+    release_db(db)  # no pooled connection is held while Binance is called
+    await run_in_threadpool(
+        enforce_rate_limit, "historic_price_refresh", user_id, HISTORIC_PRICE_REFRESHES_PER_MINUTE, 60
+    )
+    report = await run_sync(daily_closes.ensure_user_closes, user_id, (), None, True)
+    # Always: closes another account's refresh stored count for this one too.
+    await run_in_threadpool(daily_closes.reprice_user, user_id)
+    return {"success": True, "historic_prices": report, "recomputed": True}
+
 
 def _commission_prices(db: Session, trades) -> Dict[str, Decimal]:
     """USD price for each asset fees were charged in, in one query.
@@ -752,6 +900,61 @@ def _commission_prices(db: Session, trades) -> Dict[str, Decimal]:
         .all()
     )
     return {symbol: price for symbol, price in rows}
+
+
+_WEEKDAYS = ("Monday", "Tuesday", "Wednesday", "Thursday", "Friday", "Saturday", "Sunday")
+
+
+def trading_frequency(trades, period_days: int) -> Dict[str, Any]:
+    """How often and when the user trades, over the analysed set of trades.
+
+    Every figure counts trades (fills as stored), in UTC:
+
+    - `trades_per_day` / `trades_per_week`: trades divided by the length of the
+      requested period (`period_days`), so quiet days pull the rate down;
+    - `active_days`: distinct UTC dates with at least one trade, and
+      `trades_per_active_day`: trades divided by that;
+    - `by_weekday` and `by_hour_utc`: trades per weekday and per hour of day,
+      with `busiest_weekday` / `busiest_hour_utc` the largest of each (the
+      earliest one on a tie);
+    - `average_gap_hours` / `longest_gap_hours`: time between consecutive
+      trades, null with fewer than two trades.
+
+    Rates and durations are plain floats (they are not money).
+    """
+    moments = sorted(t.executed_at for t in trades if t.executed_at is not None)
+    total = len(moments)
+    by_weekday = {name: 0 for name in _WEEKDAYS}
+    by_hour = {str(hour): 0 for hour in range(24)}
+    for moment in moments:
+        by_weekday[_WEEKDAYS[moment.weekday()]] += 1
+        by_hour[str(moment.hour)] += 1
+    active_days = len({moment.date() for moment in moments})
+    gaps = [(later - earlier).total_seconds() / 3600.0 for earlier, later in zip(moments, moments[1:])]
+
+    busiest_weekday = max(_WEEKDAYS, key=lambda name: by_weekday[name]) if total else None
+    busiest_hour = max(range(24), key=lambda hour: by_hour[str(hour)]) if total else None
+    period_days = max(int(period_days), 1)
+    return {
+        "timezone": "UTC",
+        "period_days": period_days,
+        "active_days": active_days,
+        "trades_per_day": round(total / period_days, 4),
+        "trades_per_week": round(total * 7 / period_days, 4),
+        "trades_per_active_day": round(total / active_days, 4) if active_days else None,
+        "busiest_weekday": (
+            {"weekday": busiest_weekday, "trades": by_weekday[busiest_weekday]} if total else None
+        ),
+        "busiest_hour_utc": (
+            {"hour": busiest_hour, "trades": by_hour[str(busiest_hour)]} if total else None
+        ),
+        "by_weekday": by_weekday,
+        "by_hour_utc": by_hour,
+        "first_trade_at": moments[0].isoformat() if total else None,
+        "last_trade_at": moments[-1].isoformat() if total else None,
+        "average_gap_hours": round(sum(gaps) / len(gaps), 4) if gaps else None,
+        "longest_gap_hours": round(max(gaps), 4) if gaps else None,
+    }
 
 
 @router.get("/trades/analysis", response_model=Dict[str, Any])
@@ -813,7 +1016,7 @@ def get_trade_analysis(
             "average_trade_size": volume.average_usd,
             "largest_trade": max(volumes) if volumes else Decimal('0'),
             "smallest_trade": min(volumes) if volumes else None,
-            "trading_frequency": {},
+            "trading_frequency": trading_frequency(trades, days),
             "symbol_breakdown": {},
             "daily_volume": {}
         }
@@ -928,7 +1131,9 @@ def get_import_status(
                 "recent_imports": recent_trades,
                 "symbols_with_trades": len(symbols_with_trades),
                 "symbols": [s[0] for s in symbols_with_trades],
-                "last_import": None  # Would need additional tracking
+                # The most recent trade import (Binance or CSV) and how it
+                # ended; null until the first one.
+                "last_import": last_import_run(db, current_user.id, KIND_TRADES)
             }
         }
         

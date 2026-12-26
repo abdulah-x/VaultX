@@ -22,6 +22,8 @@ from database.models import User, Holding, Asset
 from services.binance.client import get_user_connection, raw_redis, release_db, run_sync, utcnow_naive
 from services.binance.account import get_balances
 from services.analytics.valuation import load_positions, summarize_positions, unpriced_fields
+from services.ledger.transfers import import_binance_transfers
+from services.scheduler.locks import UserSyncBusyError, user_sync_guard
 
 router = APIRouter()
 logger = logging.getLogger(__name__)
@@ -182,6 +184,16 @@ def apply_balance_to_holding(holding, total_qty: Decimal, free_qty: Decimal,
         holding.unrealized_pnl_percentage = percentage
 
 
+def set_sync_status(db: Session, user_id: int, **fields) -> None:
+    """Write the user's sync status columns by id, without committing.
+
+    An UPDATE by primary key rather than attribute writes on the request's
+    `current_user`: that object may be detached, or belong to another session,
+    by the time a sync finishes, and only these columns are meant to change.
+    """
+    db.query(User).filter(User.id == user_id).update(fields, synchronize_session=False)
+
+
 def acquire_sync_lock(user_id: int) -> Optional[str]:
     """Take the per-user sync lock; returns the owner token, or None if held.
     Blocking (Redis): call via run_sync."""
@@ -260,10 +272,10 @@ class AdvancedPortfolioSync:
             def write_results():
                 results = self._update_portfolio_database(user_id, processed_assets, db)
                 finished_at = utcnow_naive()
-                db.add(user)  # re-attach: released above
-                user.last_sync_at = finished_at
-                user.last_sync_status = "success"
-                user.sync_error_message = None
+                set_sync_status(
+                    db, user_id, last_sync_at=finished_at, last_sync_status="success",
+                    sync_error_message=None,
+                )
                 db.commit()
                 return results, finished_at
 
@@ -276,10 +288,20 @@ class AdvancedPortfolioSync:
 
             logger.info(f"✅ Portfolio sync completed for user {user_id} in {sync_duration:.2f}s")
 
+            # Deposits and withdrawals since the last import, stored for the
+            # record (services/ledger/transfers.py). Best effort and after the
+            # holdings are committed: whatever happens here, the sync succeeded.
+            try:
+                transfers = await import_binance_transfers(db, user_id, connection)
+            except Exception as e:
+                logger.warning("Transfer import after sync failed for user %s: %s", user_id, type(e).__name__)
+                transfers = {"status": "failed", "unavailable": ["transfers"]}
+
             return {
                 "success": True,
                 "message": "Portfolio sync completed successfully",
                 "sync_results": sync_results,
+                "transfers": transfers,
                 "duration_seconds": sync_duration,
                 "synced_at": sync_end_time.isoformat() + "Z",
                 "total_assets": len(processed_assets),
@@ -306,9 +328,10 @@ class AdvancedPortfolioSync:
             def record_failure():
                 db.rollback()
                 try:
-                    db.add(user)
-                    user.last_sync_status = "failed"
-                    user.sync_error_message = error.message[:500]
+                    set_sync_status(
+                        db, user_id, last_sync_status="failed",
+                        sync_error_message=error.message[:500],
+                    )
                     db.commit()
                 except Exception:
                     db.rollback()
@@ -457,7 +480,11 @@ async def sync_portfolio(
     username = current_user.username
     user_id = current_user.id
     try:
-        result = await portfolio_sync_service.sync_user_portfolio(current_user, db)
+        # Same lock the auto-sync scheduler takes, so the two never overlap.
+        async with user_sync_guard(user_id):
+            result = await portfolio_sync_service.sync_user_portfolio(current_user, db)
+    except UserSyncBusyError:
+        raise  # nothing ran, so there is no failed sync to record
     except APIError as e:
         await run_in_threadpool(
             log_audit_event, db, user_id, "portfolio_sync", f"Portfolio sync failed for '{username}'",

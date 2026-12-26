@@ -56,6 +56,7 @@ EXCHANGE_INFO_TTL_SECONDS = 3600
 
 # Binance error codes meaning "this key/secret/IP is not accepted".
 _CREDENTIAL_ERROR_CODES = {-2008, -2014, -2015, -1022, -1099}
+CREDENTIAL_ERROR_CODES = frozenset(_CREDENTIAL_ERROR_CODES)
 
 
 # python-binance calls block for as long as Binance takes to answer (10 s
@@ -460,6 +461,20 @@ class BinanceClientManager:
 _client_cache: Dict[Tuple[Any, str], Tuple[float, BinanceConnection]] = {}
 _connect_locks: Dict[Tuple[Any, str], asyncio.Lock] = {}
 
+# Optional per-process hook applied to every connection `get_user_connection`
+# opens, before it is cached: (user_id, connection) -> connection. The API
+# leaves it unset. The auto-sync scheduler (services/scheduler) installs one
+# that swaps the client for a proxy charging each call against a global
+# request-weight budget, so the sync and import code it calls is throttled
+# without knowing about it.
+_connection_wrapper: Optional[Callable[[Any, "BinanceConnection"], "BinanceConnection"]] = None
+
+
+def set_connection_wrapper(wrapper: Optional[Callable[[Any, "BinanceConnection"], "BinanceConnection"]]) -> None:
+    """Install (or, with None, remove) this process's connection hook."""
+    global _connection_wrapper
+    _connection_wrapper = wrapper
+
 
 def invalidate_user_clients(user_id) -> None:
     """Drop this process's cached connections for a user."""
@@ -511,6 +526,8 @@ async def get_user_connection(user, *, for_trading: bool = False, force_refresh:
         except APIError:
             _client_cache.pop(key, None)
             raise
+        if _connection_wrapper is not None:
+            connection = _connection_wrapper(user_id, connection)
         cache_connection(user_id, manager, connection)
         return connection
 
@@ -573,6 +590,11 @@ def _public_client_blocking(testnet: bool):
                 raise BinanceUnavailableError("Could not reach Binance. Try again shortly.")
             _public_clients[testnet] = client
     return client
+
+
+def public_client_blocking(testnet: Optional[bool] = None):
+    """`get_public_client` for code that is already on a worker thread."""
+    return _public_client_blocking(public_testnet() if testnet is None else bool(testnet))
 
 
 async def get_public_client(testnet: Optional[bool] = None):

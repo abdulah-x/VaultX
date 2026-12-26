@@ -32,8 +32,9 @@ from core.crypto import (
     mask_key,
 )
 from core.dependencies import get_current_active_user, get_db, require_not_guest
-from core.errors import APIError, ValidationError
+from core.errors import APIError, AuthenticationError, ValidationError
 from database.models import User
+from services.scheduler import state as auto_sync_state
 from services.binance.client import (
     BinanceClientManager,
     BinanceCredentialsRejectedError,
@@ -53,6 +54,25 @@ logger = logging.getLogger(__name__)
 def withdrawal_check_source(testnet: bool) -> str:
     """How the no-withdrawal rule is verified for a key of this environment."""
     return "account_flag_testnet" if testnet else "api_key_permissions"
+
+
+def _user_for_update(db: Session, user_id: int) -> User:
+    """The caller's row, read again and locked, for a change to it.
+
+    Routes do not write through the object the auth dependency resolved: by the
+    time a route writes, that object may be detached from any session (it is
+    after `release_db`), in which case a change to it would simply not be
+    saved, and whatever it holds was read at the start of the request. Reading
+    the row again works either way and only the columns set here are written.
+    """
+    user = (
+        db.query(User).filter(User.id == user_id)
+        .populate_existing().with_for_update().first()
+    )
+    if user is None:
+        db.rollback()
+        raise AuthenticationError("User not found")
+    return user
 
 
 class BinanceConnectRequest(BaseModel):
@@ -119,18 +139,32 @@ async def connect_binance(
 
     permissions = connection.permissions
 
-    def store_credentials():
+    def store_credentials() -> bool:
         try:
             encrypted_key = encrypt_secret(manager.api_key)
             encrypted_secret = encrypt_secret(manager.secret_key)
         except EncryptionKeyMissingError:
             db.rollback()
             raise CredentialStoreUnavailableError()
-        db.add(current_user)  # re-attach: released above
-        current_user.encrypted_api_key = encrypted_key
-        current_user.encrypted_api_secret = encrypted_secret
-        current_user.binance_testnet = payload.testnet
+        # What the scheduler recorded about the previous key (failures, backoff,
+        # how far its trades were imported) says nothing about this one.
+        switched_off_for_old_key = (
+            auto_sync_state.read_state(user_id).disabled_reason == auto_sync_state.DISABLED_AUTH_FAILURES
+        )
+        user = _user_for_update(db, user_id)
+        user.encrypted_api_key = encrypted_key
+        user.encrypted_api_secret = encrypted_secret
+        user.binance_testnet = payload.testnet
+        # Automatic sync is opt-in: connecting an account does not switch it
+        # on (PUT /api/sync/auto does). The one exception is a user who had
+        # opted in and was switched off because the old key kept being
+        # refused: it comes back with a key that works.
+        if switched_off_for_old_key and user.auto_sync_enabled is not True:
+            user.auto_sync_enabled = True
+        auto_sync_enabled = user.auto_sync_enabled is True
         db.commit()
+        auto_sync_state.clear_state(user_id)
+        return auto_sync_enabled
 
     def record_connected():
         bump_user_version(user_id)
@@ -141,7 +175,7 @@ async def connect_binance(
             entity_type="user", entity_id=user_id,
         )
 
-    await run_in_threadpool(store_credentials)
+    auto_sync_enabled = await run_in_threadpool(store_credentials)
     # The client cache belongs to the event loop thread; it is not touched from workers.
     invalidate_user_clients(user_id)
     cache_connection(user_id, manager, connection)
@@ -156,6 +190,7 @@ async def connect_binance(
         "can_trade": permissions["can_trade"],
         "can_withdraw": False,
         "withdrawal_check": permissions["source"],
+        "auto_sync_enabled": auto_sync_enabled,
     }
 
 
@@ -167,10 +202,18 @@ async def get_binance_connection(
 
     Never returns the key or secret themselves — only enough to let the user
     recognise which key is stored.
+
+    `testnet` says which environment the stored key belongs to, so it is null
+    while nothing is connected (as in `/binance/status`), not the column's
+    default.
     """
+    if (
+        getattr(current_user, "is_guest", False)
+        or not current_user.encrypted_api_key
+        or not current_user.encrypted_api_secret
+    ):
+        return {"success": True, "connected": False, "testnet": None}
     testnet = bool(current_user.binance_testnet)
-    if getattr(current_user, "is_guest", False) or not current_user.encrypted_api_key:
-        return {"success": True, "connected": False, "testnet": testnet}
 
     try:
         api_key = decrypt_secret(current_user.encrypted_api_key)
@@ -182,7 +225,7 @@ async def get_binance_connection(
         return {
             "success": True,
             "connected": False,
-            "testnet": testnet,
+            "testnet": None,
             "note": "Stored credentials could not be read; please reconnect.",
         }
 
@@ -204,16 +247,22 @@ async def disconnect_binance(
 ):
     """Remove the caller's stored Binance credentials.
 
-    Clears the stored keys only — imported trades and holdings are the user's
-    own historical records and are left intact.
+    Clears the stored keys and switches automatic sync off — imported trades
+    and holdings are the user's own historical records and are left intact.
     """
-    was_connected = bool(current_user.encrypted_api_key)
     user_id = current_user.id
 
-    def clear_credentials():
-        current_user.encrypted_api_key = None
-        current_user.encrypted_api_secret = None
+    def clear_credentials() -> bool:
+        user = _user_for_update(db, user_id)
+        was_connected = bool(user.encrypted_api_key)
+        user.encrypted_api_key = None
+        user.encrypted_api_secret = None
+        # Opting in was for this account: one connected later is not synced
+        # in the background until the user asks for it again.
+        user.auto_sync_enabled = False
         db.commit()
+        auto_sync_state.clear_state(user_id)
+        return was_connected
 
     def record_disconnected():
         bump_user_version(user_id)
@@ -222,7 +271,7 @@ async def disconnect_binance(
             entity_type="user", entity_id=user_id,
         )
 
-    await run_in_threadpool(clear_credentials)
+    was_connected = await run_in_threadpool(clear_credentials)
     # The client cache belongs to the event loop thread; it is not touched from workers.
     invalidate_user_clients(user_id)
     await run_in_threadpool(record_disconnected)

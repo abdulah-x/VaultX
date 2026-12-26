@@ -46,17 +46,15 @@ async def _account_call(func, client):
         raise BinanceUnavailableError("Could not reach Binance. Try again shortly.")
 
 
-@router.get("/binance/status", response_model=Dict[str, Any])
-async def get_binance_status(
-    current_user: User = Depends(get_current_active_user),
-    db: Session = Depends(get_db),
-):
+async def binance_status(current_user: User, db: Session) -> Dict[str, Any]:
     """
     The caller's own Binance connection state and the global switches.
 
     `connected` is true only when the caller's stored key has been validated
     against Binance (now, or within the client cache window). Guests have no
     Binance account and are reported as not connected without any Binance call.
+
+    Served at both `/binance/test` and `/binance/status`.
     """
     release_db(db)  # no pooled connection is held while Binance is called
     flags = await run_sync(read_control_flags)
@@ -89,6 +87,27 @@ async def get_binance_status(
         "status": status,
         "message": "Binance status retrieved successfully"
     }
+
+
+@router.get("/binance/test", response_model=Dict[str, Any])
+async def test_binance_api(
+    current_user: User = Depends(get_current_active_user),
+    db: Session = Depends(get_db),
+):
+    """The caller's Binance connection state and the global switches (see
+    `binance_status`). This is the path the frontend calls."""
+    return await binance_status(current_user, db)
+
+
+@router.get("/binance/status", response_model=Dict[str, Any], deprecated=True)
+async def get_binance_status(
+    current_user: User = Depends(get_current_active_user),
+    db: Session = Depends(get_db),
+):
+    """Same response as `GET /binance/test`, kept for existing clients. Use
+    `/binance/test`."""
+    return await binance_status(current_user, db)
+
 
 @router.post("/binance/test-connection", response_model=Dict[str, Any])
 async def test_binance_connection(
@@ -257,14 +276,3 @@ async def get_symbol_price(
         "testnet": public_testnet(),
         "message": f"Price for {symbol} retrieved successfully"
     }
-
-@router.get("/binance/test", response_model=Dict[str, Any])
-async def test_binance_api(
-    current_user: User = Depends(get_current_active_user),
-    db: Session = Depends(get_db),
-):
-    """
-    Test Binance API connection - frontend compatibility endpoint
-    Alias for /binance/status
-    """
-    return await get_binance_status(current_user, db)
