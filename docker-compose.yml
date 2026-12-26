@@ -128,139 +128,46 @@ services:
       retries: 5
       start_period: 10s
 
-  # 2a. Price producer (Binance WebSocket -> Redis Streams)
+  # 2. Background worker: the three always-on jobs in one process
+  #    (backend/app/worker.py).
   #
-  # Its own service, and deliberately never scaled past one replica. This used to
-  # run as a background task inside the API process, which was safe only while
-  # the API was a single uvicorn worker: with workers > 1 each worker would open
-  # its own Binance subscription and XADD every tick again, so the writer would
-  # persist one duplicate row per worker.
-  price-ingest:
+  #      price ingest    Binance WebSocket -> Redis Streams
+  #      stream writer   Redis Streams -> TimescaleDB
+  #      auto-sync       scheduled Binance sync and, when
+  #                      BACKUP_SCHEDULE_ENABLED=true, scheduled backups
+  #
+  # Deliberately never scaled past one replica, and never run inside the API:
+  # the API has several uvicorn workers, and a second price producer would
+  # XADD every tick again, so the writer would persist one duplicate row per
+  # copy. If one job dies the process exits and the restart policy brings all
+  # three back. Each job can still be run alone (`python -m
+  # data_pipeline.live_stream`, `... data_pipeline.stream_writer`,
+  # `... services.scheduler.auto_sync`) should they ever need separate containers.
+  worker:
     build:
       context: ./backend
-    container_name: VaultX-PriceIngest
-    entrypoint: ["python", "-m", "data_pipeline.live_stream"]
+    container_name: VaultX-Worker
+    # cwd stays /app (matching the backend service) so the mounted backend/.env
+    # (at /app/.env) resolves via pydantic-settings' relative env_file path;
+    # PYTHONPATH adds /app/app so `worker`/`core`/`database` resolve as bare
+    # imports the same way main.py's sys.path.append does for the API.
+    # `entrypoint:` not `command:` — the image defines an ENTRYPOINT
+    # (backend/entrypoint.sh, which migrates then starts uvicorn), and a
+    # `command:` would be appended to it as arguments rather than replacing it,
+    # so this service would silently start a second copy of the API instead.
+    entrypoint: ["python", "-m", "worker"]
+    # A sync run in flight stops at its next Binance call; give it time to get there.
+    stop_grace_period: 25s
     environment:
       - DEBUG=${DEBUG:-false}
       - PYTHONPATH=/app/app
       - DATABASE_URL=postgresql://${POSTGRES_USER:-crypto_user}:${POSTGRES_PASSWORD:-crypto_password}@postgres:5432/${POSTGRES_DB:-crypto_portfolio}
       - REDIS_URL=redis://:${REDIS_PASSWORD:-changeme_dev_redis_password}@redis:6379/0
-      # A single loop that reads the held symbols now and then: it needs a
-      # couple of connections, not the API's pool. Kept separate from
+      # Three small loops share this pool: a batch writer, a reader of held
+      # symbols and a few users syncing at a time. Kept separate from
       # DB_POOL_SIZE so raising the API pool does not multiply into here.
-      - DB_POOL_SIZE=${PIPELINE_DB_POOL_SIZE:-2}
-      - DB_MAX_OVERFLOW=${PIPELINE_DB_MAX_OVERFLOW:-2}
-      - DB_POOL_TIMEOUT=${DB_POOL_TIMEOUT:-10}
-      - DB_POOL_RECYCLE=${DB_POOL_RECYCLE:-1800}
-      # BINANCE_* omitted on purpose — see the note on stream-writer below.
-    volumes:
-      - ./backend:/app
-    networks:
-      - vaultx_network
-    depends_on:
-      postgres:
-        condition: service_healthy
-      redis:
-        condition: service_healthy
-    restart: unless-stopped
-    # Neither of these two always-on stream services had a healthcheck or a
-    # resource ceiling — a hung-but-alive process wasn't detected/restarted
-    # the way postgres/redis/backend are, and nothing bounded memory if a
-    # stalled downstream write let messages buffer unboundedly.
-    healthcheck:
-      # The process refreshes this key (120s TTL) on every loop iteration, so a
-      # hung-but-alive process loses it and is reported unhealthy.
-      test: ["CMD", "python", "-c", "import os, redis; raise SystemExit(0 if redis.from_url(os.environ['REDIS_URL'], socket_timeout=3, socket_connect_timeout=3).exists('vaultx:heartbeat:price-ingest') else 1)"]
-      interval: 30s
-      timeout: 10s
-      retries: 3
-      start_period: 90s
-    deploy:
-      resources:
-        limits:
-          cpus: "0.5"
-          memory: 512M
-
-  # 2b. Stream writer (Redis Streams -> TimescaleDB price ingestion)
-  stream-writer:
-    build:
-      context: ./backend
-    container_name: VaultX-StreamWriter
-    # cwd stays /app (matching the backend service) so the mounted backend/.env
-    # (at /app/.env) resolves via pydantic-settings' relative env_file path;
-    # PYTHONPATH adds /app/app so `data_pipeline`/`core`/`database` resolve as
-    # bare imports the same way main.py's sys.path.append does for the API.
-    # `entrypoint:` not `command:` — the image defines an ENTRYPOINT
-    # (backend/entrypoint.sh, which migrates then starts uvicorn), and a
-    # `command:` would be appended to it as arguments rather than replacing it,
-    # so this service would silently start a second copy of the API instead of
-    # the writer.
-    entrypoint: ["python", "-m", "data_pipeline.stream_writer"]
-    environment:
-      - DEBUG=${DEBUG:-false}
-      - PYTHONPATH=/app/app
-      - DATABASE_URL=postgresql://${POSTGRES_USER:-crypto_user}:${POSTGRES_PASSWORD:-crypto_password}@postgres:5432/${POSTGRES_DB:-crypto_portfolio}
-      - REDIS_URL=redis://:${REDIS_PASSWORD:-changeme_dev_redis_password}@redis:6379/0
-      # One batch writer: small pool, same reasoning as price-ingest.
-      - DB_POOL_SIZE=${PIPELINE_DB_POOL_SIZE:-2}
-      - DB_MAX_OVERFLOW=${PIPELINE_DB_MAX_OVERFLOW:-2}
-      - DB_POOL_TIMEOUT=${DB_POOL_TIMEOUT:-10}
-      - DB_POOL_RECYCLE=${DB_POOL_RECYCLE:-1800}
-      # BINANCE_API_KEY/SECRET/TESTNET deliberately NOT listed here — docker-compose
-      # substitutes those from the ROOT .env, which doesn't carry them (only
-      # backend/.env does; same gotcha documented for GEMINI_API_KEY). Omitting
-      # them lets pydantic-settings read the real values straight from the
-      # mounted backend/.env instead of an empty override shadowing it.
-    volumes:
-      - ./backend:/app
-    networks:
-      - vaultx_network
-    depends_on:
-      postgres:
-        condition: service_healthy
-      redis:
-        condition: service_healthy
-    restart: unless-stopped
-    healthcheck:
-      # The process refreshes this key (120s TTL) on every loop iteration, so a
-      # hung-but-alive process loses it and is reported unhealthy.
-      test: ["CMD", "python", "-c", "import os, redis; raise SystemExit(0 if redis.from_url(os.environ['REDIS_URL'], socket_timeout=3, socket_connect_timeout=3).exists('vaultx:heartbeat:stream-writer') else 1)"]
-      interval: 30s
-      timeout: 10s
-      retries: 3
-      start_period: 90s
-    deploy:
-      resources:
-        limits:
-          cpus: "0.5"
-          memory: 512M
-
-  # Auto-sync scheduler: syncs connected Binance accounts on their interval and,
-  # when BACKUP_SCHEDULE_ENABLED=true, takes the scheduled backups.
-  auto-sync:
-    build:
-      context: ./backend
-    container_name: VaultX-AutoSync
-    # cwd stays /app (matching the backend service) so the mounted backend/.env
-    # (at /app/.env) resolves via pydantic-settings' relative env_file path;
-    # PYTHONPATH adds /app/app so `data_pipeline`/`core`/`database` resolve as
-    # bare imports the same way main.py's sys.path.append does for the API.
-    # `entrypoint:` not `command:` — the image defines an ENTRYPOINT
-    # (backend/entrypoint.sh, which migrates then starts uvicorn), and a
-    # `command:` would be appended to it as arguments rather than replacing it,
-    # so this service would silently start a second copy of the API instead of
-    # the scheduler.
-    entrypoint: ["python", "-m", "services.scheduler.auto_sync"]
-    # A run in flight stops at its next Binance call; give it time to get there.
-    stop_grace_period: 20s
-    environment:
-      - DEBUG=${DEBUG:-false}
-      - PYTHONPATH=/app/app
-      - DATABASE_URL=postgresql://${POSTGRES_USER:-crypto_user}:${POSTGRES_PASSWORD:-crypto_password}@postgres:5432/${POSTGRES_DB:-crypto_portfolio}
-      - REDIS_URL=redis://:${REDIS_PASSWORD:-changeme_dev_redis_password}@redis:6379/0
-      # A few users at a time: small pool, same reasoning as price-ingest.
-      - DB_POOL_SIZE=${PIPELINE_DB_POOL_SIZE:-2}
-      - DB_MAX_OVERFLOW=${PIPELINE_DB_MAX_OVERFLOW:-2}
+      - DB_POOL_SIZE=${PIPELINE_DB_POOL_SIZE:-4}
+      - DB_MAX_OVERFLOW=${PIPELINE_DB_MAX_OVERFLOW:-4}
       - DB_POOL_TIMEOUT=${DB_POOL_TIMEOUT:-10}
       - DB_POOL_RECYCLE=${DB_POOL_RECYCLE:-1800}
       # BINANCE_API_KEY/SECRET/TESTNET deliberately NOT listed here — docker-compose
@@ -280,9 +187,10 @@ services:
         condition: service_healthy
     restart: unless-stopped
     healthcheck:
-      # The process refreshes this key (120s TTL) on every loop iteration, so a
-      # hung-but-alive process loses it and is reported unhealthy.
-      test: ["CMD", "python", "-c", "import os, redis; raise SystemExit(0 if redis.from_url(os.environ['REDIS_URL'], socket_timeout=3, socket_connect_timeout=3).exists('vaultx:heartbeat:auto-sync') else 1)"]
+      # Each job refreshes its own key (120s TTL) while it makes progress, so a
+      # job that hangs without ending loses its key and the container is
+      # reported unhealthy.
+      test: ["CMD", "python", "-c", "import os, redis; raise SystemExit(0 if redis.from_url(os.environ['REDIS_URL'], socket_timeout=3, socket_connect_timeout=3).exists('vaultx:heartbeat:price-ingest', 'vaultx:heartbeat:stream-writer', 'vaultx:heartbeat:auto-sync') == 3 else 1)"]
       interval: 30s
       timeout: 10s
       retries: 3
@@ -290,8 +198,8 @@ services:
     deploy:
       resources:
         limits:
-          cpus: "0.5"
-          memory: 512M
+          cpus: "1.0"
+          memory: 768M
 
   # 3. Frontend (Starts Last, depends on Backend)
   frontend:

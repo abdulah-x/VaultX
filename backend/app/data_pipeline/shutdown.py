@@ -1,5 +1,5 @@
 """
-Clean shutdown for the two pipeline processes (price-ingest, stream-writer).
+Clean shutdown for the pipeline jobs (price ingest, stream writer) and worker.py.
 
 Both run as PID 1 of their container (`python -m data_pipeline...` is the
 compose entrypoint, no shell in between). PID 1 is special: the kernel only

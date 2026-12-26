@@ -2,8 +2,8 @@
 Auto-sync scheduler: keeps connected users' portfolios and trade history up to
 date without anyone pressing "sync".
 
-Runs as its own process (the `auto-sync` compose service), like the price
-pipeline, never inside the API:
+Runs in the `worker` compose service (worker.py) next to the price pipeline,
+or on its own with `python -m services.scheduler.auto_sync`, never inside the API:
 
     PYTHONPATH=/app/app python -m services.scheduler.auto_sync
 
@@ -605,11 +605,16 @@ class AutoSyncScheduler:
 
         self._backup_task = asyncio.create_task(asyncio.to_thread(run))
 
-    async def run_forever(self) -> bool:
+    async def run_forever(self, install_signals: bool = True) -> bool:
         """Tick until asked to stop. Returns True when runs had to be abandoned
-        mid-flight, in which case the caller must not wait for their threads."""
+        mid-flight, in which case the caller must not wait for their threads.
+
+        `install_signals=False` is for a host process that runs other jobs on
+        the same loop (worker.py): it owns SIGTERM/SIGINT and calls
+        `request_stop()` itself."""
         self.prepare()
-        self._install_signal_handlers(asyncio.get_running_loop())
+        if install_signals:
+            self._install_signal_handlers(asyncio.get_running_loop())
         heartbeat = asyncio.create_task(self._heartbeat_loop())
         logger.info(
             "Auto-sync scheduler started (%s): tick %.0fs, %d at a time, weight budget %d/min, "

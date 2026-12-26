@@ -55,8 +55,8 @@ MAX_OVERFLOW = _env_number("DB_MAX_OVERFLOW", max(0, min(20, _per_worker - POOL_
 POOL_TIMEOUT = _env_number("DB_POOL_TIMEOUT", 10.0, float)
 POOL_RECYCLE = _env_number("DB_POOL_RECYCLE", 1800)
 
-# The pool is per PROCESS: every uvicorn worker and each pipeline service
-# (price-ingest, stream-writer) holds its own, and together they must stay
+# The pool is per PROCESS: every uvicorn worker and the background worker
+# container (worker.py) holds its own, and together they must stay
 # under Postgres' max_connections (100 by default, 3 of them reserved for
 # superusers).
 #

@@ -53,7 +53,7 @@ async def lifespan(app: FastAPI):
     # Off by default. The API runs multiple uvicorn workers and this hook fires in
     # each worker process, so an in-API producer would open one Binance
     # subscription per worker and XADD every tick that many times. Ingestion lives
-    # in the dedicated `price-ingest` compose service; see its note there.
+    # in the `worker` compose service; see its note there.
     if (
         os.getenv("RUN_PRICE_INGESTION_IN_API", "false").lower() == "true"
         and REALTIME_PRICES_AVAILABLE
@@ -793,7 +793,7 @@ def _check_binance_health():
         return "unhealthy", "Binance configuration check failed"
 
 
-# The price pipeline is two separate processes (price-ingest, stream-writer).
+# The price pipeline is two jobs (price-ingest, stream-writer) in the worker container.
 # Each keeps a heartbeat key in Redis holding the time of its last progress
 # (written by core.redis_streams, 120 s expiry). Names and thresholds are
 # taken from that module when it imports; the literals are its defaults.

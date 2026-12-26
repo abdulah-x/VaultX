@@ -8,7 +8,8 @@ pushes each tick onto the `price_ticks` Redis Stream via
 is the writer's job (`stream_writer.py`) - and this decoupling is the actual
 backpressure boundary between ingestion rate and DB write rate.
 
-Runs as its own process (the `price-ingest` compose service), or as a
+Runs as one of the three jobs of the `worker` compose service (worker.py),
+on its own (`python -m data_pipeline.live_stream`), or as a
 background task inside the API when RUN_PRICE_INGESTION_IN_API=true (see
 `main.py`).
 
@@ -544,7 +545,7 @@ if __name__ == "__main__":
     # while the API was a single uvicorn process. Under multiple workers each
     # worker would have started its own producer, and every tick would have been
     # XADDed to `price_ticks` once per worker -- duplicating every row the writer
-    # then persisted. See the `price-ingest` service in docker-compose.yml.
+    # then persisted. See the `worker` service in docker-compose.yml.
     logging.basicConfig(level=logging.INFO)
     asyncio.run(_main())
     # Everything that matters has been flushed and closed above. Leaving

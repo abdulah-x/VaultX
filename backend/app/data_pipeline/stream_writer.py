@@ -5,8 +5,9 @@ Reads batches of price ticks from the `price_ticks` Redis Stream (produced by
 `live_stream.py`), bulk-inserts them into the `price_history` hypertable, and
 upserts `CurrentPrice` so existing read paths (pnl.py, the advisor context
 builder, /prices/current) get live data with no changes on their side. Runs
-as its own `stream-writer` docker-compose service, independent of the API
-worker process/count.
+in the `worker` docker-compose service (worker.py), or on its own with
+`python -m data_pipeline.stream_writer`, independent of the API worker
+process/count.
 
 Stops cleanly on SIGTERM/SIGINT (see `shutdown.py`): it stops reading, writes
 and acknowledges the batch it already holds, closes Redis and the database
