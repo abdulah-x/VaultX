@@ -27,7 +27,6 @@ import re
 import subprocess
 import threading
 import time
-import zlib
 from datetime import datetime, timedelta, timezone
 from decimal import Decimal
 from pathlib import Path
@@ -40,7 +39,7 @@ from sqlalchemy.pool import NullPool
 from database.connection import engine, health_engine
 from database.models import AuditLog
 from services import backup_service as backup_module
-from services.backup_service import BackupBusy, BackupError, InvalidBackupName, backup_service
+from services.backup_service import BackupBusy, BackupError, BackupService, InvalidBackupName, backup_service
 from services.scheduler import config as scheduler_config
 from services.scheduler.auto_sync import AutoSyncScheduler
 
@@ -174,11 +173,10 @@ def sandbox(tmp_path, monkeypatch, _isolation):
     backup_dir.mkdir()
     monkeypatch.setattr(backup_service, "backup_dir", backup_dir)
     monkeypatch.setattr(backup_service, "_validity_cache", {})
-    # The service's advisory locks are taken in the maintenance database under
-    # one fixed key, so they are shared by everything on the server. A
-    # namespace of its own keeps this run from colliding with another run, or
-    # with a development stack taking a backup, on the same server.
-    monkeypatch.setattr(backup_module, "_LOCK_NAMESPACE", zlib.crc32(LIVE.encode()) & 0x7FFFFFFF)
+    # Nothing is done here about the service's advisory locks: they are keyed
+    # by the configured database's name, so this run's are its own and cannot
+    # collide with another run, or with a development stack taking a backup,
+    # on the same server (test_the_locks_belong_to_the_configured_database...).
 
     run_pg_tool = backup_service._run_pg_tool
 
@@ -265,6 +263,17 @@ def test_the_service_can_only_name_the_configured_database_and_its_siblings():
 
 
 # ── Helpers ─────────────────────────────────────────────────────────────────
+
+def locks_of(namespace: int) -> set:
+    """(role, mode) of every advisory lock held under `namespace` in the
+    maintenance database, as the server itself reports them."""
+    return {tuple(row) for row in server(
+        "SELECT objid::bigint, mode FROM pg_locks WHERE locktype = 'advisory' AND granted "
+        "AND objsubid = 2 AND classid::bigint = :namespace "
+        "AND database = (SELECT oid FROM pg_database WHERE datname = current_database())",
+        namespace=namespace,
+    )}
+
 
 def api(client, account, method, path, body=None, **kwargs):
     return client.request(method, f"/api/backup{path}", json=body, headers=account.headers, **kwargs)
@@ -774,6 +783,65 @@ def test_no_backup_is_started_while_the_database_is_being_switched(client, sandb
 
         assert error["message"] == "A database switch-over is already in progress. Try again when it has finished."
         assert names_in(sandbox) == []
+
+
+def test_the_locks_belong_to_the_configured_database_not_to_the_whole_server(sandbox):
+    roles = (backup_module._LOCK_RESTORE, backup_module._LOCK_SWAP, backup_module._LOCK_SCHEDULED)
+    assert roles == (1, 2, 3)
+    elsewhere = f"{LIVE}_elsewhere"  # only ever a name here: nothing creates or connects to it
+    same = BackupService()                                    # another process of this installation
+    other = BackupService(_SERVER.set(database=elsewhere))    # another installation on the same server
+    twin = BackupService(_SERVER.set(database=elsewhere))     # and another process of that one
+    assert same._connection()["database"] == LIVE
+    assert other._connection()["database"] == twin._connection()["database"] == elsewhere
+    ours, theirs = backup_module._lock_namespace(LIVE), backup_module._lock_namespace(elsewhere)
+    assert ours != theirs
+
+    for role in roles:
+        with backup_service._lock(role, "It"):
+            assert locks_of(ours) == {(role, "ExclusiveLock")} and locks_of(theirs) == set()
+            # The same database name: excluded, from whichever process.
+            with pytest.raises(BackupBusy, match="It is already in progress"):
+                with same._lock(role, "It"):
+                    pytest.fail("two holders of one database's lock")
+            # Another database name: not held up, and it excludes its own kind in turn.
+            with other._lock(role, "It"):
+                assert locks_of(theirs) == {(role, "ExclusiveLock")}
+                with pytest.raises(BackupBusy):
+                    with twin._lock(role, "It"):
+                        pytest.fail("two holders of one database's lock")
+            assert locks_of(ours) == {(role, "ExclusiveLock")} and locks_of(theirs) == set()
+        assert locks_of(ours) == set()  # released with the block
+
+    # The shared form (a running pg_dump) follows the same rule.
+    swap = backup_module._LOCK_SWAP
+    with backup_service._lock(swap, "A dump", shared=True):
+        assert locks_of(ours) == {(swap, "ShareLock")}
+        with same._lock(swap, "A dump", shared=True):  # two dumps of one database may run together
+            pass
+        with pytest.raises(BackupBusy):  # a switch-over of that database may not
+            with same._lock(swap, "A switch-over"):
+                pytest.fail("a switch-over started during a dump")
+        with other._lock(swap, "A switch-over"):  # a switch-over of another database may
+            assert locks_of(theirs) == {(swap, "ExclusiveLock")}
+    assert locks_of(ours) == set() and locks_of(theirs) == set()
+    assert siblings() == [] and elsewhere not in databases().values()
+
+
+def test_the_lock_key_is_a_stable_31_bit_number_made_from_the_database_name():
+    namespace = backup_module._lock_namespace
+    # Pinned: a process running other code must still compute the same key, or
+    # the two would stop excluding each other.
+    assert namespace("crypto_portfolio") == 1414086314  # its CRC-32 has the top bit set: masked off
+    assert namespace("vaultx_test") == 1379525827
+    names = [LIVE, f"{LIVE}_b", f"{LIVE}_restored_{A_RESTORE_ID}", f"{LIVE}_before_restore_{A_RESTORE_ID}",
+             "crypto_portfolio", "postgres", "", "ünïcode", "x" * 63]
+    keys = [namespace(name) for name in names]
+    assert all(isinstance(key, int) and 0 <= key < 2 ** 31 for key in keys)  # fits a non-negative int4
+    assert len(set(keys)) == len(names)
+    assert keys == [namespace(name) for name in names]
+    # The service's own instance takes its name from the configuration, not from the server.
+    assert backup_service._database_url is None and backup_service._connection()["database"] == LIVE
 
 
 @pytest.mark.slow
@@ -1388,9 +1456,25 @@ def test_promote_swaps_the_restored_database_in_and_rollback_swaps_it_back(
     assert not (sandbox / ".switch_in_progress").exists()
     assert redis.exists("vaultx:maintenance:db_switch", "binance:maintenance_mode") == 0
 
-    # Promote.
+    # Promote. While the names move, the locks are held under the key of the
+    # configured name (LIVE), at every step: before the first rename, between
+    # the two (when no database is called LIVE), and after the second (when
+    # LIVE is a different database than the one the locks were taken for).
     stale_admin = admin.headers
+    held = []
+
+    def watching_the_locks(connection, statement):
+        held.append(locks_of(backup_module._lock_namespace(LIVE)))
+        result = swap_step(connection, statement)
+        held.append(locks_of(backup_module._lock_namespace(LIVE)))
+        return result
+
+    monkeypatch.setattr(backup_service, "_swap_step", watching_the_locks)
+    both_exclusive = {(backup_module._LOCK_RESTORE, "ExclusiveLock"), (backup_module._LOCK_SWAP, "ExclusiveLock")}
     response = api(client, admin, "POST", f"{switch}/promote", {"confirm": LIVE})
+    assert held == [both_exclusive] * 8 and locks_of(backup_module._lock_namespace(LIVE)) == set()
+    for name in (incoming, kept):  # no lock was ever keyed by a name that only exists during a switch
+        assert backup_module._lock_namespace(name) != backup_module._lock_namespace(LIVE)
 
     promoted = data_of(response)
     assert response.json()["message"] == "The restored database is now live. Sign in again."
@@ -1425,8 +1509,13 @@ def test_promote_swaps_the_restored_database_in_and_rollback_swaps_it_back(
     # It cannot be promoted twice, and the kept copy is not a restore that could be promoted.
     assert_error(api(client, admin, "POST", f"{switch}/promote", {"confirm": LIVE}), 404, "NOT_FOUND")
 
-    # Rollback.
+    # Rollback. LIVE is the restored database now; its locks are the same ones.
+    del held[:]
+    with backup_service._lock(backup_module._LOCK_RESTORE, "Another restore or switch-over"):
+        assert_error(api(client, admin, "POST", f"{switch}/rollback", {"confirm": LIVE}), 409, "BACKUP_BUSY")
+    assert held == [] and oid_of(LIVE) == restored_oid
     response = api(client, admin, "POST", f"{switch}/rollback", {"confirm": LIVE})
+    assert held == [both_exclusive] * 8
 
     rolled_back = data_of(response)
     assert response.json()["message"] == "The previous database is live again. Sign in again."

@@ -47,6 +47,7 @@ import subprocess
 import sys
 import threading
 import time
+import zlib
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any, Dict, Iterator, List, Optional, Tuple
@@ -108,11 +109,31 @@ _RESTORE_ID_RE = re.compile(r'\d{8}_\d{6}')
 _MARKER_PREFIX = "vaultx-restore:"
 
 # pg_advisory_lock keys, taken in the maintenance database so that every API
-# worker and every CLI run contends for the same lock.
-_LOCK_NAMESPACE = 0x5641554C  # "VAUL"
+# worker and every CLI run of ONE installation contends for the same lock.
+# The lock is the pair (namespace of the live database's name, role): another
+# installation, or a test run, with its own database on the same server has
+# its own three locks and is not held up by this one (see _lock_namespace).
+_LOCK_NAMESPACE_PREFIX = "vaultx-backup:"
 _LOCK_RESTORE = 1   # one restore / promote / rollback / drop at a time
 _LOCK_SWAP = 2      # exclusive: promote and rollback; shared: a running pg_dump
 _LOCK_SCHEDULED = 3  # one scheduled run at a time
+
+
+def _lock_namespace(database: str) -> int:
+    """The first advisory-lock key of the installation whose live database is
+    called `database`: a stable 31-bit number, so it fits the int4 argument of
+    pg_try_advisory_lock(int4, int4) as a non-negative value.
+
+    `database` must be the CONFIGURED name of the live database (the one in
+    DATABASE_URL), never `current_database()` or a name read from the server:
+    promote and rollback rename databases while they hold these locks, and the
+    configured name is the one thing every process agrees on before, during
+    and after a switch (the name stays, the database behind it changes).
+
+    Two different names can share a number (1 in 2^31); they would then
+    exclude each other as all installations did before, nothing worse.
+    """
+    return zlib.crc32((_LOCK_NAMESPACE_PREFIX + database).encode("utf-8")) & 0x7FFFFFFF
 
 # First id TimescaleDB gives to a job a user (or a migration) created; the ids
 # below it are the extension's own housekeeping jobs.
@@ -185,7 +206,11 @@ def _major(version: Optional[str]) -> Optional[str]:
 class BackupService:
     """Backups, restores into a fresh database, and the switch-over."""
 
-    def __init__(self):
+    def __init__(self, database_url: Optional[Any] = None):
+        # The live database this service works for. None (the application's
+        # own instance) follows DATABASE_URL; a URL makes an instance for
+        # another database on purpose.
+        self._database_url = database_url
         # BACKUP_DIR overrides the default (backend/backups, a named volume
         # under Docker Compose), e.g. to write to a mounted off-host disk.
         self.backup_dir = Path(os.getenv("BACKUP_DIR") or BACKUP_DIR)
@@ -240,10 +265,13 @@ class BackupService:
     # Connections and pg tooling
     # ------------------------------------------------------------------
 
+    def _url(self):
+        return make_url(self._database_url if self._database_url is not None else DATABASE_URL)
+
     def _connection(self) -> Dict[str, str]:
         if not self.is_postgres:
             raise BackupError("Backups are only supported for PostgreSQL")
-        url = make_url(DATABASE_URL)
+        url = self._url()
         return {
             "host": url.host or "localhost",
             "port": str(url.port or 5432),
@@ -257,7 +285,7 @@ class BackupService:
         """One short-lived connection of its own (never from the request pool)."""
         if not self.is_postgres:
             raise BackupError("Backups are only supported for PostgreSQL")
-        url = make_url(DATABASE_URL)
+        url = self._url()
         if database is not None:
             url = url.set(database=database)
         engine = create_engine(
@@ -307,12 +335,19 @@ class BackupService:
         Held on a connection of its own for as long as the block runs, so it is
         visible to every worker process and released by the server if this
         process dies.
+
+        The lock belongs to this installation's live database: it is keyed by
+        that database's configured name (never by what a connection is
+        attached to; this one is attached to the maintenance database), so it
+        means the same before, during and after a promote or rollback, and it
+        does not contend with another database's backups on the same server.
         """
         function = "pg_try_advisory_lock_shared" if shared else "pg_try_advisory_lock"
+        namespace = _lock_namespace(self._connection()["database"])
         with self._maintenance() as connection:
             acquired = connection.execute(
                 text(f"SELECT {function}(:namespace, :key)"),
-                {"namespace": _LOCK_NAMESPACE, "key": key},
+                {"namespace": namespace, "key": key},
             ).scalar()
             if not acquired:
                 raise BackupBusy(f"{what} is already in progress. Try again when it has finished.")
