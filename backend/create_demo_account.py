@@ -6,11 +6,17 @@ Every guest session (POST /api/auth/guest) is issued a short-lived token
 pointing at this one account, so the portfolio, analytics and exported reports
 they see are the ones generated here — once — rather than per visitor.
 
-Unlike seed_portfolio_data.py, this touches exactly one user and is idempotent:
-re-running it tops up anything missing and leaves existing rows alone, so it is
-safe to run on every deploy.
+It touches exactly one user and is idempotent: re-running it tops up anything
+missing and leaves existing rows alone, so it is safe to run on every deploy.
 
     docker compose exec backend python create_demo_account.py
+    docker compose exec backend python create_demo_account.py --check   # report only, exit 1 if not ready
+
+The order relative to backfill_price_history.py does not matter. Run after it,
+the holdings are valued at the newest backfilled close; run before it, they
+start from the reference prices below until the backfill or the live feed
+writes real ones. Either way, run the backfill once the account exists: it
+covers the coins held here that are not on the default watchlist (ADA).
 
 The account is deliberately *unremarkable* apart from its email: the guest
 restriction lives on the token, not on the row, so this stays a normal user that
@@ -29,7 +35,7 @@ from core.auth import auth_manager
 from core.cache import bump_user_version
 from core.config import settings
 from database.connection import SessionLocal
-from database.models import Asset, CurrentPrice, Holding, Trade, User
+from database.models import Asset, CurrentPrice, Holding, PriceHistory, Trade, User
 
 DEMO_USERNAME = "vaultx_demo"
 
@@ -127,8 +133,21 @@ def get_or_create_assets(db) -> dict:
         # Only fill a gap — never clobber a price the live pipeline wrote.
         existing = db.query(CurrentPrice).filter(CurrentPrice.asset_id == asset.id).first()
         if not existing:
-            db.add(CurrentPrice(asset_id=asset.id, price_usd=FALLBACK_PRICES[symbol]))
-            print(f"   ↳ seeded fallback price for {symbol}")
+            # A backfill that ran first left real closes in price_history and no
+            # current price; the newest of them beats a hardcoded constant.
+            latest = (
+                db.query(PriceHistory.price_usd)
+                .filter(PriceHistory.asset_id == asset.id)
+                .order_by(PriceHistory.timestamp.desc())
+                .limit(1)
+                .scalar()
+            )
+            if latest is not None:
+                db.add(CurrentPrice(asset_id=asset.id, price_usd=latest, data_source="price_history"))
+                print(f"   ↳ seeded current price for {symbol} from its newest backfilled close")
+            else:
+                db.add(CurrentPrice(asset_id=asset.id, price_usd=FALLBACK_PRICES[symbol], data_source="demo_seed"))
+                print(f"   ↳ seeded fallback price for {symbol}")
 
     db.commit()
     return assets
@@ -225,14 +244,67 @@ def _trade(user, base_asset, quote_asset, side, qty, price, executed_at, seq, re
     )
 
 
-def main():
+def symbols_without_history(db, user: User) -> list:
+    """Held, non-stablecoin symbols of the demo account with no price_history row."""
+    held = (
+        db.query(Asset.id, Asset.symbol)
+        .join(Holding, Holding.asset_id == Asset.id)
+        .filter(Holding.user_id == user.id, Holding.total_quantity > 0)
+        .all()
+    )
+    missing = []
+    for asset_id, symbol in held:
+        if symbol == "USDT":
+            continue
+        if db.query(PriceHistory.asset_id).filter(PriceHistory.asset_id == asset_id).limit(1).first() is None:
+            missing.append(symbol)
+    return sorted(missing)
+
+
+def check(db) -> int:
+    """Report whether guest mode has what it needs. Changes nothing."""
+    user = db.query(User).filter(User.email == settings.demo_user_email).first()
+    if user is None:
+        print(f"❌ No demo account ({settings.demo_user_email}). Run: python create_demo_account.py")
+        return 1
+    trades = db.query(Trade).filter(Trade.user_id == user.id).count()
+    holdings = db.query(Holding).filter(Holding.user_id == user.id, Holding.total_quantity > 0).count()
+    print(f"✅ Demo account {user.email} (id={user.id}): {holdings} holding(s), {trades} trade(s)")
+    problems = 0
+    if not user.is_active or not user.is_verified:
+        print("❌ The demo account is inactive or unverified; guest sessions will be refused.")
+        problems += 1
+    if not settings.guest_mode_enabled:
+        print("⚠️  GUEST_MODE_ENABLED is false: POST /api/auth/guest is switched off.")
+    if holdings == 0 or trades == 0:
+        print("❌ The demo account has no portfolio. Run: python create_demo_account.py")
+        problems += 1
+    missing = symbols_without_history(db, user)
+    if missing:
+        print(f"⚠️  No price history for: {', '.join(missing)}. Run: python backfill_price_history.py")
+    return 1 if problems else 0
+
+
+def main(argv=None) -> int:
+    argv = sys.argv[1:] if argv is None else argv
     db = SessionLocal()
     try:
+        if "--check" in argv:
+            return check(db)
         print(f"\n🌱 Seeding demo account ({settings.demo_user_email})\n")
         user = get_or_create_demo_user(db)
         assets = get_or_create_assets(db)
         seed_activity(db, user, assets)
-        print("\n✅ Demo account ready. Guests can now POST /api/auth/guest.\n")
+        print("\n✅ Demo account ready. Guests can now POST /api/auth/guest.")
+        missing = symbols_without_history(db, user)
+        if missing:
+            print(
+                f"ℹ️  No price history yet for: {', '.join(missing)}.\n"
+                "   The analytics (optimizer, risk, charts) need it. Run:\n"
+                "       python backfill_price_history.py"
+            )
+        print()
+        return 0
     except Exception as e:
         print(f"❌ Error seeding demo account: {e}")
         db.rollback()
@@ -242,4 +314,4 @@ def main():
 
 
 if __name__ == "__main__":
-    main()
+    sys.exit(main())

@@ -1,6 +1,6 @@
 # VaultX
 
-A crypto portfolio tracker that focuses on analysis, not just balances. Connect a Binance account, and VaultX tracks your holdings with live prices, works out your real profit and loss, and tells you how your portfolio could be better balanced.
+A crypto portfolio tracker that focuses on analysis, not just balances. Connect a Binance account or enter your trades by hand, and VaultX tracks your holdings with live prices, works out your real profit and loss, and tells you how your portfolio could be better balanced.
 
 > **Status:** work in progress. The backend is feature-complete; the frontend does not yet cover every backend feature.
 
@@ -9,11 +9,12 @@ A crypto portfolio tracker that focuses on analysis, not just balances. Connect 
 - **Portfolio and P&L**: live value, realized and unrealized profit, invested capital, and true money-weighted return (IRR).
 - **Portfolio optimizer**: compares your current allocation with the best risk-adjusted mix (Modern Portfolio Theory).
 - **DCA backtester**: simulates recurring buys on real price history against a lump-sum purchase.
+- **Your trades, your way**: Binance sync (on demand, or in the background once you switch it on), or manual entry and CSV import with no exchange connected. Deposits and withdrawals count in your cost basis and return.
 - **Trade analytics**: holding times, win rate, and fees with a maker/taker split.
 - **Live prices**: Binance WebSocket ticks stored in TimescaleDB and streamed to the browser.
 - **AI advisor**: ask questions about your own portfolio in plain language (Google Gemini).
 - **Exports**: transaction and tax reports as CSV or PDF.
-- **Accounts**: email and password, Google sign-in, and a read-only guest demo.
+- **Accounts**: email and password, Google sign-in, and a read-only guest demo. You can see and end your sessions, download all your data, and delete your account.
 
 ## Tech stack
 
@@ -45,17 +46,25 @@ docker compose up -d
 Then seed some data so the analytics and guest mode have something to show:
 
 ```bash
-docker compose exec backend python backfill_price_history.py   # about 90 days of prices
 docker compose exec backend python create_demo_account.py      # demo user for guest mode
+docker compose exec backend python backfill_price_history.py   # about 90 days of prices
 ```
 
 Open:
 
 - App: http://localhost:3100
-- API docs: http://localhost:8001/docs
+- API docs: http://localhost:8001/docs (set `ENABLE_DOCS=false` to hide them in production)
 - Health check: http://localhost:8001/health
 
 Database migrations run automatically each time the backend starts.
+
+## Tests
+
+```bash
+bash backend/run_tests.sh
+```
+
+Runs the backend test suite in a throwaway container with its own database. Postgres and Redis from `docker compose up -d` must be running. The same tests run on every push through GitHub Actions.
 
 ## Configuration
 
@@ -66,7 +75,8 @@ All settings are documented in [`backend/.env.example`](backend/.env.example). O
 | `BINANCE_API_KEY`, `BINANCE_SECRET_KEY` | Public market data. Each user connects their own account in the app. |
 | `GEMINI_API_KEY` | The AI advisor |
 | `GOOGLE_CLIENT_ID`, `GOOGLE_CLIENT_SECRET` | Google sign-in |
-| `SMTP_*` | Verification and password-reset emails |
+| `SMTP_*` | Verification and password-reset emails. Without it, new accounts work straight away and are not verified. |
+| `ADMIN_EMAILS` | Database backup and restore routes for those accounts |
 
 `GEMINI_API_KEY`, the Google values and `REDIS_PASSWORD` must also be set in the root `.env`, which Docker Compose reads.
 
@@ -82,8 +92,8 @@ docs/       Architecture diagrams
 
 - Backtests and the optimizer analyse past data. They are not predictions, and nothing here is financial advice.
 - VaultX never places a trade on its own, and it refuses API keys that are allowed to withdraw.
-- The Binance testnet has no deposit or withdrawal history, so tax exports there contain trades only.
+- The Binance testnet has no deposit or withdrawal history, so none is imported there. You can add transfers by hand.
 
 ## License
 
-MIT
+[MIT](LICENSE)

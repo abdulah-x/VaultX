@@ -53,24 +53,18 @@ ENV/
 ehthumbs.db
 Thumbs.db
 
-# Database Files (SQLite)
-*.db
-*.sqlite
-*.sqlite3
-backend/data/*.db
-backend/data/*.db-shm
-backend/data/*.db-wal
-backend/data/backup_*.db
-backend/data/test_backup_*.db
+# Database dumps and their manifests (services/backup_service.py). A dump holds
+# every row of the database: password hashes, encrypted API credentials. Under
+# Docker Compose they live in a named volume; a run outside Docker writes them
+# here.
+backend/backups/
 
-# Test Files and Sample Data (exclude from repository)
-backend/test_*.py
-backend/*test*.py
+# Local scratch scripts and sample data (exclude from repository). Test files
+# are NOT ignored: backend/test_*.py and backend/*test*.py used to be listed
+# here and would have hidden a real test suite.
 backend/create_test_user.py
 backend/seed_*.py
-backend/seed_simple.py
 backend/app/database/seeds/sample_data.py
-backend/data/test_portfolio.db
 **/test_output/
 **/test_results/
 
@@ -142,9 +136,6 @@ backend/.env.production
 coverage.xml
 *.cover
 .hypothesis/
-
-# Development database backups (allow .env.example)
-backend/data/backup_crypto_portfolio_*.db
 
 # Windows specific
 Thumbs.db
