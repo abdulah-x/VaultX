@@ -26,6 +26,7 @@ import asyncio
 import functools
 import hashlib
 import threading
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from typing import Optional, Dict, Any, Callable, Tuple
@@ -57,8 +58,17 @@ EXCHANGE_INFO_TTL_SECONDS = 3600
 _CREDENTIAL_ERROR_CODES = {-2008, -2014, -2015, -1022, -1099}
 
 
+# python-binance calls block for as long as Binance takes to answer (10 s
+# timeout each). They get their own pool rather than asyncio's default executor
+# (about ten threads on a small host, shared with everything else that uses
+# run_in_executor), so a burst of slow Binance calls cannot starve unrelated
+# work, and the number in flight is bounded here.
+BINANCE_EXECUTOR_THREADS = max(4, int(os.getenv("BINANCE_EXECUTOR_THREADS", "32")))
+_executor = ThreadPoolExecutor(max_workers=BINANCE_EXECUTOR_THREADS, thread_name_prefix="binance")
+
+
 async def run_sync(func: Callable, *args, **kwargs):
-    """Run a blocking (synchronous) call in the default thread-pool executor.
+    """Run a blocking (synchronous) call on the dedicated Binance thread pool.
 
     python-binance is fully synchronous (requests-based). Calling it directly
     from an async handler blocks the whole event loop; running it here keeps the
@@ -67,7 +77,25 @@ async def run_sync(func: Callable, *args, **kwargs):
     # get_running_loop(), not get_event_loop(): this is always called from inside
     # a coroutine, and get_event_loop() is deprecated in that position.
     loop = asyncio.get_running_loop()
-    return await loop.run_in_executor(None, functools.partial(func, *args, **kwargs))
+    return await loop.run_in_executor(_executor, functools.partial(func, *args, **kwargs))
+
+
+def release_db(db) -> None:
+    """Give the request session's connection back to the pool.
+
+    The auth dependency's SELECT opens a transaction on the request session, and
+    a handler that then awaits Binance would hold that connection idle in
+    transaction for the whole call; a handful of slow calls would exhaust the
+    pool. Call this once everything needed from the ORM objects has been loaded
+    and before the first external await.
+
+    Loaded objects (the current user) become detached but keep their loaded
+    attributes. The session itself stays usable: the next statement on it takes
+    a fresh connection, and `db.add(obj)` re-attaches an object that is to be
+    modified.
+    """
+    if db is not None:
+        db.close()
 
 
 # ---------------------------------------------------------------------------
@@ -558,6 +586,10 @@ async def get_public_client(testnet: Optional[bool] = None):
 # ---------------------------------------------------------------------------
 
 _exchange_info: Dict[bool, Tuple[float, Dict[str, Dict[str, Any]]]] = {}
+# The same download, kept as Binance sent it (what client.get_symbol_info returns).
+_exchange_info_raw: Dict[bool, Dict[str, Dict[str, Any]]] = {}
+# One download at a time per environment: exchangeInfo is several megabytes.
+_exchange_info_locks: Dict[bool, threading.Lock] = {False: threading.Lock(), True: threading.Lock()}
 
 
 def _index_exchange_info(info: Dict[str, Any]) -> Dict[str, Dict[str, Any]]:
@@ -582,9 +614,15 @@ def load_exchange_symbols(client, testnet: bool, max_age: int = EXCHANGE_INFO_TT
     entry = _exchange_info.get(testnet)
     if entry and entry[0] > time.monotonic():
         return entry[1]
-    symbols = _index_exchange_info(client.get_exchange_info())
-    _exchange_info[testnet] = (time.monotonic() + max_age, symbols)
-    return symbols
+    with _exchange_info_locks[testnet]:
+        entry = _exchange_info.get(testnet)
+        if entry and entry[0] > time.monotonic():
+            return entry[1]
+        info = client.get_exchange_info()
+        symbols = _index_exchange_info(info)
+        _exchange_info_raw[testnet] = {s["symbol"]: s for s in info.get("symbols", [])}
+        _exchange_info[testnet] = (time.monotonic() + max_age, symbols)
+        return symbols
 
 
 def cached_symbol_info(symbol: str) -> Optional[Dict[str, Any]]:
@@ -595,3 +633,18 @@ def cached_symbol_info(symbol: str) -> Optional[Dict[str, Any]]:
         if entry and symbol in entry[1]:
             return entry[1][symbol]
     return None
+
+
+def get_symbol_info_cached(client, symbol: str, testnet: Optional[bool] = None) -> Optional[Dict[str, Any]]:
+    """Drop-in for `client.get_symbol_info(symbol)` backed by the cached exchange info.
+
+    python-binance's get_symbol_info downloads the whole exchangeInfo document
+    on every call and picks one entry out of it; this returns that same entry
+    (Binance's own dict, unmodified) from the table `load_exchange_symbols`
+    keeps for an hour, or None for an unknown symbol. `testnet` says which
+    environment `client` talks to (default: the public-data environment).
+    Blocking on a cache miss: call via run_sync.
+    """
+    testnet = public_testnet() if testnet is None else bool(testnet)
+    load_exchange_symbols(client, testnet)
+    return _exchange_info_raw.get(testnet, {}).get((symbol or "").upper())
