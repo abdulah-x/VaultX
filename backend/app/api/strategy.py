@@ -16,8 +16,8 @@ from decimal import Decimal
 from typing import Any, Dict
 
 from fastapi import APIRouter, Depends, Query
-from starlette.concurrency import run_in_threadpool
 
+from api.portfolio import cached_payload, json_response, key_part, user_payload
 from core.decimal_utils import stringify_decimals
 from core.dependencies import get_current_active_user, get_db
 from core.errors import ValidationError
@@ -30,6 +30,11 @@ router = APIRouter()
 
 # Upper bound on a single recurring buy; keeps the simulated totals inside DECIMAL(20,8).
 MAX_CONTRIBUTION = Decimal("1000000")
+
+# Backtests run over stored daily closes, which change once a day; a preset
+# ranking also depends on which assets the caller holds, and a change there
+# bumps the user's cache version.
+BACKTEST_TTL_SECONDS = 300
 
 DISCLAIMER = (
     "This is a backtest over historical price data, not a prediction. Past performance "
@@ -78,8 +83,10 @@ def _backtest(db, symbol: str, asset_id: int, contribution: Decimal, frequency: 
     })
 
 
+# Plain `def` handlers: symbol lookup and the simulation block, so FastAPI runs
+# them in its threadpool, off the event loop.
 @router.get("/strategy/dca-backtest", response_model=Dict[str, Any])
-async def dca_backtest(
+def dca_backtest(
     symbol: str = Query(..., description="Asset or trading pair, e.g. BTC or BTCUSDT"),
     contribution: Decimal = Query(
         Decimal("100"), gt=0, le=MAX_CONTRIBUTION, description="USD amount per recurring buy"
@@ -97,9 +104,14 @@ async def dca_backtest(
         )
 
     resolved = resolve_symbol(db, symbol, required=True)
-    return await run_in_threadpool(
-        _backtest, db, resolved.base, resolved.asset.id, contribution, frequency, lookback_days
-    )
+    base, asset_id = resolved.base, resolved.asset.id
+    # Not user data: one entry serves every caller asking for the same backtest.
+    # `contribution` is keyed as written ("100" and "100.0" are echoed back differently).
+    key = f"dca_backtest:{asset_id}:{base}:{key_part(contribution)}:{frequency}:{lookback_days}"
+    return json_response(cached_payload(
+        db, key, BACKTEST_TTL_SECONDS,
+        lambda: _backtest(db, base, asset_id, contribution, frequency, lookback_days),
+    ))
 
 
 def _presets(db, user_id: int, contribution: Decimal, lookback_days: int):
@@ -144,7 +156,7 @@ def _presets(db, user_id: int, contribution: Decimal, lookback_days: int):
 
 
 @router.get("/strategy/dca-presets", response_model=Dict[str, Any])
-async def dca_presets(
+def dca_presets(
     contribution: Decimal = Query(
         Decimal("100"), gt=0, le=MAX_CONTRIBUTION, description="USD amount per recurring buy"
     ),
@@ -153,4 +165,9 @@ async def dca_presets(
     db=Depends(get_db),
 ):
     """Rank every DCA cadence across the caller's held assets and recommend a preset."""
-    return await run_in_threadpool(_presets, db, current_user.id, contribution, lookback_days)
+    user_id = current_user.id
+    return json_response(user_payload(
+        db, user_id, "dca_presets", (contribution, lookback_days),
+        lambda: _presets(db, user_id, contribution, lookback_days),
+        ttl_seconds=BACKTEST_TTL_SECONDS,
+    ))

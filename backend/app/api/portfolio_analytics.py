@@ -13,8 +13,8 @@ risk-metrics context); this router just scopes it to the caller's holdings.
 from typing import Any, Dict
 
 from fastapi import APIRouter, Depends, Query
-from starlette.concurrency import run_in_threadpool
 
+from api.portfolio import json_response, user_payload
 from core.decimal_utils import stringify_decimals
 from core.dependencies import get_current_active_user, get_db
 from database.models import User
@@ -22,6 +22,11 @@ from services.analytics import mpt
 from services.analytics.valuation import load_positions, summarize_positions
 
 router = APIRouter()
+
+# The optimizer works on daily closes, which change once a day, and on the
+# holdings, whose changes bump the user's cache version. The current-weights
+# side moves with live prices, slowly enough for a few minutes' reuse.
+OPTIMIZE_TTL_SECONDS = 300
 
 
 def _base_response(current_weights: Dict[str, float], note, **extra) -> Dict[str, Any]:
@@ -139,11 +144,17 @@ def _optimize(db, user_id: int, lookback_days: int) -> Dict[str, Any]:
 
 
 @router.get("/portfolio/optimize", response_model=Dict[str, Any])
-async def optimize_portfolio(
+def optimize_portfolio(
     lookback_days: int = Query(90, ge=7, le=365, description="Days of price history to analyze"),
     current_user: User = Depends(get_current_active_user),
     db=Depends(get_db),
 ):
     """Current vs. MPT-optimal allocation for the user's held assets."""
-    # pandas/scipy work is CPU-bound; keep it off the event loop.
-    return await run_in_threadpool(_optimize, db, current_user.id, lookback_days)
+    # A plain `def`: the pandas/scipy work is CPU-bound, so FastAPI runs the
+    # handler in its threadpool, off the event loop.
+    user_id = current_user.id
+    return json_response(user_payload(
+        db, user_id, "portfolio_optimize", (lookback_days,),
+        lambda: _optimize(db, user_id, lookback_days),
+        ttl_seconds=OPTIMIZE_TTL_SECONDS,
+    ))

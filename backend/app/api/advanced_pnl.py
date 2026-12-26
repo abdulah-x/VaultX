@@ -28,6 +28,7 @@ from services.analytics.valuation import (
     unpriced_fields,
     usd_volume,
 )
+from api.portfolio import json_response, symbol_key, user_payload
 
 router = APIRouter()
 logger = logging.getLogger(__name__)
@@ -340,8 +341,23 @@ class AdvancedPnLCalculator:
 # Global P&L calculator instance
 pnl_calculator = AdvancedPnLCalculator()
 
+
+def _comprehensive_payload(db: Session, user_id: int, symbol: Optional[str], days: int) -> Dict[str, Any]:
+    """The serialized /pnl/comprehensive body, cached briefly per user.
+
+    /pnl/advanced-summary and /pnl/performance are subsets of it, so a
+    dashboard that asks for all three replays the trade history once.
+    """
+    return user_payload(
+        db, user_id, "pnl_comprehensive", (days, symbol_key(symbol)),
+        lambda: pnl_calculator.calculate_comprehensive_pnl(user_id, db, symbol, days),
+    )
+
+
+# Plain `def` handlers: the calculation blocks on the database and on Python
+# aggregation, so FastAPI runs them in its threadpool, off the event loop.
 @router.get("/pnl/comprehensive", response_model=Dict[str, Any])
-async def get_comprehensive_pnl(
+def get_comprehensive_pnl(
     symbol: Optional[str] = Query(None, description="Filter by asset or trading pair (BTC or BTCUSDT)"),
     days: int = Query(30, ge=0, le=3650, description=DAYS_DESCRIPTION),
     current_user: User = Depends(get_current_active_user),
@@ -350,27 +366,27 @@ async def get_comprehensive_pnl(
     """
     Get comprehensive P&L analysis with multiple calculation methods
     """
-    return pnl_calculator.calculate_comprehensive_pnl(current_user.id, db, symbol, days)
+    return json_response(_comprehensive_payload(db, current_user.id, symbol, days))
 
 @router.get("/pnl/advanced-summary", response_model=Dict[str, Any])
-async def get_advanced_pnl_summary(
+def get_advanced_pnl_summary(
     current_user: User = Depends(get_current_active_user),
     db: Session = Depends(get_db)
 ):
     """
     Get quick advanced P&L summary for dashboard
     """
-    result = pnl_calculator.calculate_comprehensive_pnl(current_user.id, db, days=30)
+    result = _comprehensive_payload(db, current_user.id, None, 30)
 
-    return {
+    return json_response({
         "success": True,
         "summary": result["pnl_summary"],
         "period_days": result["period_days"],
         "last_updated": datetime.utcnow().isoformat()
-    }
+    })
 
 @router.get("/pnl/performance", response_model=Dict[str, Any])
-async def get_performance_analytics(
+def get_performance_analytics(
     days: int = Query(30, ge=0, le=3650, description=DAYS_DESCRIPTION),
     current_user: User = Depends(get_current_active_user),
     db: Session = Depends(get_db)
@@ -378,12 +394,12 @@ async def get_performance_analytics(
     """
     Get detailed performance analytics and metrics
     """
-    result = pnl_calculator.calculate_comprehensive_pnl(current_user.id, db, days=days)
+    result = _comprehensive_payload(db, current_user.id, None, days)
 
-    return {
+    return json_response({
         "success": True,
         "performance_metrics": result["detailed_pnl"]["performance_metrics"],
         "time_series": result["detailed_pnl"]["time_series"],
         "period_days": days,
         "all_history": days == ALL_HISTORY
-    }
+    })

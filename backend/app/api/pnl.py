@@ -12,9 +12,11 @@ strings at the response boundary.
 from fastapi import APIRouter, Depends, Query
 from typing import List, Dict, Any, Optional
 from decimal import Decimal
-from datetime import datetime, timedelta
+from datetime import datetime, time, timedelta
 import sys
 from pathlib import Path
+
+from sqlalchemy import Date, and_, cast, func
 
 # Add database to path
 sys.path.append(str(Path(__file__).parent.parent))
@@ -27,10 +29,9 @@ from services.analytics.valuation import (
     AccountPnL,
     Position,
     load_account_pnl,
-    load_trades,
-    realized_totals,
     usd_volume,
 )
+from api.portfolio import json_response, symbol_key, user_payload
 from pydantic import BaseModel
 
 router = APIRouter()
@@ -127,8 +128,51 @@ def _build_pnl(db, user_id: int, include_zero: bool) -> Dict[str, Any]:
     }
 
 
+def _build_pnl_details(db, user_id: int, include_zero: bool) -> Dict[str, Any]:
+    """The /pnl/details payload: /pnl plus a `breakdown` section."""
+    full_pnl = _build_pnl(db, user_id, include_zero)
+    assets = full_pnl["assets"]
+    valued = [a for a in assets if a["total_pnl"] is not None]
+    by_value = sorted(
+        (a for a in assets if a["current_value"] is not None and a["quantity"] > 0),
+        key=lambda a: a["current_value"],
+        reverse=True,
+    )
+
+    return {
+        **full_pnl,
+        "breakdown": {
+            "by_profit_loss": {
+                "profitable": [a for a in valued if a["total_pnl"] > 0],
+                "breakeven": [a for a in valued if a["total_pnl"] == 0],
+                "losing": [a for a in valued if a["total_pnl"] < 0],
+                "unpriced": [a for a in assets if a["total_pnl"] is None],
+            },
+            "by_allocation": {
+                "top_holdings": by_value[:5],
+                "smallest_holdings": by_value[::-1][:5],
+            },
+        },
+    }
+
+
+def _pnl_details_payload(db, user_id: int, include_zero: bool) -> Dict[str, Any]:
+    """The serialized /pnl/details body, cached briefly per user.
+
+    /pnl and /pnl/summary are subsets of it, so the dashboard's three calls
+    replay the trade history once instead of three times.
+    """
+    return user_payload(
+        db, user_id, "pnl", (include_zero,),
+        lambda: _stringify_decimals(_build_pnl_details(db, user_id, include_zero)),
+    )
+
+
+# Handlers in this module are plain `def`: they block on the database and on
+# Python aggregation, so FastAPI runs them in its threadpool instead of on the
+# event loop.
 @router.get("/pnl", response_model=Dict[str, Any])
-async def get_portfolio_pnl(
+def get_portfolio_pnl(
     current_user: User = Depends(get_current_active_user),
     include_zero: bool = Query(False, description="Include assets with zero holdings"),
     db = Depends(get_db)
@@ -147,25 +191,26 @@ async def get_portfolio_pnl(
     `summary.total_invested` is the remaining cost basis of priced holdings;
     `total_pnl_percentage` is measured against `total_invested_capital`.
     """
-    return _stringify_decimals(_build_pnl(db, current_user.id, include_zero))
+    details = _pnl_details_payload(db, current_user.id, include_zero)
+    return json_response({key: value for key, value in details.items() if key != "breakdown"})
 
 
 @router.get("/pnl/summary", response_model=Dict[str, Any])
-async def get_pnl_summary(
+def get_pnl_summary(
     current_user: User = Depends(get_current_active_user),
     db = Depends(get_db)
 ):
     """
     Get P&L summary overview (simplified version of main P&L endpoint)
     """
-    full_pnl = _build_pnl(db, current_user.id, include_zero=False)
+    full_pnl = _pnl_details_payload(db, current_user.id, include_zero=False)
 
     def brief(asset: Optional[Dict[str, Any]]) -> Optional[Dict[str, Any]]:
         if asset is None:
             return None
         return {key: asset[key] for key in ("symbol", "total_pnl", "total_pnl_percentage")}
 
-    return _stringify_decimals({
+    return json_response({
         "success": True,
         "user_id": current_user.id,
         "timestamp": full_pnl["timestamp"],
@@ -178,7 +223,7 @@ async def get_pnl_summary(
 
 
 @router.get("/pnl/details", response_model=Dict[str, Any])
-async def get_pnl_details(
+def get_pnl_details(
     current_user: User = Depends(get_current_active_user),
     include_zero: bool = Query(False, description="Include assets with zero holdings"),
     db = Depends(get_db)
@@ -186,33 +231,10 @@ async def get_pnl_details(
     """
     Get detailed P&L breakdown with all asset information
     """
-    full_pnl = _build_pnl(db, current_user.id, include_zero)
-    assets = full_pnl["assets"]
-    valued = [a for a in assets if a["total_pnl"] is not None]
-    by_value = sorted(
-        (a for a in assets if a["current_value"] is not None and a["quantity"] > 0),
-        key=lambda a: a["current_value"],
-        reverse=True,
-    )
-
-    return _stringify_decimals({
-        **full_pnl,
-        "breakdown": {
-            "by_profit_loss": {
-                "profitable": [a for a in valued if a["total_pnl"] > 0],
-                "breakeven": [a for a in valued if a["total_pnl"] == 0],
-                "losing": [a for a in valued if a["total_pnl"] < 0],
-                "unpriced": [a for a in assets if a["total_pnl"] is None],
-            },
-            "by_allocation": {
-                "top_holdings": by_value[:5],
-                "smallest_holdings": by_value[::-1][:5],
-            },
-        },
-    })
+    return json_response(_pnl_details_payload(db, current_user.id, include_zero))
 
 
-def _realized_trade_stats(trades: List[Trade]) -> Dict[str, Any]:
+def _realized_trade_stats(trades: List[Any]) -> Dict[str, Any]:
     """Win/loss statistics over trades that carry a realized P&L."""
     realized = [t for t in trades if t.realized_pnl_usd is not None]
     wins = [t.realized_pnl_usd for t in realized if t.realized_pnl_usd > 0]
@@ -233,6 +255,18 @@ def _realized_trade_stats(trades: List[Trade]) -> Dict[str, Any]:
     }
 
 
+# What the realized report shows per trade. Selected as plain columns: the
+# report can list thousands of trades and never needs them as ORM entities.
+_REALIZED_TRADE_COLUMNS = (
+    Trade.id, Trade.symbol, Trade.side, Trade.quantity, Trade.price,
+    Trade.realized_pnl_usd, Trade.realized_pnl_percentage, Trade.executed_at,
+    Trade.commission, Trade.commission_asset,
+)
+
+# A SELL with no recorded realized P&L: unknown, not zero (see valuation.py).
+_UNKNOWN_REALIZED = and_(Trade.realized_pnl_usd.is_(None), Trade.side == "SELL")
+
+
 def _realized_report(
     db, user_id: int, days: int, symbol: Optional[str]
 ) -> Dict[str, Any]:
@@ -240,20 +274,39 @@ def _realized_report(
     start_date = end_date - timedelta(days=days)
 
     resolved = resolve_symbol(db, symbol) if symbol else None
-    if resolved is not None and resolved.asset is None:
-        all_trades: List[Trade] = []
-    else:
-        all_trades = load_trades(db, user_id, asset_id=resolved.asset.id if resolved else None)
-        if resolved is not None and resolved.pair:
-            all_trades = [t for t in all_trades if t.symbol == resolved.pair]
 
-    in_period = [t for t in all_trades if start_date <= t.executed_at <= end_date]
-    all_time = realized_totals(all_trades)
-    period = realized_totals(in_period)
+    # The date window and the totals are evaluated by the database (exact
+    # NUMERIC sums), so only the period's realized trades are loaded -- not the
+    # user's whole history.
+    all_time_total = ZERO
+    unknown_in_period = 0
+    realized_rows: List[Any] = []
+    if resolved is None or resolved.asset is not None:
+        scope = [Trade.user_id == user_id]
+        if resolved is not None:
+            scope.append(Trade.base_asset_id == resolved.asset.id)
+            if resolved.pair:
+                scope.append(Trade.symbol == resolved.pair)
+        in_period = and_(Trade.executed_at >= start_date, Trade.executed_at <= end_date)
 
-    summary = _realized_trade_stats(in_period)
-    summary["all_time_realized_pnl"] = all_time.total
-    summary["unknown_realized_trades"] = period.unknown_realized_trades
+        total, unknown_in_period = db.query(
+            func.sum(Trade.realized_pnl_usd),
+            func.count().filter(and_(_UNKNOWN_REALIZED, in_period)),
+        ).filter(*scope).one()
+        if total is not None:
+            all_time_total = total
+
+        # Most recent first, the order the report lists them in.
+        realized_rows = (
+            db.query(*_REALIZED_TRADE_COLUMNS)
+            .filter(*scope, in_period, Trade.realized_pnl_usd.isnot(None))
+            .order_by(Trade.executed_at.desc(), Trade.id.desc())
+            .all()
+        )
+
+    summary = _realized_trade_stats(realized_rows)
+    summary["all_time_realized_pnl"] = all_time_total
+    summary["unknown_realized_trades"] = unknown_in_period
 
     trades_data = [
         {
@@ -268,8 +321,7 @@ def _realized_report(
             "commission": t.commission,
             "commission_asset": t.commission_asset,
         }
-        for t in reversed(in_period)
-        if t.realized_pnl_usd is not None
+        for t in realized_rows
     ]
 
     return _stringify_decimals({
@@ -285,8 +337,15 @@ def _realized_report(
     })
 
 
+def _realized_payload(db, user_id: int, days: int, symbol: Optional[str]) -> Dict[str, Any]:
+    return user_payload(
+        db, user_id, "pnl_realized", (days, symbol_key(symbol)),
+        lambda: _realized_report(db, user_id, days, symbol),
+    )
+
+
 @router.get("/pnl/realized", response_model=Dict[str, Any])
-async def get_realized_pnl(
+def get_realized_pnl(
     current_user: User = Depends(get_current_active_user),
     symbol: Optional[str] = Query(None, description="Filter by asset or trading pair (BTC or BTCUSDT)"),
     days: int = Query(30, ge=1, le=365, description="Number of days to look back"),
@@ -298,12 +357,12 @@ async def get_realized_pnl(
     `summary.total_realized_pnl` covers the requested period;
     `summary.all_time_realized_pnl` is the same figure /pnl and /portfolio/kpis report.
     """
-    return _realized_report(db, current_user.id, days, symbol)
+    return json_response(_realized_payload(db, current_user.id, days, symbol))
 
 
 # Declared before /pnl/{symbol}: a static path after the catch-all is unreachable.
 @router.get("/pnl/realized-summary", response_model=Dict[str, Any])
-async def get_realized_pnl_summary(
+def get_realized_pnl_summary(
     current_user: User = Depends(get_current_active_user),
     days: int = Query(30, ge=1, le=365, description="Number of days to analyze"),
     db = Depends(get_db)
@@ -311,39 +370,37 @@ async def get_realized_pnl_summary(
     """
     Get realized P&L from completed trades
     """
-    return _realized_report(db, current_user.id, days, None)
+    return json_response(_realized_payload(db, current_user.id, days, None))
 
 
-@router.get("/pnl/history", response_model=Dict[str, Any])
-async def get_pnl_history(
-    current_user: User = Depends(get_current_active_user),
-    days: int = Query(30, ge=1, le=365, description="Number of days for historical analysis"),
-    db = Depends(get_db)
-):
-    """
-    Get historical P&L performance over time
-
-    Returns daily P&L snapshots for the specified period
-    """
+def _history_report(db, user_id: int, days: int) -> Dict[str, Any]:
     end_date = datetime.utcnow().date()
     start_date = end_date - timedelta(days=days)
+    period_start = datetime.combine(start_date, time.min)
 
-    all_trades = load_trades(db, current_user.id)
-    all_time = realized_totals(all_trades)
+    # Aggregated by the database (exact NUMERIC sums) instead of loading every
+    # trade the user ever made to group a window of them in Python.
+    all_time_total, unknown_in_period = db.query(
+        func.sum(Trade.realized_pnl_usd),
+        func.count().filter(and_(_UNKNOWN_REALIZED, Trade.executed_at >= period_start)),
+    ).filter(Trade.user_id == user_id).one()
+    if all_time_total is None:
+        all_time_total = ZERO
 
-    # Group trades by date first (no running total here -- that has to
-    # track the day-by-day loop below, not this per-trade one).
-    daily_realized_pnl: Dict[Any, Decimal] = {}
-    unknown_in_period = 0
-    for trade in all_trades:
-        trade_date = trade.executed_at.date()
-        if trade_date < start_date:
-            continue
-        if trade.realized_pnl_usd is None:
-            if trade.side == "SELL":
-                unknown_in_period += 1
-            continue
-        daily_realized_pnl[trade_date] = daily_realized_pnl.get(trade_date, ZERO) + trade.realized_pnl_usd
+    # Realized P&L per day from the window's start onward (no running total
+    # here -- that has to track the day-by-day loop below).
+    trade_day = cast(Trade.executed_at, Date)
+    daily_realized_pnl: Dict[Any, Decimal] = dict(
+        db.query(trade_day, func.sum(Trade.realized_pnl_usd))
+        .filter(
+            Trade.user_id == user_id,
+            Trade.executed_at >= period_start,
+            Trade.realized_pnl_usd.isnot(None),
+        )
+        .group_by(trade_day)
+        .order_by(trade_day)
+        .all()
+    )
 
     # cumulative_realized carries the running total forward across quiet days.
     history = []
@@ -368,7 +425,7 @@ async def get_pnl_history(
 
     return _stringify_decimals({
         "success": True,
-        "user_id": current_user.id,
+        "user_id": user_id,
         "period": {
             "start_date": start_date.isoformat(),
             "end_date": end_date.isoformat(),
@@ -376,7 +433,7 @@ async def get_pnl_history(
         },
         "statistics": {
             "total_realized_pnl": total_realized,
-            "all_time_realized_pnl": all_time.total,
+            "all_time_realized_pnl": all_time_total,
             "unknown_realized_trades": unknown_in_period,
             "trading_days": trading_days,
             "average_daily_pnl": total_realized / max(trading_days, 1),
@@ -387,19 +444,25 @@ async def get_pnl_history(
     })
 
 
-@router.get("/pnl/unrealized", response_model=Dict[str, Any])
-async def get_unrealized_pnl(
+@router.get("/pnl/history", response_model=Dict[str, Any])
+def get_pnl_history(
     current_user: User = Depends(get_current_active_user),
+    days: int = Query(30, ge=1, le=365, description="Number of days for historical analysis"),
     db = Depends(get_db)
 ):
     """
-    Get unrealized P&L from current holdings
+    Get historical P&L performance over time
 
-    This shows potential profits/losses from current positions
-    based on current market prices vs cost basis. A holding without a price has
-    null value and P&L and is left out of the totals (see `unpriced_assets`).
+    Returns daily P&L snapshots for the specified period
     """
-    account = load_account_pnl(db, current_user.id)
+    user_id = current_user.id
+    return json_response(user_payload(
+        db, user_id, "pnl_history", (days,), lambda: _history_report(db, user_id, days)
+    ))
+
+
+def _unrealized_report(db, user_id: int) -> Dict[str, Any]:
+    account = load_account_pnl(db, user_id)
     totals = account.totals
 
     holdings_list = [
@@ -421,7 +484,7 @@ async def get_unrealized_pnl(
 
     return _stringify_decimals({
         "success": True,
-        "user_id": current_user.id,
+        "user_id": user_id,
         "timestamp": datetime.utcnow().isoformat(),
         "message": None if holdings_list else "No current holdings with unrealized P&L",
         "summary": {
@@ -440,20 +503,27 @@ async def get_unrealized_pnl(
     })
 
 
-@router.get("/pnl/{symbol}", response_model=Dict[str, Any])
-async def get_asset_pnl(
-    symbol: str,
+@router.get("/pnl/unrealized", response_model=Dict[str, Any])
+def get_unrealized_pnl(
     current_user: User = Depends(get_current_active_user),
     db = Depends(get_db)
 ):
     """
-    Get detailed P&L analysis for a specific asset
+    Get unrealized P&L from current holdings
 
-    `symbol` may be the asset (BTC) or any of its trading pairs (BTCUSDT); the
-    analysis always covers every pair of that asset.
+    This shows potential profits/losses from current positions
+    based on current market prices vs cost basis. A holding without a price has
+    null value and P&L and is left out of the totals (see `unpriced_assets`).
     """
+    user_id = current_user.id
+    return json_response(user_payload(
+        db, user_id, "pnl_unrealized", (), lambda: _unrealized_report(db, user_id)
+    ))
+
+
+def _asset_report(db, user_id: int, symbol: str) -> Dict[str, Any]:
     resolved = resolve_symbol(db, symbol, required=True)
-    account = load_account_pnl(db, current_user.id, include_zero=True, asset_id=resolved.asset.id)
+    account = load_account_pnl(db, user_id, include_zero=True, asset_id=resolved.asset.id)
     position = account.positions[0] if account.positions else None
     trades = account.trades
 
@@ -474,7 +544,7 @@ async def get_asset_pnl(
     return _stringify_decimals({
         "success": True,
         "symbol": resolved.base,
-        "user_id": current_user.id,
+        "user_id": user_id,
         "timestamp": datetime.utcnow().isoformat(),
         "message": None if position else "No holdings found for this asset",
         "current_holding": {
@@ -508,3 +578,21 @@ async def get_asset_pnl(
             "net_position": total_bought - total_sold,
         }
     })
+
+
+@router.get("/pnl/{symbol}", response_model=Dict[str, Any])
+def get_asset_pnl(
+    symbol: str,
+    current_user: User = Depends(get_current_active_user),
+    db = Depends(get_db)
+):
+    """
+    Get detailed P&L analysis for a specific asset
+
+    `symbol` may be the asset (BTC) or any of its trading pairs (BTCUSDT); the
+    analysis always covers every pair of that asset.
+    """
+    user_id = current_user.id
+    return json_response(user_payload(
+        db, user_id, "pnl_asset", (symbol_key(symbol),), lambda: _asset_report(db, user_id, symbol)
+    ))

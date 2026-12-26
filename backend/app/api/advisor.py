@@ -37,6 +37,19 @@ class ChatResponse(BaseModel):
     disclaimer: str
 
 
+def _load_context(db, user_id: int):
+    """Build the portfolio context, then give the connection back.
+
+    Runs in a worker thread (price-history aggregation and pandas work). The
+    session is closed before returning so that no database connection sits
+    idle in a transaction for the seconds the Gemini call takes.
+    """
+    try:
+        return build_portfolio_context(db, user_id)
+    finally:
+        db.close()
+
+
 @router.post("/advisor/chat", response_model=ChatResponse)
 async def chat(
     payload: ChatRequest,
@@ -54,7 +67,14 @@ async def chat(
             "The portfolio advisor is not configured (missing GEMINI_API_KEY)."
         )
 
-    used = redis_client.incr_rate_counter(f"advisor:{current_user.id}", ADVISOR_WINDOW_SECONDS)
+    # Read before the session is closed below; the handler needs nothing else
+    # from the user row.
+    user_id = current_user.id
+
+    # The Redis client is synchronous: keep its round trip off the event loop.
+    used = await run_in_threadpool(
+        redis_client.incr_rate_counter, f"advisor:{user_id}", ADVISOR_WINDOW_SECONDS
+    )
     if used > ADVISOR_MAX_PER_HOUR:
         raise RateLimitError(
             f"You have reached the advisor limit of {ADVISOR_MAX_PER_HOUR} questions per hour. "
@@ -63,10 +83,7 @@ async def chat(
             retry_after=ADVISOR_WINDOW_SECONDS,
         )
 
-    # Price-history aggregation and pandas work; keep it off the event loop.
-    context, referenced_symbols = await run_in_threadpool(
-        build_portfolio_context, db, current_user.id
-    )
+    context, referenced_symbols = await run_in_threadpool(_load_context, db, user_id)
 
     try:
         answer = await gemini_client.generate(context=context, question=question)
@@ -74,7 +91,7 @@ async def chat(
         # Log the real exception server-side only - returning it in `details`
         # would leak internal error text (SDK internals, stack traces) to API
         # consumers, who only need to know the advisor is unavailable.
-        logger.error("Advisor generate() failed for user %s: %s", current_user.id, e)
+        logger.error("Advisor generate() failed for user %s: %s", user_id, e)
         raise ExternalAPIError("The portfolio advisor is temporarily unavailable.")
 
     return ChatResponse(

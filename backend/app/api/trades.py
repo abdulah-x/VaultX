@@ -19,6 +19,7 @@ from pathlib import Path
 # Add database to path
 sys.path.append(str(Path(__file__).parent.parent))
 
+from sqlalchemy import func
 from sqlalchemy.orm import aliased
 from database import User, Asset, Trade
 from core.dependencies import get_db, get_current_active_user
@@ -26,6 +27,7 @@ from core.decimal_utils import stringify_decimals
 from core.errors import NotFoundError, ValidationError
 from services.analytics.symbols import resolve_symbol
 from services.analytics.valuation import QuoteConverter, usd_volume
+from api.portfolio import json_response, user_payload
 from pydantic import BaseModel
 
 router = APIRouter()
@@ -69,41 +71,49 @@ def _normalize_side(side: Optional[str]) -> Optional[str]:
     return normalized
 
 
-def _apply_symbol_filter(query, db, symbol: str):
-    """Filter trades by a base asset (all its pairs) or by one trading pair."""
+def _symbol_condition(db, symbol: str):
+    """(filter, resolved) selecting a base asset (all its pairs) or one trading pair."""
     resolved = resolve_symbol(db, symbol)
     if resolved.pair:
-        return query.filter(Trade.symbol == resolved.pair), resolved
+        return Trade.symbol == resolved.pair, resolved
     if resolved.asset is None:
-        return query.filter(Trade.symbol == resolved.requested), resolved
-    return query.filter(Trade.base_asset_id == resolved.asset.id), resolved
+        return Trade.symbol == resolved.requested, resolved
+    return Trade.base_asset_id == resolved.asset.id, resolved
 
 
-def _trade_row(trade: Trade, base_symbol: str, quote_symbol: str) -> Dict[str, Any]:
+def _trade_row(row) -> Dict[str, Any]:
     return {
-        "id": trade.id,
-        "binance_order_id": trade.binance_order_id,
-        "binance_trade_id": trade.binance_trade_id,
-        "symbol": trade.symbol,
-        "base_asset": base_symbol,
-        "quote_asset": quote_symbol,
-        "side": trade.side,
-        "order_type": trade.order_type,
-        "quantity": trade.quantity,
-        "price": trade.price,
-        "quote_quantity": trade.quote_quantity,
-        "commission": trade.commission,
-        "commission_asset": trade.commission_asset,
-        "executed_at": trade.executed_at.isoformat(),
-        "realized_pnl_usd": trade.realized_pnl_usd,
-        "realized_pnl_percentage": trade.realized_pnl_percentage,
+        "id": row.id,
+        "binance_order_id": row.binance_order_id,
+        "binance_trade_id": row.binance_trade_id,
+        "symbol": row.symbol,
+        "base_asset": row.base_symbol,
+        "quote_asset": row.quote_symbol,
+        "side": row.side,
+        "order_type": row.order_type,
+        "quantity": row.quantity,
+        "price": row.price,
+        "quote_quantity": row.quote_quantity,
+        "commission": row.commission,
+        "commission_asset": row.commission_asset,
+        "executed_at": row.executed_at.isoformat(),
+        "realized_pnl_usd": row.realized_pnl_usd,
+        "realized_pnl_percentage": row.realized_pnl_percentage,
     }
 
 
 def _trades_query(db, user_id: int):
+    """The user's trades with their asset symbols, as plain column rows (a page
+    can hold 1,000 trades; none of them is needed as an ORM entity)."""
     QuoteAsset = aliased(Asset)
     return (
-        db.query(Trade, Asset.symbol.label('base_symbol'), QuoteAsset.symbol.label('quote_symbol'))
+        db.query(
+            Trade.id, Trade.binance_order_id, Trade.binance_trade_id, Trade.symbol,
+            Trade.side, Trade.order_type, Trade.quantity, Trade.price, Trade.quote_quantity,
+            Trade.commission, Trade.commission_asset, Trade.executed_at,
+            Trade.realized_pnl_usd, Trade.realized_pnl_percentage,
+            Asset.symbol.label('base_symbol'), QuoteAsset.symbol.label('quote_symbol'),
+        )
         .join(Asset, Trade.base_asset_id == Asset.id)
         .join(QuoteAsset, Trade.quote_asset_id == QuoteAsset.id)
         .filter(Trade.user_id == user_id)
@@ -124,34 +134,34 @@ def _trade_history(
     if start_date and end_date and start_date > end_date:
         raise ValidationError("start_date must not be after end_date")
 
-    query = _trades_query(db, user_id)
+    conditions = []
 
     if symbol:
-        query, _resolved = _apply_symbol_filter(query, db, symbol)
+        condition, _resolved = _symbol_condition(db, symbol)
+        conditions.append(condition)
 
     if side:
-        query = query.filter(Trade.side == side)
+        conditions.append(Trade.side == side)
 
     if start_date:
-        query = query.filter(Trade.executed_at >= start_date)
+        conditions.append(Trade.executed_at >= start_date)
 
     if end_date:
         # Up to the last instant of the end date, so the whole day is included.
         end_datetime = datetime.combine(end_date, datetime.max.time())
-        query = query.filter(Trade.executed_at <= end_datetime)
+        conditions.append(Trade.executed_at <= end_datetime)
 
-    # Get total count for pagination
-    total_count = query.count()
+    # Total for pagination, counted on `trades` alone: both asset joins are
+    # inner joins over NOT NULL foreign keys, so they cannot change the count.
+    total_count = (
+        db.query(func.count(Trade.id)).filter(Trade.user_id == user_id, *conditions).scalar()
+    )
 
     # Most recent first; id breaks ties so pages never overlap or skip rows.
+    query = _trades_query(db, user_id).filter(*conditions)
     query = query.order_by(Trade.executed_at.desc(), Trade.id.desc())
     offset = (page - 1) * page_size
-    trades_data = query.offset(offset).limit(page_size).all()
-
-    trades_list = [
-        _trade_row(trade, base_symbol, quote_symbol)
-        for trade, base_symbol, quote_symbol in trades_data
-    ]
+    trades_list = [_trade_row(row) for row in query.offset(offset).limit(page_size).all()]
 
     total_pages = (total_count + page_size - 1) // page_size
 
@@ -178,8 +188,10 @@ def _trade_history(
     })
 
 
+# Handlers in this module are plain `def`: they block on the database, so
+# FastAPI runs them in its threadpool instead of on the event loop.
 @router.get("/trades", response_model=Dict[str, Any])
-async def get_trade_history(
+def get_trade_history(
     current_user: User = Depends(get_current_active_user),
     page: int = Query(1, ge=1, le=MAX_PAGE, description="Page number"),
     page_size: int = Query(50, ge=1, le=1000, description="Items per page"),
@@ -200,34 +212,25 @@ async def get_trade_history(
     - start_date: Start date filter (optional)
     - end_date: End date filter (optional, inclusive)
     """
+    # Not cached: a page of up to 1,000 trades costs more to store and reload
+    # than the indexed query that produces it.
     return _trade_history(
         db, current_user.id, page, page_size, symbol, side, start_date, end_date
     )
 
-@router.get("/trades/stats", response_model=Dict[str, Any])
-async def get_trade_statistics(
-    current_user: User = Depends(get_current_active_user),
-    days: int = Query(30, ge=1, le=365, description="Number of days to analyze"),
-    db = Depends(get_db)
-):
-    """
-    Get trading statistics for the specified period
-
-    Returns:
-    - Total trades count
-    - Buy vs Sell ratio
-    - Most traded symbols
-    - Trading volume (USD; trades whose quote asset has no USD price are
-      counted in `non_usd_trades_excluded` instead)
-    - Average trade size
-    """
+def _trade_statistics(db, user_id: int, days: int) -> Dict[str, Any]:
     # Calculate date range
     end_date = datetime.utcnow()
     start_date = end_date - timedelta(days=days)
 
-    # Get trades in the period
-    trades = db.query(Trade).filter(
-        Trade.user_id == current_user.id,
+    # Trades in the period, as plain column rows (attribute access works the
+    # same as on a Trade; hydrating thousands of entities for counting is waste).
+    trades = db.query(
+        Trade.id, Trade.symbol, Trade.side, Trade.quantity, Trade.price, Trade.quote_quantity,
+        Trade.executed_at, Trade.base_asset_id, Trade.quote_asset_id,
+        Trade.commission, Trade.commission_asset, Trade.realized_pnl_usd,
+    ).filter(
+        Trade.user_id == user_id,
         Trade.executed_at >= start_date,
         Trade.executed_at <= end_date
     ).all()
@@ -250,7 +253,7 @@ async def get_trade_statistics(
 
     return stringify_decimals({
         "success": True,
-        "user_id": current_user.id,
+        "user_id": user_id,
         "period_days": days,
         "period_start": start_date.isoformat(),
         "period_end": end_date.isoformat(),
@@ -268,13 +271,36 @@ async def get_trade_statistics(
         }
     })
 
+
+@router.get("/trades/stats", response_model=Dict[str, Any])
+def get_trade_statistics(
+    current_user: User = Depends(get_current_active_user),
+    days: int = Query(30, ge=1, le=365, description="Number of days to analyze"),
+    db = Depends(get_db)
+):
+    """
+    Get trading statistics for the specified period
+
+    Returns:
+    - Total trades count
+    - Buy vs Sell ratio
+    - Most traded symbols
+    - Trading volume (USD; trades whose quote asset has no USD price are
+      counted in `non_usd_trades_excluded` instead)
+    - Average trade size
+    """
+    user_id = current_user.id
+    return json_response(user_payload(
+        db, user_id, "trade_stats", (days,), lambda: _trade_statistics(db, user_id, days)
+    ))
+
 # NOTE: Route ordering matters. Static paths (/trades/history) and the typed
 # integer id route (/trades/{trade_id:int}) must be declared BEFORE the greedy
 # string route (/trades/{symbol}); otherwise the symbol route swallows them.
 # The real trade-import endpoints live in trade_import.py.
 
 @router.get("/trades/history", response_model=Dict[str, Any])
-async def get_trades_history(
+def get_trades_history(
     current_user: User = Depends(get_current_active_user),
     page: int = Query(1, ge=1, le=MAX_PAGE, description="Page number"),
     page_size: int = Query(50, ge=1, le=1000, description="Items per page"),
@@ -286,7 +312,7 @@ async def get_trades_history(
     return _trade_history(db, current_user.id, page, page_size, None, None, None, None)
 
 @router.get("/trades/{trade_id:int}", response_model=Dict[str, Any])
-async def get_trade_by_id(
+def get_trade_by_id(
     trade_id: int,
     current_user: User = Depends(get_current_active_user),
     db = Depends(get_db)
@@ -303,14 +329,33 @@ async def get_trade_by_id(
     if not row:
         raise NotFoundError(f"Trade with ID {trade_id} not found")
 
-    trade, base_symbol, quote_symbol = row
     return stringify_decimals({
         "success": True,
-        "trade": _trade_row(trade, base_symbol, quote_symbol)
+        "trade": _trade_row(row)
     })
 
+def _trades_by_symbol(db, user_id: int, symbol: str, limit: int) -> Dict[str, Any]:
+    condition, resolved = _symbol_condition(db, symbol)
+    rows = (
+        _trades_query(db, user_id)
+        .filter(condition)
+        .order_by(Trade.executed_at.desc(), Trade.id.desc())
+        .limit(limit)
+        .all()
+    )
+    trades_list = [_trade_row(row) for row in rows]
+
+    return stringify_decimals({
+        "success": True,
+        "symbol": resolved.requested,
+        "user_id": user_id,
+        "total_trades": len(trades_list),
+        "trades": trades_list
+    })
+
+
 @router.get("/trades/{symbol}", response_model=Dict[str, Any])
-async def get_trades_by_symbol(
+def get_trades_by_symbol(
     symbol: str,
     current_user: User = Depends(get_current_active_user),
     limit: int = Query(100, ge=1, le=1000, description="Maximum number of trades to return"),
@@ -319,17 +364,4 @@ async def get_trades_by_symbol(
     """
     Get trade history for an asset (BTC: every BTC pair) or one trading pair (BTCUSDT)
     """
-    query, resolved = _apply_symbol_filter(_trades_query(db, current_user.id), db, symbol)
-    rows = query.order_by(Trade.executed_at.desc(), Trade.id.desc()).limit(limit).all()
-
-    trades_list = [
-        _trade_row(trade, base_symbol, quote_symbol) for trade, base_symbol, quote_symbol in rows
-    ]
-
-    return stringify_decimals({
-        "success": True,
-        "symbol": resolved.requested,
-        "user_id": current_user.id,
-        "total_trades": len(trades_list),
-        "trades": trades_list
-    })
+    return _trades_by_symbol(db, current_user.id, symbol, limit)
