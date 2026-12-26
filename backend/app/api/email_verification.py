@@ -7,7 +7,6 @@ Send and verify OTP codes for email verification
 from fastapi import APIRouter, Depends, Request
 from sqlalchemy import func
 from sqlalchemy.orm import Session
-from starlette.concurrency import run_in_threadpool
 from pydantic import BaseModel, EmailStr, Field, field_validator
 from datetime import datetime
 import logging
@@ -66,7 +65,7 @@ def _find_user_by_email(db: Session, email: str):
 
 
 @router.post("/auth/send-verification")
-async def send_verification_email(
+def send_verification_email(
     request: SendVerificationRequest,
     http_request: Request,
     db: Session = Depends(get_db)
@@ -109,7 +108,7 @@ async def send_verification_email(
 
 
 @router.post("/auth/verify-email")
-async def verify_email(
+def verify_email(
     request: VerifyEmailRequest,
     http_request: Request,
     db: Session = Depends(get_db)
@@ -162,7 +161,7 @@ async def verify_email(
 
 
 @router.post("/auth/resend-verification")
-async def resend_verification(
+def resend_verification(
     current_user: User = Depends(get_current_user),
     db: Session = Depends(get_db)
 ):
@@ -194,10 +193,16 @@ async def resend_verification(
             retry_after=retry_after,
         )
 
+    user_id = current_user.id
+    response_email = current_user.email
+    # The SMTP round trip below can take seconds; the pooled connection the
+    # auth lookup used is not held for it.
+    db.close()
+
     try:
-        email_sent = await run_in_threadpool(email_service.issue_verification_code, email)
+        email_sent = email_service.issue_verification_code(email)
     except Exception:
-        logger.exception("resend-verification failed for user %s", current_user.id)
+        logger.exception("resend-verification failed for user %s", user_id)
         email_sent = False
 
     if not email_sent:
@@ -211,5 +216,5 @@ async def resend_verification(
 
     return {
         "message": "Verification code sent to your email",
-        "email": current_user.email
+        "email": response_email
     }

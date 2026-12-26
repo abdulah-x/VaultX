@@ -13,7 +13,6 @@ from google.oauth2 import id_token
 from google.auth.transport import requests as google_requests
 from sqlalchemy import func
 from sqlalchemy.orm import Session
-from starlette.concurrency import run_in_threadpool
 
 from core.dependencies import ACCOUNT_DISABLED_MESSAGE, get_db
 from database.models import User
@@ -101,7 +100,7 @@ def _user_payload(user: User) -> Dict[str, Any]:
 
 
 @router.post("/google/login", response_model=GoogleAuthResponse)
-async def google_login(
+def google_login(
     request: GoogleLoginRequest,
     http_request: Request,
     response: Response,
@@ -122,7 +121,7 @@ async def google_login(
 
     try:
         try:
-            id_info = await run_in_threadpool(_verify_google_token, request.token, client_id)
+            id_info = _verify_google_token(request.token, client_id)
         except google_exceptions.TransportError as e:
             logger.error("Could not reach Google to verify an ID token: %s", type(e).__name__)
             raise ServiceUnavailableError("Google sign-in is temporarily unavailable")
@@ -164,9 +163,7 @@ async def google_login(
                 # hand-over, or they would keep access to the real owner's account.
                 if not redis_client.invalidate_tokens_before_now(existing_user.id):
                     raise ServiceUnavailableError("Google sign-in is temporarily unavailable")
-                existing_user.hashed_password = await run_in_threadpool(
-                    auth_manager.unusable_password_hash
-                )
+                existing_user.hashed_password = auth_manager.unusable_password_hash()
                 existing_user.is_verified = True
                 auth_manager.invalidate_user_sessions(db, existing_user.id)
                 log_audit_event(db, existing_user.id, "password_invalidated",
@@ -198,7 +195,7 @@ async def google_login(
                 username=_available_username(db, email),
                 first_name=_clean_name(id_info.get("given_name")),
                 last_name=_clean_name(id_info.get("family_name")),
-                hashed_password=await run_in_threadpool(auth_manager.unusable_password_hash),
+                hashed_password=auth_manager.unusable_password_hash(),
                 is_active=True,
                 is_verified=True,
                 oauth_provider="google",

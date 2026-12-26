@@ -9,7 +9,6 @@ from fastapi.security import HTTPBearer, HTTPAuthorizationCredentials
 from sqlalchemy import func, or_
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
-from starlette.concurrency import run_in_threadpool
 from pydantic import BaseModel, EmailStr, Field, field_validator
 from typing import Optional, Dict, Any
 from datetime import datetime, timedelta
@@ -61,6 +60,10 @@ from services.email_service import email_service, run_in_background
 logger = logging.getLogger(__name__)
 
 router = APIRouter()
+
+# The handlers below that touch the database, Redis or bcrypt are plain `def`:
+# FastAPI runs those on its worker threads, so none of that blocking work sits
+# on the event loop. (Which is also why bcrypt is called directly in them.)
 
 # Login throttle. Counted per (client IP, account) so neither a shared egress
 # IP nor a targeted account can be used to lock out a third party. The account
@@ -188,7 +191,7 @@ class PasswordChange(BaseModel):
     _new_password = field_validator('new_password')(validate_password_strength)
 
 @router.post("/auth/register", response_model=TokenResponse, status_code=status.HTTP_201_CREATED)
-async def register_user(
+def register_user(
     user_data: UserRegistration,
     request: Request,
     response: Response,
@@ -220,7 +223,7 @@ async def register_user(
                              ip_address=client_ip, user_agent=user_agent, success=False, error_message=reason)
             raise ValidationError("Username or email is unavailable")
 
-        hashed_password = await run_in_threadpool(auth_manager.get_password_hash, user_data.password)
+        hashed_password = auth_manager.get_password_hash(user_data.password)
 
         new_user = User(
             username=user_data.username,
@@ -278,7 +281,7 @@ async def register_user(
     )
 
 @router.post("/auth/guest", response_model=TokenResponse)
-async def guest_login(request: Request, response: Response, db: Session = Depends(get_db)):
+def guest_login(request: Request, response: Response, db: Session = Depends(get_db)):
     """Start a read-only demo session — no signup, no credentials.
 
     Every guest is issued a short-lived token pointing at the *same* seeded demo
@@ -343,7 +346,7 @@ async def guest_login(request: Request, response: Response, db: Session = Depend
 
 
 @router.post("/auth/login", response_model=TokenResponse)
-async def login_user(
+def login_user(
     login_data: UserLogin,
     request: Request,
     response: Response,
@@ -371,7 +374,7 @@ async def login_user(
                 retry_after=retry_after,
             )
 
-        password_ok = await run_in_threadpool(auth_manager.check_password, user, login_data.password)
+        password_ok = auth_manager.check_password(user, login_data.password)
 
         if not password_ok:
             log_audit_event(db, None, "login", f"Login failed for '{identifier}': invalid credentials",
@@ -447,7 +450,7 @@ def _logout(request: Request, current_user: User, current_token: str, db: Sessio
     }
 
 @router.get("/auth/logout")
-async def logout_user_get(
+def logout_user_get(
     request: Request,
     current_user: User = Depends(get_current_user),
     current_token: str = Depends(get_current_token),
@@ -460,7 +463,7 @@ async def logout_user_get(
     return _logout(request, current_user, current_token, db, "GET")
 
 @router.post("/auth/logout")
-async def logout_user(
+def logout_user(
     request: Request,
     current_user: User = Depends(get_current_user),
     current_token: str = Depends(get_current_token),
@@ -472,7 +475,7 @@ async def logout_user(
     return _logout(request, current_user, current_token, db, "POST")
 
 @router.post("/auth/logout-all")
-async def logout_all_devices(
+def logout_all_devices(
     request: Request,
     current_user: User = Depends(get_current_user),
     current_token: str = Depends(get_current_token),
@@ -529,7 +532,7 @@ async def get_user_profile(
     )
 
 @router.put("/auth/profile", response_model=UserProfile)
-async def update_user_profile(
+def update_user_profile(
     profile_data: UserProfileUpdate,
     current_user: User = Depends(get_current_active_user),
     db: Session = Depends(get_db)
@@ -574,7 +577,7 @@ async def update_user_profile(
         raise DatabaseError("Failed to update profile")
 
 @router.post("/auth/change-password")
-async def change_password(
+def change_password(
     password_data: PasswordChange,
     request: Request,
     current_user: User = Depends(get_current_active_user),
@@ -600,8 +603,8 @@ async def change_password(
                 retry_after=retry_after,
             )
 
-        current_ok = await run_in_threadpool(
-            auth_manager.verify_password, password_data.current_password, current_user.hashed_password
+        current_ok = auth_manager.verify_password(
+            password_data.current_password, current_user.hashed_password
         )
         if not current_ok:
             log_audit_event(db, current_user.id, "password_change", "Password change failed: wrong current password",
@@ -615,9 +618,7 @@ async def change_password(
         if password_data.new_password == password_data.current_password:
             raise ValidationError("New password must be different from the current password")
 
-        new_hashed_password = await run_in_threadpool(
-            auth_manager.get_password_hash, password_data.new_password
-        )
+        new_hashed_password = auth_manager.get_password_hash(password_data.new_password)
 
         # Revoke first: every outstanding token (this request's included) must
         # stop working with the old password. If that cannot be recorded the

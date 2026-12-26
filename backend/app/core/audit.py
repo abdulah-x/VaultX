@@ -54,8 +54,19 @@ def log_audit_event(
             success=success,
             error_message=_clean(error_message, _MAX_TEXT_LENGTH),
         )
-        db.add(entry)
-        db.commit()
+        # Committed straight away, as before, so the row survives whatever the
+        # request does next. What the commit must not do is expire the caller's
+        # loaded objects: with expire_on_commit on, the next attribute read on
+        # e.g. `current_user` costs a fresh SELECT (and reopens a transaction
+        # on a session the caller may have just released). Nothing in an audit
+        # row changes those objects, so they are left as they are.
+        expire_on_commit = db.expire_on_commit
+        db.expire_on_commit = False
+        try:
+            db.add(entry)
+            db.commit()
+        finally:
+            db.expire_on_commit = expire_on_commit
     except Exception as e:
         db.rollback()
         logger.error("Failed to write audit log (%s): %s", action_type, type(e).__name__)

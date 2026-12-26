@@ -5,7 +5,6 @@ Database Backup and Restore API Endpoints
 from fastapi import APIRouter, Depends, BackgroundTasks
 from pydantic import BaseModel, Field
 from sqlalchemy.orm import Session
-from starlette.concurrency import run_in_threadpool
 from typing import Optional
 from datetime import datetime
 import logging
@@ -41,15 +40,19 @@ class BackupResponse(BaseModel):
     data: dict
 
 
-async def _run(db: Session, admin: tuple, action: str, description: str, client_message: str, fn, *args):
-    """Run one blocking backup operation off the event loop, with its audit row.
+def _run(db: Session, admin: tuple, action: str, description: str, client_message: str, fn, *args):
+    """Run one blocking backup operation with its audit row. The routes here are
+    plain `def`, so this already runs on a worker thread, not the event loop.
 
     Tool output and exception text stay in the server log and the audit table;
     the client only ever gets `client_message` or a validation/not-found error.
     """
     user_id, username = admin
+    # pg_dump / pg_restore can run for minutes: the pooled connection (and the
+    # transaction the admin lookup opened) is not held while they do.
+    db.close()
     try:
-        result = await run_in_threadpool(fn, *args)
+        result = fn(*args)
     except InvalidBackupName as e:
         log_audit_event(db, user_id, action, f"{description} rejected for '{username}': invalid name",
                          entity_type="backup", success=False, error_message="invalid_name")
@@ -70,7 +73,7 @@ async def _run(db: Session, admin: tuple, action: str, description: str, client_
 
 
 @router.post("/create", response_model=BackupResponse)
-async def create_backup(
+def create_backup(
     request: BackupRequest,
     background_tasks: BackgroundTasks,
     current_user: User = Depends(require_admin),
@@ -83,7 +86,7 @@ async def create_backup(
 
     Returns backup information including file name and size
     """
-    result = await _run(db, (current_user.id, current_user.username), "backup_create", "Backup creation", "Backup failed",
+    result = _run(db, (current_user.id, current_user.username), "backup_create", "Backup creation", "Backup failed",
                         backup_service.create_backup, request.backup_name)
 
     # Schedule auto-cleanup in background
@@ -97,14 +100,14 @@ async def create_backup(
 
 
 @router.get("/list", response_model=BackupResponse)
-async def list_backups(current_user: User = Depends(require_admin)):
+def list_backups(current_user: User = Depends(require_admin)):
     """
     List all available database backups
     
     Returns list of backups with metadata including filename, size, and creation date
     """
     try:
-        backups = await run_in_threadpool(backup_service.list_backups)
+        backups = backup_service.list_backups()
     except Exception:
         logger.exception("Listing backups failed")
         raise DatabaseError("Failed to list backups")
@@ -117,7 +120,7 @@ async def list_backups(current_user: User = Depends(require_admin)):
 
 
 @router.post("/restore", response_model=BackupResponse)
-async def restore_backup(
+def restore_backup(
     request: RestoreRequest,
     current_user: User = Depends(require_admin),
     db: Session = Depends(get_db)
@@ -142,7 +145,7 @@ async def restore_backup(
     admin = (current_user.id, current_user.username)
     db.commit()
 
-    result = await _run(db, admin, "backup_restore", "Database restore", "Restore failed",
+    result = _run(db, admin, "backup_restore", "Database restore", "Restore failed",
                         backup_service.restore_backup, request.backup_file)
 
     return BackupResponse(
@@ -153,7 +156,7 @@ async def restore_backup(
 
 
 @router.delete("/delete/{backup_file}", response_model=BackupResponse)
-async def delete_backup(
+def delete_backup(
     backup_file: str,
     current_user: User = Depends(require_admin),
     db: Session = Depends(get_db)
@@ -163,7 +166,7 @@ async def delete_backup(
 
     - **backup_file**: Name of the backup file to delete
     """
-    result = await _run(db, (current_user.id, current_user.username), "backup_delete", "Backup deletion", "Delete failed",
+    result = _run(db, (current_user.id, current_user.username), "backup_delete", "Backup deletion", "Delete failed",
                         backup_service.delete_backup, backup_file)
 
     return BackupResponse(
@@ -174,7 +177,7 @@ async def delete_backup(
 
 
 @router.post("/cleanup", response_model=BackupResponse)
-async def cleanup_old_backups(
+def cleanup_old_backups(
     request: CleanupRequest,
     current_user: User = Depends(require_admin),
     db: Session = Depends(get_db)
@@ -184,7 +187,7 @@ async def cleanup_old_backups(
 
     - **keep_last_n**: Number of recent backups to keep (default: 30, minimum 1)
     """
-    result = await _run(db, (current_user.id, current_user.username), "backup_cleanup",
+    result = _run(db, (current_user.id, current_user.username), "backup_cleanup",
                         f"Backup cleanup (keep_last_n={request.keep_last_n})", "Cleanup failed",
                         backup_service.auto_cleanup, request.keep_last_n)
 
@@ -196,7 +199,7 @@ async def cleanup_old_backups(
 
 
 @router.get("/info", response_model=BackupResponse)
-async def get_database_info(current_user: User = Depends(require_admin)):
+def get_database_info(current_user: User = Depends(require_admin)):
     """
     Get information about the current database
     
@@ -216,7 +219,7 @@ async def get_database_info(current_user: User = Depends(require_admin)):
 
 
 @router.post("/auto-backup", response_model=BackupResponse)
-async def auto_backup(
+def auto_backup(
     background_tasks: BackgroundTasks,
     current_user: User = Depends(require_admin),
     db: Session = Depends(get_db)
@@ -228,7 +231,7 @@ async def auto_backup(
     to perform automatic daily backups
     """
     timestamp = datetime.now().strftime("%Y%m%d")
-    result = await _run(db, (current_user.id, current_user.username), "backup_auto", "Automatic backup", "Auto-backup failed",
+    result = _run(db, (current_user.id, current_user.username), "backup_auto", "Automatic backup", "Auto-backup failed",
                         backup_service.create_backup, f"daily_{timestamp}")
 
     # Clean up old backups (keep last 30)

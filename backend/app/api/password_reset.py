@@ -7,7 +7,6 @@ Forgot password and reset password functionality
 from fastapi import APIRouter, Depends, Request as FastAPIRequest
 from sqlalchemy import func
 from sqlalchemy.orm import Session
-from starlette.concurrency import run_in_threadpool
 from pydantic import BaseModel, EmailStr, Field, field_validator
 from datetime import datetime, timedelta
 import hmac
@@ -109,7 +108,7 @@ def _send_reset_email(user_id: int, ip_address: str, user_agent: str) -> None:
 
 
 @router.post("/auth/forgot-password")
-async def forgot_password(
+def forgot_password(
     request: ForgotPasswordRequest,
     http_request: FastAPIRequest,
     db: Session = Depends(get_db)
@@ -160,7 +159,7 @@ async def forgot_password(
 
 
 @router.post("/auth/reset-password")
-async def reset_password(
+def reset_password(
     request: ResetPasswordRequest,
     http_request: FastAPIRequest,
     db: Session = Depends(get_db)
@@ -214,9 +213,7 @@ async def reset_password(
         ):
             raise AuthenticationError(INVALID_RESET_MESSAGE)
 
-        new_hashed_password = await run_in_threadpool(
-            auth_manager.get_password_hash, request.new_password
-        )
+        new_hashed_password = auth_manager.get_password_hash(request.new_password)
 
         # Revoke every outstanding access token before the password changes;
         # if that cannot be recorded, nothing is changed.
