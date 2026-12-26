@@ -28,7 +28,7 @@ from core.errors import APIError, ExternalAPIError, ValidationError
 from database.models import User
 from services.analytics.symbols import validate_symbol
 from services.binance.client import get_user_connection, release_db, utcnow_naive
-from services.binance.daily_closes import refresh_after_write
+from services.binance.daily_closes import refresh_after_write, reprice_pending
 from services.ledger import transfers as ledger
 from services.ledger.import_runs import KIND_TRANSFERS, last_import_run
 from services.scheduler.locks import user_sync_guard
@@ -142,6 +142,7 @@ def list_transfers(
 
 @router.post("/transfers/import", response_model=Dict[str, Any])
 async def import_transfers(
+    background_tasks: BackgroundTasks,
     days_back: int = Query(90, ge=1, le=ledger.MAX_IMPORT_DAYS, description="Days of history to read from Binance"),
     current_user: User = Depends(require_not_guest),
     db: Session = Depends(get_db),
@@ -159,6 +160,8 @@ async def import_transfers(
     await run_in_threadpool(
         enforce_rate_limit, "ledger_transfer_import", user_id, TRANSFER_IMPORTS_PER_MINUTE, 60
     )
+    # After the response: closes this import stored also price other accounts.
+    background_tasks.add_task(reprice_pending)
     connection = await get_user_connection(current_user)
     end = utcnow_naive()
     # Same per-user lock as the scheduler and the manual sync/import routes;

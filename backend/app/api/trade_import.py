@@ -2,7 +2,7 @@
 Trade History Import Service
 Import and process trade history from Binance
 """
-from fastapi import APIRouter, Depends, HTTPException, Query
+from fastapi import APIRouter, BackgroundTasks, Depends, HTTPException, Query
 from fastapi.concurrency import run_in_threadpool
 from sqlalchemy import text
 from sqlalchemy.dialects.postgresql import insert as pg_insert
@@ -802,6 +802,7 @@ trade_importer = TradeHistoryImporter()
 
 @router.post("/trades/import", response_model=Dict[str, Any])
 async def import_trade_history(
+    background_tasks: BackgroundTasks,
     symbol: Optional[str] = Query(None, description="Specific symbol to import (e.g., BTCUSDT)", max_length=20, pattern="^[A-Za-z0-9]+$"),
     limit: int = Query(1000, ge=1, le=1000, description="Page size per Binance request (not a cap on trades imported)"),
     days_back: int = Query(30, ge=1, le=365, description="Days of history to import"),
@@ -814,6 +815,9 @@ async def import_trade_history(
     username = current_user.username
     user_id = current_user.id
     started_at = utcnow_naive()
+    # After the response (and outside this user's sync lock): closes this
+    # import stored also price other accounts' history.
+    background_tasks.add_task(daily_closes.reprice_pending)
     try:
         # Same lock the auto-sync scheduler takes, so the two never overlap.
         async with user_sync_guard(user_id):
@@ -860,6 +864,7 @@ HISTORIC_PRICE_REFRESHES_PER_MINUTE = int(os.getenv('HISTORIC_PRICE_REFRESHES_PE
     dependencies=[Depends(rate_limited("heavy"))],
 )
 async def refresh_historic_prices(
+    background_tasks: BackgroundTasks,
     current_user: User = Depends(require_not_guest),
     db: Session = Depends(get_db),
 ):
@@ -873,6 +878,9 @@ async def refresh_historic_prices(
     unreachable at the time) and asks again even for days that were found empty
     recently. `historic_prices.unavailable` lists what still cannot be priced
     and why; such trades keep an unknown USD value, never a guessed one.
+
+    Prices stored here are shared: other accounts whose history they price are
+    valued again after this response has been sent, never as part of it.
     """
     user_id = current_user.id
     release_db(db)  # no pooled connection is held while Binance is called
@@ -882,6 +890,7 @@ async def refresh_historic_prices(
     report = await run_sync(daily_closes.ensure_user_closes, user_id, (), None, True)
     # Always: closes another account's refresh stored count for this one too.
     await run_in_threadpool(daily_closes.reprice_user, user_id)
+    background_tasks.add_task(daily_closes.reprice_pending)
     return {"success": True, "historic_prices": report, "recomputed": True}
 
 

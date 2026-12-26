@@ -23,22 +23,34 @@ again; `POST /api/trades/historic-prices/refresh` does it on demand).
 Nothing here holds a database connection while it waits on the network: the
 plan is read and the session closed, the candles are fetched, and a second
 short session stores them.
+
+A fiat currency (TRY, BRL, ...) has no XXXUSDT market; where Binance quotes the
+dollar IN it (USDTTRY) the close is read from that market and stored inverted
+(1 / close), with a `source` that says so ("binance:1/USDTTRY").
+
+Closes are stored per asset, so a fetch made for one user also prices other
+users' history. Analytics read them at once; what is RECORDED per user
+(`Trade.realized_pnl_usd`, ledger holdings) is derived again by
+`reprice_pending`, which runs after the response (a background task) and from
+the worker, never inside the request that fetched. See "Other accounts" below.
 """
 import logging
 import os
+import re
 from dataclasses import dataclass
 from datetime import date, datetime, time, timedelta, timezone
-from decimal import Decimal, InvalidOperation
+from decimal import ROUND_HALF_UP, Decimal, InvalidOperation
 from typing import Any, Callable, Dict, Iterable, List, Optional, Tuple
 
 from binance.exceptions import BinanceAPIException
-from sqlalchemy import func
+from sqlalchemy import func, text
 from sqlalchemy.dialects.postgresql import insert as pg_insert
 from sqlalchemy.orm import Session
 
 from core.redis_client import redis_client
 from database.connection import SessionLocal
 from database.models import Asset, HistoricDailyClose, Trade, Transfer
+from services.analytics.historic_prices import PRICE_MAX_GAP
 from services.analytics.symbols import USD_QUOTE_ASSETS
 
 logger = logging.getLogger(__name__)
@@ -71,6 +83,33 @@ KLINE_LIMIT = 1000
 KLINE_WEIGHT = 2
 # The USD market an asset's price is read from, in order of preference.
 PRICE_QUOTES = ("USDT", "BUSD", "USDC")
+
+# Assets Binance prices the dollar IN (USDTTRY) instead of quoting them in
+# dollars: fiat currencies and fiat-pegged tokens. Only for these is the
+# inverse market tried, after the direct ones (EUR has EURUSDT and never gets
+# that far), so a coin Binance never listed costs three requests, not six.
+_DEFAULT_INVERSE_ASSETS = (
+    "EUR,TRY,BRL,GBP,AUD,RUB,UAH,NGN,ZAR,PLN,RON,ARS,JPY,MXN,CZK,COP,BIDR,IDRT,EURI,AEUR"
+)
+INVERSE_ASSETS = frozenset(
+    part.strip().upper()
+    for part in (os.getenv("HISTORIC_PRICE_INVERSE_ASSETS") or _DEFAULT_INVERSE_ASSETS).split(",")
+    if part.strip()
+)
+# historic_daily_closes.close_usd is DECIMAL(20, 8): an inverted close is
+# rounded to that here, half up, so what is stored does not depend on the
+# database's rounding. (A currency worth under 0.000000005 USD has no close.)
+_CLOSE_QUANTUM = Decimal("0.00000001")
+
+# Other accounts repriced by one `reprice_pending` run; the rest stay queued.
+REPRICE_USERS_PER_RUN = _env_int("HISTORIC_PRICE_REPRICE_USERS_PER_RUN", 20, 1)
+# Stored stretches one run turns into affected accounts (three reads each).
+_FANOUT_PER_RUN = 50
+_FANOUT_KEY = "histclose:fanout"            # list of "asset_id:first_day:last_day:user_id"
+_PENDING_KEY = "histclose:reprice:pending"  # set of user ids
+# Queued work nobody collected is dropped after this long; the account is then
+# repriced the old way, by its own next write, import or refresh.
+_QUEUE_TTL_SECONDS = 7 * 24 * 3600
 
 _INVALID_SYMBOL = -1121
 _RATE_LIMIT_CODES = {-1003, -1015}
@@ -213,29 +252,101 @@ class _Stop(Exception):
     """Stop the whole run: Binance told us to back off."""
 
 
-def _fetch_run(client, run: Run, pairs: Dict[str, Optional[str]], budget: Dict[str, int],
-               charge: Optional[Callable[[int], None]]) -> Tuple[Dict[date, Decimal], Optional[str], Optional[str]]:
-    """Candles for one run. Returns ({day: close}, pair used, reason it stopped
-    early or None). Raises `_Stop` on a rate limit."""
+# A market an asset's USD price is read from: (Binance pair, inverted). Inverted
+# means the pair quotes the dollar in the asset (USDTTRY), so the asset's price
+# is 1 / close.
+Market = Tuple[str, bool]
+
+_SOURCE_RE = re.compile(r"^binance:(1/)?([A-Z0-9]+)$")
+
+
+def markets_for(symbol: str) -> List[Market]:
+    """The markets to try for an asset, in order: the direct ones, then, for a
+    fiat currency, the inverse ones."""
+    markets: List[Market] = [(symbol + quote, False) for quote in PRICE_QUOTES]
+    if symbol in INVERSE_ASSETS:
+        markets.extend((quote + symbol, True) for quote in PRICE_QUOTES)
+    return markets
+
+
+def market_source(market: Market) -> str:
+    """`historic_daily_closes.source` of a close read from `market`."""
+    pair, inverted = market
+    return f"binance:{'1/' if inverted else ''}{pair}"
+
+
+def _market_of_source(source: Optional[str]) -> Optional[Market]:
+    match = _SOURCE_RE.match(source or "")
+    return (match.group(2), bool(match.group(1))) if match else None
+
+
+def _stored_markets(db: Session, asset_ids: Iterable[int]) -> Dict[int, Market]:
+    """{asset id: the market its newest stored close came from}, so the search
+    starts with the market that answered before. Blocking."""
+    ids = sorted({asset_id for asset_id in asset_ids if asset_id is not None})
+    if not ids:
+        return {}
+    rows = (
+        db.query(HistoricDailyClose.asset_id, HistoricDailyClose.source)
+        .filter(HistoricDailyClose.asset_id.in_(ids), HistoricDailyClose.source.like("binance:%"))
+        .distinct(HistoricDailyClose.asset_id)
+        .order_by(HistoricDailyClose.asset_id, HistoricDailyClose.day.desc())
+        .all()
+    )
+    found = {}
+    for asset_id, source in rows:
+        market = _market_of_source(source)
+        if market is not None:
+            found[asset_id] = market
+    return found
+
+
+def _usd_close(raw: Decimal, inverted: bool) -> Optional[Decimal]:
+    """The asset's USD close from a candle's close; None when it is not a price."""
+    if raw <= 0:
+        return None
+    if not inverted:
+        return raw
+    close = (Decimal(1) / raw).quantize(_CLOSE_QUANTUM, rounding=ROUND_HALF_UP)
+    return close if close > 0 else None
+
+
+def _fetch_run(client, run: Run, pairs: Dict[str, Optional[Market]], budget: Dict[str, int],
+               charge: Optional[Callable[[int], None]],
+               hints: Optional[Dict[str, Market]] = None,
+               ) -> Tuple[Dict[date, Decimal], Optional[Market], Optional[str]]:
+    """Candles for one run. Returns ({day: USD close}, market used, reason it
+    stopped early or None). Raises `_Stop` on a rate limit.
+
+    `pairs` remembers, for this refresh, the market that answered for an asset
+    (None: it has none). `hints` are markets that answered on an earlier day;
+    one is tried first, and the usual search follows if it no longer exists."""
     closes: Dict[date, Decimal] = {}
     start = run.start
     end_ms = _ms(run.end + timedelta(days=1)) - 1
-    candidates = [pairs[run.symbol]] if pairs.get(run.symbol) else [run.symbol + quote for quote in PRICE_QUOTES]
     if run.symbol in pairs and pairs[run.symbol] is None:
         return closes, None, "not_listed_on_binance"
+    if pairs.get(run.symbol):
+        candidates = [pairs[run.symbol]]
+    else:
+        candidates = markets_for(run.symbol)
+        hint = (hints or {}).get(run.symbol)
+        if hint in candidates:
+            candidates.remove(hint)
+            candidates.insert(0, hint)
 
-    pair = None
+    market: Optional[Market] = None
     while start <= run.end:
-        if budget["calls"] >= MAX_CALLS:
-            return closes, pair, "call_limit_reached"
         klines = None
-        for candidate in ([pair] if pair else candidates):
+        for candidate in ([market] if market else candidates):
+            if budget["calls"] >= MAX_CALLS:
+                return closes, market, "call_limit_reached"
             budget["calls"] += 1
             if charge is not None:
                 charge(KLINE_WEIGHT)
             try:
                 klines = client.get_klines(
-                    symbol=candidate, interval=KLINE_INTERVAL, startTime=_ms(start), endTime=end_ms,
+                    symbol=candidate[0], interval=KLINE_INTERVAL, startTime=_ms(start), endTime=end_ms,
                     limit=KLINE_LIMIT,
                 )
             except BinanceAPIException as e:
@@ -244,57 +355,60 @@ def _fetch_run(client, run: Run, pairs: Dict[str, Optional[str]], budget: Dict[s
                 if e.code in _RATE_LIMIT_CODES or getattr(e, "status_code", None) in (418, 429):
                     raise _Stop()
                 raise
-            pair = candidate
+            market = candidate
             break
-        if pair is None:
+        if market is None:
             pairs[run.symbol] = None
             return closes, None, "not_listed_on_binance"
-        pairs[run.symbol] = pair
+        pairs[run.symbol] = market
 
         last_day = None
         for kline in klines or []:
             try:
                 day = datetime.fromtimestamp(int(kline[0]) / 1000, tz=timezone.utc).date()
-                close = Decimal(str(kline[4]))
-            except (IndexError, TypeError, ValueError, InvalidOperation):
+                close = _usd_close(Decimal(str(kline[4])), market[1])
+            except (IndexError, TypeError, ValueError, InvalidOperation, ArithmeticError):
                 continue
             if day < run.start or day > run.end:
                 continue
             last_day = day if last_day is None or day > last_day else last_day
-            if close > 0:
+            if close is not None:
                 closes[day] = close
         if last_day is None or len(klines) < KLINE_LIMIT:
             break  # Binance has nothing more in this stretch
         start = last_day + timedelta(days=1)
-    return closes, pair, None
+    return closes, market, None
 
 
-def _store(db: Session, fetched: List[Tuple[Run, str, Dict[date, Decimal]]]) -> int:
-    """Insert fetched closes; rows already there are left alone. Commits."""
+def _store(db: Session, fetched: List[Tuple[Run, Market, Dict[date, Decimal]]]) -> Dict[int, List[date]]:
+    """Insert fetched closes; rows already there are left alone. Commits.
+    Returns {asset id: the days that were actually inserted}."""
     from api.portfolio_sync import get_or_create_asset
 
-    stored = 0
     asset_ids: Dict[str, int] = {}
     rows = []
-    for run, pair, closes in fetched:
+    for run, market, closes in fetched:
         if not closes:
             continue
         if run.symbol not in asset_ids:
             asset_ids[run.symbol] = run.asset_id or get_or_create_asset(db, run.symbol).id
+        source = market_source(market)
         rows.extend(
-            {"asset_id": asset_ids[run.symbol], "day": day, "close_usd": close, "source": f"binance:{pair}"}
+            {"asset_id": asset_ids[run.symbol], "day": day, "close_usd": close, "source": source}
             for day, close in closes.items()
         )
     table = HistoricDailyClose.__table__
     statement = (
         pg_insert(table)
         .on_conflict_do_nothing(index_elements=["asset_id", "day"])
-        .returning(table.c.asset_id)
+        .returning(table.c.asset_id, table.c.day)
     )
+    inserted: Dict[int, List[date]] = {}
     for start in range(0, len(rows), _STORE_CHUNK):
-        stored += len(db.execute(statement, rows[start:start + _STORE_CHUNK]).all())
+        for asset_id, day in db.execute(statement, rows[start:start + _STORE_CHUNK]).all():
+            inserted.setdefault(asset_id, []).append(day)
     db.commit()
-    return stored
+    return inserted
 
 
 def _unavailable(run: Run, reason: str) -> Dict[str, Any]:
@@ -351,6 +465,8 @@ def ensure_user_closes(
         db = SessionLocal()
         try:
             runs = missing_runs(db, user_needs(db, user_id, extra), yesterday(now))
+            by_id = _stored_markets(db, (run.asset_id for run in runs)) if runs and FETCH_ENABLED else {}
+            hints = {run.symbol: by_id[run.asset_id] for run in runs if run.asset_id in by_id}
         finally:
             db.close()
         if not runs:
@@ -369,7 +485,7 @@ def ensure_user_closes(
             else:
                 todo.append(run)
 
-        fetched: List[Tuple[Run, str, Dict[date, Decimal]]] = []
+        fetched: List[Tuple[Run, Market, Dict[date, Decimal]]] = []
         if todo:
             client = None
             try:
@@ -385,7 +501,7 @@ def ensure_user_closes(
                 unavailable.extend(_unavailable(run, "binance_unavailable") for run in todo)
 
             if client is not None:
-                pairs: Dict[str, Optional[str]] = {}
+                pairs: Dict[str, Optional[Market]] = {}
                 budget = {"calls": 0}
                 failed: set = set()
                 stopped = False
@@ -397,7 +513,7 @@ def ensure_user_closes(
                         unavailable.append(_unavailable(run, "binance_unavailable"))
                         continue
                     try:
-                        closes, pair, reason = _fetch_run(client, run, pairs, budget, charge)
+                        closes, market, reason = _fetch_run(client, run, pairs, budget, charge, hints)
                     except _Stop:
                         stopped = True
                         unavailable.append(_unavailable(run, "rate_limited"))
@@ -409,7 +525,7 @@ def ensure_user_closes(
                         unavailable.append(_unavailable(run, "binance_unavailable"))
                         continue
                     if closes:
-                        fetched.append((run, pair, closes))
+                        fetched.append((run, market, closes))
                     for part in _remaining(run, closes):
                         if reason == "call_limit_reached":
                             unavailable.append(_unavailable(part, reason))
@@ -422,13 +538,17 @@ def ensure_user_closes(
         if fetched:
             db = SessionLocal()
             try:
-                report["stored_days"] = _store(db, fetched)
+                inserted = _store(db, fetched)
             except Exception:
                 db.rollback()
                 raise
             finally:
                 db.close()
-            report["assets"] = sorted({run.symbol for run, _pair, _closes in fetched})
+            report["stored_days"] = sum(len(days) for days in inserted.values())
+            report["assets"] = sorted({run.symbol for run, _market, _closes in fetched})
+            # Other accounts whose history these days price are found and
+            # repriced later (`reprice_pending`), not here: this may be a request.
+            _queue_fanout(inserted, user_id)
     except Exception as e:
         logger.warning("Historic prices: refresh for user %s failed (%s)", user_id, type(e).__name__)
         report["status"] = "failed"
@@ -453,16 +573,28 @@ async def ensure_user_closes_async(user_id: int, extra: Iterable[Need] = (), cli
 
 # ── After the closes changed ────────────────────────────────────────────────
 
-def reprice_user(user_id: int) -> None:
+def reprice_user(user_id: int, wait: bool = True) -> bool:
     """Replay one user's ledger with the prices now stored: realized P&L is
     rewritten and, for a ledger-mode account, the holdings rebuilt. Blocking;
-    uses its own session and takes the ledger lock."""
+    uses its own session and takes the ledger lock.
+
+    `wait=False` does not queue behind a ledger write of that user that is in
+    progress: it returns False, having done nothing. True otherwise."""
     from core.cache import bump_user_version
-    from services.ledger.holdings import apply_trade_list_change, holdings_mode, take_ledger_lock
+    from services.ledger.holdings import (
+        _LEDGER_LOCK_NAMESPACE, apply_trade_list_change, holdings_mode, take_ledger_lock,
+    )
 
     db = SessionLocal()
     try:
-        take_ledger_lock(db, user_id)
+        if wait:
+            take_ledger_lock(db, user_id)
+        elif not db.execute(
+            text("SELECT pg_try_advisory_xact_lock(:namespace, :user_id)"),
+            {"namespace": _LEDGER_LOCK_NAMESPACE, "user_id": int(user_id)},
+        ).scalar():
+            db.rollback()
+            return False
         apply_trade_list_change(db, user_id, holdings_mode(db, user_id))
         db.commit()
     except Exception:
@@ -471,16 +603,171 @@ def reprice_user(user_id: int) -> None:
     finally:
         db.close()
     bump_user_version(user_id)
+    return True
+
+
+# ── Other accounts ──────────────────────────────────────────────────────────
+#
+# Days stored for one user's refresh price everyone's history. What is recorded
+# per user is brought up to date in two steps, both outside the request and
+# outside every lock of the user whose refresh fetched:
+#
+# 1. `ensure_user_closes` only notes WHAT was stored (asset, first and last new
+#    day, who asked): one Redis push per asset. Nothing is noted when no row was
+#    inserted, so repeating a refresh queues nothing.
+# 2. `reprice_pending` turns notes into the accounts they concern (accounts
+#    with a trade quoted in the asset, a fee charged in it or a deposit stored
+#    without a USD value, within the pricing gap of the new days; not the
+#    account that asked, which its own path reprices) and replays up to
+#    `REPRICE_USERS_PER_RUN` of them, each in its own transaction under its own
+#    ledger lock, bumping its cache version. An account busy with a write of
+#    its own is put back, not waited for.
+#
+# It runs as a background task after the responses of the ledger writes, the
+# trade and transfer imports and the refresh route, and once per pass of the
+# worker's auto-sync loop, which is also what collects whatever a run left
+# over. Replaying is idempotent (only changed rows are written), so an account
+# queued twice, or repriced by its own write meanwhile, costs one wasted replay.
+# The queue lives in Redis and fails open: when it is lost, an account is
+# repriced as before, by its own next write, import or refresh.
+
+def _redis(op: Callable[[Any], Any], default: Any = None) -> Any:
+    try:
+        return redis_client._run(op)
+    except Exception:
+        return default
+
+
+def _queue_fanout(inserted: Dict[int, List[date]], user_id: int) -> None:
+    """Note the newly stored days of each asset for `reprice_pending`. Never raises."""
+    items = [
+        f"{asset_id}:{min(days).isoformat()}:{max(days).isoformat()}:{int(user_id)}"
+        for asset_id, days in sorted(inserted.items()) if days
+    ]
+    if not items:
+        return
+
+    def push(r):
+        r.rpush(_FANOUT_KEY, *items)
+        r.expire(_FANOUT_KEY, _QUEUE_TTL_SECONDS)
+
+    _redis(push)
+
+
+def affected_users(db: Session, asset_id: int, first_day: date, last_day: date,
+                   except_user: Optional[int] = None) -> List[int]:
+    """The users whose history has an amount in this asset that closes of
+    [first_day, last_day] can price: a trade quoted in it, a fee charged in it
+    or a completed deposit or withdrawal stored without a USD value, at a
+    moment within `PRICE_MAX_GAP` of one of those days' closing times.
+    Blocking."""
+    # Closing time of a day is 00:00 UTC of the next; the columns are naive UTC.
+    start = datetime.combine(first_day, time.min) + timedelta(days=1) - PRICE_MAX_GAP
+    end = datetime.combine(last_day, time.min) + timedelta(days=1) + PRICE_MAX_GAP
+    symbol = db.query(Asset.symbol).filter(Asset.id == asset_id).scalar()
+    found = set()
+    queries = [
+        db.query(Trade.user_id).filter(
+            Trade.quote_asset_id == asset_id, Trade.executed_at >= start, Trade.executed_at <= end),
+        db.query(Transfer.user_id).filter(
+            Transfer.asset_id == asset_id, Transfer.status == "completed", Transfer.usd_value.is_(None),
+            Transfer.occurred_at >= start, Transfer.occurred_at <= end),
+    ]
+    if symbol:
+        queries.append(db.query(Trade.user_id).filter(
+            Trade.commission_asset == symbol, Trade.commission > 0,
+            Trade.executed_at >= start, Trade.executed_at <= end))
+    for query in queries:
+        found.update(user_id for (user_id,) in query.distinct().all())
+    found.discard(except_user)
+    return sorted(found)
+
+
+def _expand_fanout() -> None:
+    """Turn queued notes into queued user ids. A note that cannot be read is
+    dropped; one whose lookup fails goes back to the end of the queue."""
+    db = None
+    try:
+        for _ in range(_FANOUT_PER_RUN):
+            item = _redis(lambda r: r.lpop(_FANOUT_KEY))
+            if item is None:
+                return
+            try:
+                asset_id, first, last, asked_by = str(item).split(":")
+                asset_id, asked_by = int(asset_id), int(asked_by)
+                first, last = date.fromisoformat(first), date.fromisoformat(last)
+            except ValueError:
+                continue
+            try:
+                db = db or SessionLocal()
+                users = affected_users(db, asset_id, first, last, asked_by)
+                db.rollback()
+            except Exception:
+                _redis(lambda r: r.rpush(_FANOUT_KEY, item))
+                raise
+            if users:
+                def add(r, users=users):
+                    r.sadd(_PENDING_KEY, *users)
+                    r.expire(_PENDING_KEY, _QUEUE_TTL_SECONDS)
+
+                _redis(add)
+    finally:
+        if db is not None:
+            db.close()
+
+
+def reprice_pending(limit: Optional[int] = None) -> Dict[str, int]:
+    """Reprice accounts whose history is priced by closes that another
+    account's refresh stored (see above). Blocking; never raises.
+
+    At most `limit` (default `REPRICE_USERS_PER_RUN`) accounts per call; the
+    rest stay queued for the next call. Returns counts: `repriced`, `busy`
+    (put back: a write of theirs was in progress), `failed` (dropped; logged)
+    and `remaining` (still queued)."""
+    summary = {"repriced": 0, "busy": 0, "failed": 0, "remaining": 0}
+    try:
+        _expand_fanout()
+        busy: List[int] = []
+        for _ in range(REPRICE_USERS_PER_RUN if limit is None else max(0, limit)):
+            raw = _redis(lambda r: r.spop(_PENDING_KEY))
+            if raw is None:
+                break
+            try:
+                user_id = int(raw)
+            except (TypeError, ValueError):
+                continue
+            try:
+                if reprice_user(user_id, wait=False):
+                    summary["repriced"] += 1
+                else:
+                    busy.append(user_id)
+            except Exception as e:
+                summary["failed"] += 1
+                logger.warning("Historic prices: repricing user %s failed (%s)", user_id, type(e).__name__)
+        if busy:
+            summary["busy"] = len(busy)
+
+            def put_back(r):
+                r.sadd(_PENDING_KEY, *busy)
+                r.expire(_PENDING_KEY, _QUEUE_TTL_SECONDS)
+
+            _redis(put_back)
+        summary["remaining"] = int(_redis(lambda r: r.scard(_PENDING_KEY), 0) or 0)
+    except Exception as e:
+        logger.warning("Historic prices: repricing other accounts failed (%s)", type(e).__name__)
+    return summary
 
 
 def refresh_after_write(user_id: int) -> None:
     """Background task for the ledger write routes (manual trades, CSV import,
     manual transfers): runs after the response has been sent, so the write
     never waits on Binance. When closes were stored, the user's realized P&L
-    (and ledger holdings) are derived again with them. Never raises."""
+    (and ledger holdings) are derived again with them, and then those of the
+    other accounts the same closes price (`reprice_pending`). Never raises."""
     try:
         report = ensure_user_closes(user_id)
         if report.get("stored_days"):
             reprice_user(user_id)
     except Exception as e:
         logger.warning("Historic prices: refresh after a write failed for user %s (%s)", user_id, type(e).__name__)
+    reprice_pending()

@@ -546,26 +546,387 @@ def test_the_refresh_route_is_rate_limited_per_user(client, db, user, other_user
     assert client.post(REFRESH_URL, headers=other_user.headers).status_code == 200
 
 
-def test_one_accounts_refresh_asks_only_for_its_own_needs_and_reprices_only_itself(
-        client, db, user, other_user, candles):
+def test_one_accounts_refresh_asks_only_for_its_own_needs_and_reprices_whom_it_priced(
+        client, db, user, other_user, make_user, candles):
+    # Three accounts. `user` and `other_user` made the same BNB-quoted round
+    # trip (5 x 200 = 1000 in, 6 x 300 = 1800 out, +800); `other_user` also
+    # has a BTC-quoted trade, and `third` only BTC-quoted ones.
+    third = make_user()
     exchange_trade(db, user, "ETHBNB", "ETH", "BNB", "BUY", "10", "0.5", at(day_of(400), 15))
     my_sale = exchange_trade(db, user, "ETHBNB", "ETH", "BNB", "SELL", "10", "0.6", at(day_of(390), 15))
     exchange_trade(db, other_user, "SOLBTC", "SOL", "BTC", "BUY", "1", "0.05", at(day_of(400), 15))
     exchange_trade(db, other_user, "ETHBNB", "ETH", "BNB", "BUY", "10", "0.5", at(day_of(400), 15))
     their_sale = exchange_trade(db, other_user, "ETHBNB", "ETH", "BNB", "SELL", "10", "0.6", at(day_of(390), 15))
+    exchange_trade(db, third, "ETHBTC", "ETH", "BTC", "BUY", "1", "0.05", at(day_of(400), 15))
+    third_sale = exchange_trade(db, third, "ETHBTC", "ETH", "BTC", "SELL", "1", "0.06", at(day_of(390), 15))
     candles.add("BNBUSDT", day_of(400), ["200"])
     candles.add("BNBUSDT", day_of(390), ["300"])
     candles.add("BTCUSDT", day_of(400), ["20000"])
     their_version = user_version(other_user.id)
+    third_version = user_version(third.id)
 
     refresh(client, user)
 
-    assert {call["symbol"] for call in candles.calls} == {"BNBUSDT"}   # BTC is the other account's need
+    assert {call["symbol"] for call in candles.calls} == {"BNBUSDT"}   # BTC is the other accounts' need
     assert realized_of(db, my_sale.id) == Decimal("800")
-    # The other account's stored figures and caches are its own: untouched
-    # until it writes, imports or asks for a refresh itself.
-    assert realized_of(db, their_sale.id) is None
+    # The BNB closes this refresh stored price the other account's BNB trades
+    # too: its recorded figure is derived again (after the response) and its
+    # cached results are dropped.
+    assert realized_of(db, their_sale.id) == Decimal("800")
+    assert user_version(other_user.id) != their_version
+    # The third account has nothing in BNB: untouched, and BTC was never asked for.
+    assert realized_of(db, third_sale.id) is None
+    assert user_version(third.id) == third_version
+    assert closes(db, "BTC") == {}
+    assert pending_reprices() == (0, 0)
+
+    # Nothing new is stored by asking again, so nobody else is replayed again.
+    their_version = user_version(other_user.id)
+    assert refresh(client, user)["historic_prices"]["stored_days"] == 0
     assert user_version(other_user.id) == their_version
 
-    refresh(client, other_user)
-    assert realized_of(db, their_sale.id) == Decimal("800")
+    refresh(client, third)   # its own refresh asks for BTC, which has no candle for the sale
+    assert realized_of(db, third_sale.id) is None
+
+
+# ── Closes fetched for one account reach the others ─────────────────────────
+
+def pending_reprices():
+    """(notes of stored days not yet turned into accounts, accounts queued)."""
+    return (
+        daily_closes._redis(lambda r: r.llen(daily_closes._FANOUT_KEY), 0),
+        daily_closes._redis(lambda r: r.scard(daily_closes._PENDING_KEY), 0),
+    )
+
+
+def bnb_round_trip_rows(db, account):
+    """The round trip of `old_bnb_round_trip` as imported rows; the sale's id."""
+    exchange_trade(db, account, "ETHBNB", "ETH", "BNB", "BUY", "10", "0.5", at(day_of(400), 15))
+    return exchange_trade(db, account, "ETHBNB", "ETH", "BNB", "SELL", "10", "0.6", at(day_of(390), 15)).id
+
+
+def test_a_write_by_one_account_prices_another_accounts_old_trades(client, db, user, other_user, make_user, candles):
+    # B holds an old BNB-quoted round trip nobody could price. A then enters a
+    # BNB-quoted trade of its own on the day of B's sale; the write's background
+    # refresh fetches BNB from the day before A's trade on, which is where
+    # B's sale is. B's buy (ten days earlier) is not in A's range.
+    #   B: buy 10 ETH for 5 BNB (unpriced), sell 10 ETH for 6 BNB at 300 = 1800
+    #      -> still unknown: the cost of the buy is not known.
+    their_sale = bnb_round_trip_rows(db, other_user)
+    third = make_user()
+    exchange_trade(db, third, "ETHUSDT", "ETH", "USDT", "BUY", "1", "100", at(day_of(400), 15))
+    third_sale = exchange_trade(db, third, "ETHUSDT", "ETH", "USDT", "SELL", "1", "150", at(day_of(390), 15))
+    recompute_realized_pnl(db, third.id)
+    db.commit()
+    candles.add("BNBUSDT", day_of(400), ["200"])
+    candles.add("BNBUSDT", day_of(390), ["300"])
+    their_version, third_version = user_version(other_user.id), user_version(third.id)
+
+    post_trade(client, user, "ETHBNB", "BUY", "1", "0.5", at(day_of(390), 15))
+
+    assert closes(db, "BNB") == {day_of(390): Decimal("300")}   # A's need starts the day before its trade
+    assert realized_of(db, their_sale) is None                    # B's buy is still unpriced...
+    assert user_version(other_user.id) != their_version           # ...but B was replayed: its analytics changed
+    assert user_version(third.id) == third_version                # a dollar-only account is left alone
+    assert realized_of(db, third_sale.id) == Decimal("50")
+
+    # A enters an older trade: now the day of B's buy is fetched as well.
+    #   B: cost 5 x 200 = 1000, proceeds 6 x 300 = 1800 -> +800
+    their_version = user_version(other_user.id)
+    post_trade(client, user, "ETHBNB", "BUY", "1", "0.5", at(day_of(400), 15))
+
+    assert closes(db, "BNB") == {day_of(400): Decimal("200"), day_of(390): Decimal("300")}
+    assert realized_of(db, their_sale) == Decimal("800")
+    assert user_version(other_user.id) != their_version
+    assert user_version(third.id) == third_version
+    assert_money(trade_based(client, other_user)["realized_pnl"], "800")   # recorded == replayed
+    assert pending_reprices() == (0, 0)
+
+
+def test_only_accounts_with_an_amount_near_the_new_days_are_affected(db, user, other_user, make_user):
+    # Closes stored for days 400..390 back price moments from 48 h before the
+    # first closing time (00:00 of day 399) to 48 h after the last (00:00 of
+    # day 389): that is 00:00 of day 401 to 00:00 of day 387.
+    bnb = asset(db, "BNB").id
+    quoted, fee_payer, depositor, valued, outside, dollars = (make_user() for _ in range(6))
+    exchange_trade(db, quoted, "ETHBNB", "ETH", "BNB", "BUY", "1", "0.5", at(day_of(395), 15))
+    exchange_trade(db, fee_payer, "BTCUSDT", "BTC", "USDT", "BUY", "1", "100", at(day_of(401), 1),
+                   commission=Decimal("0.01"), commission_asset="BNB")
+    exchange_transfer(db, depositor, "BNB", "deposit", "2", at(day_of(388), 23))
+    exchange_transfer(db, valued, "BNB", "deposit", "2", at(day_of(395), 15), usd_value=Decimal("40"))
+    exchange_trade(db, outside, "ETHBNB", "ETH", "BNB", "BUY", "1", "0.5", at(day_of(402), 23))   # an hour too early
+    exchange_trade(db, outside, "ETHBNB", "ETH", "BNB", "BUY", "1", "0.5", at(day_of(387), 1))    # an hour too late
+    exchange_trade(db, dollars, "BNBUSDT", "BNB", "USDT", "BUY", "1", "300", at(day_of(395), 15)) # BNB is the base
+    exchange_trade(db, user, "ETHBNB", "ETH", "BNB", "BUY", "1", "0.5", at(day_of(395), 15))
+
+    found = daily_closes.affected_users(db, bnb, day_of(400), day_of(390), except_user=user.id)
+
+    assert found == sorted([quoted.id, fee_payer.id, depositor.id])
+
+
+def test_the_reprice_cap_leaves_the_rest_queued_for_the_next_pass(
+        client, db, user, other_user, make_user, candles, monkeypatch):
+    # A's refresh stores BNB closes that price two other accounts; one run may
+    # reprice one. The other stays queued and the next pass (any later
+    # background run, or the worker's loop) reprices it.
+    monkeypatch.setattr(daily_closes, "REPRICE_USERS_PER_RUN", 1)
+    third = make_user()
+    mine = bnb_round_trip_rows(db, user)
+    sales = {other_user.id: bnb_round_trip_rows(db, other_user), third.id: bnb_round_trip_rows(db, third)}
+    versions = {account_id: user_version(account_id) for account_id in sales}
+    candles.add("BNBUSDT", day_of(400), ["200"])
+    candles.add("BNBUSDT", day_of(390), ["300"])
+
+    refresh(client, user)
+
+    assert realized_of(db, mine) == Decimal("800")
+    done = [account_id for account_id, sale in sales.items() if realized_of(db, sale) == Decimal("800")]
+    waiting = [account_id for account_id, sale in sales.items() if realized_of(db, sale) is None]
+    assert len(done) == 1 and len(waiting) == 1
+    assert user_version(done[0]) != versions[done[0]]
+    assert user_version(waiting[0]) == versions[waiting[0]]
+    assert pending_reprices() == (0, 1)
+
+    # The worker's pass: exactly what AutoSyncScheduler.run_forever does between ticks.
+    import asyncio
+    from services.scheduler.auto_sync import AutoSyncScheduler
+
+    asyncio.run(AutoSyncScheduler()._reprice_pending())
+
+    assert realized_of(db, sales[waiting[0]]) == Decimal("800")   # 6 x 300 - 5 x 200
+    assert user_version(waiting[0]) != versions[waiting[0]]
+    assert pending_reprices() == (0, 0)
+    assert daily_closes.reprice_pending() == {"repriced": 0, "busy": 0, "failed": 0, "remaining": 0}
+
+
+def test_an_account_in_the_middle_of_a_write_is_put_back_not_waited_for(client, db, user, other_user, candles):
+    from sqlalchemy import text
+    from services.ledger.holdings import _LEDGER_LOCK_NAMESPACE
+
+    bnb_round_trip_rows(db, user)
+    their_sale = bnb_round_trip_rows(db, other_user)
+    candles.add("BNBUSDT", day_of(400), ["200"])
+    candles.add("BNBUSDT", day_of(390), ["300"])
+    # The other account's ledger lock is held, as by a write of its own in progress.
+    db.execute(text("SELECT pg_advisory_xact_lock(:n, :u)"), {"n": _LEDGER_LOCK_NAMESPACE, "u": other_user.id})
+
+    assert daily_closes.ensure_user_closes(user.id)["stored_days"] == 2
+    assert daily_closes.reprice_pending() == {"repriced": 0, "busy": 1, "failed": 0, "remaining": 1}
+    db.rollback()   # the write ends
+    assert realized_of(db, their_sale) is None
+
+    assert daily_closes.reprice_pending() == {"repriced": 1, "busy": 0, "failed": 0, "remaining": 0}
+    assert realized_of(db, their_sale) == Decimal("800")
+
+
+def test_a_failing_replay_is_dropped_and_does_not_stop_the_others(client, db, user, other_user, make_user,
+                                                                  candles, monkeypatch):
+    third = make_user()
+    bnb_round_trip_rows(db, user)
+    sales = {other_user.id: bnb_round_trip_rows(db, other_user), third.id: bnb_round_trip_rows(db, third)}
+    candles.add("BNBUSDT", day_of(400), ["200"])
+    candles.add("BNBUSDT", day_of(390), ["300"])
+    real = daily_closes.reprice_user
+
+    def flaky(user_id, wait=True):
+        if user_id == third.id:
+            raise RuntimeError("boom")
+        return real(user_id, wait)
+
+    monkeypatch.setattr(daily_closes, "reprice_user", flaky)
+    daily_closes.ensure_user_closes(user.id)
+
+    assert daily_closes.reprice_pending() == {"repriced": 1, "busy": 0, "failed": 1, "remaining": 0}
+    assert realized_of(db, sales[other_user.id]) == Decimal("800")
+    assert realized_of(db, sales[third.id]) is None
+
+    # The dropped account is still priced the way it always was: by its own refresh.
+    monkeypatch.setattr(daily_closes, "reprice_user", real)
+    refresh(client, third)
+    assert realized_of(db, sales[third.id]) == Decimal("800")
+
+
+def test_an_import_when_the_closes_are_already_stored_is_priced_without_asking_binance(
+        client, db, user, other_user, exchange, candles):
+    # Another account's refresh already stored BTC for every day from the day
+    # before the buy up to yesterday: 20000 on the day of the buy, 30000 on
+    # the day of the sale, 25000 on the others.
+    #   buy  1 ETH for 0.05 BTC -> cost     0.05 x 20000 = 1000
+    #   sell 1 ETH for 0.06 BTC -> proceeds 0.06 x 30000 = 1800 -> realized +800
+    btc = asset(db, "BTC").id
+    prices = {30: "20000", 20: "30000"}
+    db.add_all([
+        HistoricDailyClose(asset_id=btc, day=day_of(back), close_usd=Decimal(prices.get(back, "25000")),
+                           source="binance:BTCUSDT")
+        for back in range(31, 0, -1)
+    ])
+    db.commit()
+    account = FakeBinance(balances={"ETH": "0"})
+    account.add_trade("ETHBTC", "BUY", "1", "0.05", at(day_of(30), 15))
+    account.add_trade("ETHBTC", "SELL", "1", "0.06", at(day_of(20), 15))
+    exchange.connect(user, account, auto_sync=False)
+
+    response = client.post("/api/trades/import", params={"symbol": "ETHBTC", "days_back": 40}, headers=user.headers)
+
+    assert response.status_code == 200, response.text
+    assert candles.calls == []
+    assert response.json()["historic_prices"] == {
+        "status": "complete", "stored_days": 0, "requests": 0, "assets": [],
+        "unavailable": [], "unavailable_truncated": False,
+    }
+    db.expire_all()
+    sale = db.query(Trade).filter(Trade.user_id == user.id, Trade.side == "SELL").one()
+    assert sale.realized_pnl_usd == Decimal("800")
+
+    # The same for trades entered by hand: priced in the write itself.
+    post_trade(client, other_user, "ETHBTC", "BUY", "1", "0.05", at(day_of(30), 15))
+    manual = post_trade(client, other_user, "ETHBTC", "SELL", "1", "0.06", at(day_of(20), 15))["trade"]["id"]
+    assert realized_of(db, manual) == Decimal("800")
+    assert candles.calls == []
+
+
+# ── Fiat quotes: priced from the inverse market ─────────────────────────────
+
+def sources(db, symbol: str) -> set:
+    rows = db.query(HistoricDailyClose.source).filter(HistoricDailyClose.asset_id == asset(db, symbol).id)
+    return {source for (source,) in rows.distinct().all()}
+
+
+def test_a_try_quoted_round_trip_is_priced_from_the_inverse_usdttry_candles(client, db, user, candles):
+    # Binance has no TRYUSDT; it quotes the dollar in lira. USDTTRY closed at
+    # 25 on the day of the buy and at 32 on the day of the sale, so one lira
+    # was worth 1/25 = 0.04 and 1/32 = 0.03125 dollars.
+    #   buy  1 BTC for 500,000 TRY -> cost     500000 x 0.04    = 20000
+    #   sell 1 BTC for 800,000 TRY -> proceeds 800000 x 0.03125 = 25000 -> realized +5000
+    # (In lira the trade made 300,000; in dollars 5,000, because the lira fell.)
+    candles.add("USDTTRY", day_of(400), ["25"])
+    candles.add("USDTTRY", day_of(390), ["32"])
+
+    post_trade(client, user, "BTCTRY", "BUY", "1", "500000", at(day_of(400), 15))
+    sale = post_trade(client, user, "BTCTRY", "SELL", "1", "800000", at(day_of(390), 15))["trade"]["id"]
+
+    assert closes(db, "TRY") == {day_of(400): Decimal("0.04"), day_of(390): Decimal("0.03125")}
+    assert sources(db, "TRY") == {"binance:1/USDTTRY"}
+    assert realized_of(db, sale) == Decimal("5000")
+    replayed = trade_based(client, user)
+    assert_money(replayed["realized_pnl"], "5000")          # recorded == replayed
+    assert replayed["non_usd_trades_excluded"] == 0
+    # The direct markets are tried first, then the inverse one; once.
+    assert [call["symbol"] for call in candles.calls] == ["TRYUSDT", "TRYBUSD", "TRYUSDC", "USDTTRY"]
+
+
+def test_inverted_closes_are_stored_once_rounded_and_reused(client, db, user, other_user, candles):
+    # A TRY-quoted trade four days ago needs TRY for the five days before today.
+    # USDTTRY closed at 30, 32, 40, 3 and 7:
+    #   1/30 = 0.0333333333... -> 0.03333333     1/32 = 0.03125     1/40 = 0.025
+    #   1/3  = 0.3333333333... -> 0.33333333     1/7  = 0.142857142857... -> 0.14285714
+    exchange_trade(db, user, "BTCTRY", "BTC", "TRY", "BUY", "1", "500000", days_ago(4))
+    candles.add("USDTTRY", day_of(5), ["30", "32", "40", "3", "7"])
+    charged = []
+
+    first = daily_closes.ensure_user_closes(user.id, charge=charged.append)
+
+    assert first == {
+        "status": "complete", "stored_days": 5, "requests": 4, "assets": ["TRY"],
+        "unavailable": [], "unavailable_truncated": False,
+    }
+    assert charged == [2, 2, 2, 2]   # three direct markets that do not exist, then USDTTRY
+    assert closes(db, "TRY") == {
+        day_of(5): Decimal("0.03333333"), day_of(4): Decimal("0.03125"), day_of(3): Decimal("0.025"),
+        day_of(2): Decimal("0.33333333"), day_of(1): Decimal("0.14285714"),
+    }
+    assert sources(db, "TRY") == {"binance:1/USDTTRY"}
+
+    # Stored: neither this account nor another one with the same need asks again.
+    exchange_trade(db, other_user, "ETHTRY", "ETH", "TRY", "BUY", "1", "90000", days_ago(3))
+    assert daily_closes.ensure_user_closes(user.id)["requests"] == 0
+    assert daily_closes.ensure_user_closes(other_user.id) == {
+        "status": "complete", "stored_days": 0, "requests": 0, "assets": [],
+        "unavailable": [], "unavailable_truncated": False,
+    }
+    assert len(candles.calls) == 4
+
+    # A day goes missing: the market that answered before is asked first, so
+    # filling it takes one request, and the stored value is the same.
+    db.query(HistoricDailyClose).filter(HistoricDailyClose.day == day_of(2)).delete()
+    db.commit()
+    repaired = daily_closes.ensure_user_closes(user.id)
+    assert repaired["stored_days"] == 1 and repaired["requests"] == 1
+    assert candles.calls[-1]["symbol"] == "USDTTRY"
+    assert closes(db, "TRY")[day_of(2)] == Decimal("0.33333333")
+
+    # 800,000 TRY at 13:00 three days ago is nearest the close of that day (0.025): 20,000 dollars.
+    assert history_usd_rate(db)("TRY", at(day_of(3), 13)) * Decimal("800000") == Decimal("20000")
+
+
+def test_a_fiat_currency_with_a_direct_market_is_read_from_it(client, db, user, candles):
+    # EURUSDT exists: the euro is priced like any coin, nothing is inverted.
+    #   buy 1 ETH for 2000 EUR at 1.10 -> 2200;  sell for 2500 EUR at 1.20 -> 3000;  realized +800
+    candles.add("EURUSDT", day_of(400), ["1.10"])
+    candles.add("EURUSDT", day_of(390), ["1.20"])
+    candles.add("USDTEUR", day_of(400), ["9"])   # must never be asked for
+
+    post_trade(client, user, "ETHEUR", "BUY", "1", "2000", at(day_of(400), 15))
+    sale = post_trade(client, user, "ETHEUR", "SELL", "1", "2500", at(day_of(390), 15))["trade"]["id"]
+
+    assert realized_of(db, sale) == Decimal("800")
+    assert sources(db, "EUR") == {"binance:EURUSDT"}
+    assert {call["symbol"] for call in candles.calls} == {"EURUSDT"}
+
+
+def test_a_fiat_currency_with_no_market_at_all_stays_unpriced_and_is_reported(client, db, user, candles):
+    # No UAHUSDT and no USDTUAH (nor the BUSD and USDC ones): nothing to price from.
+    post_trade(client, user, "ETHUAH", "BUY", "1", "60000", at(day_of(4), 15))
+    sale = post_trade(client, user, "ETHUAH", "SELL", "1", "80000", at(day_of(3), 15))["trade"]["id"]
+    asked = [call["symbol"] for call in candles.calls]
+    assert asked == ["UAHUSDT", "UAHBUSD", "UAHUSDC", "USDTUAH", "BUSDUAH", "USDCUAH"]   # the first write only
+
+    report = refresh(client, user)["historic_prices"]
+
+    assert report["status"] == "partial" and report["stored_days"] == 0 and report["requests"] == 6
+    assert report["unavailable"] == [{
+        "asset": "UAH", "from": day_of(5).isoformat(), "to": day_of(1).isoformat(), "days": 5,
+        "reason": "not_listed_on_binance",
+    }]
+    assert realized_of(db, sale) is None
+    replayed = trade_based(client, user)
+    assert_money(replayed["realized_pnl"], "0")
+    assert replayed["non_usd_trades_excluded"] == 2
+    assert closes(db, "UAH") == {}
+
+
+def test_the_inverse_search_respects_the_request_cap(client, db, user, candles, monkeypatch):
+    monkeypatch.setattr(daily_closes, "MAX_CALLS", 3)
+    exchange_trade(db, user, "BTCTRY", "BTC", "TRY", "BUY", "1", "500000", days_ago(4))
+    candles.add("USDTTRY", day_of(5), ["25"] * 5)
+
+    first = daily_closes.ensure_user_closes(user.id)
+
+    # The three direct markets used the whole allowance: reported as the cap,
+    # not as "not listed", and not put on a cooldown.
+    assert len(candles.calls) == 3 and first["requests"] == 3 and first["stored_days"] == 0
+    assert first["unavailable"] == [{
+        "asset": "TRY", "from": day_of(5).isoformat(), "to": day_of(1).isoformat(), "days": 5,
+        "reason": "call_limit_reached",
+    }]
+
+    monkeypatch.setattr(daily_closes, "MAX_CALLS", 4)
+    second = daily_closes.ensure_user_closes(user.id)
+    assert second["status"] == "complete" and second["stored_days"] == 5
+
+
+def test_a_stablecoin_bought_and_sold_for_lira_follows_the_same_replay(client, db, user, candles):
+    # USDTTRY itself: the base is a dollar stablecoin, the quote is lira. The
+    # replay treats it like any pair: the lira leg is valued at the day's
+    # close, and that is the cost of, and later the proceeds for, the USDT.
+    #   buy  1000 USDT for 25,000 TRY, USDTTRY closed at 25 -> cost     25000 / 25 = 1000
+    #   sell 1000 USDT for 32,640 TRY, USDTTRY closed at 32 -> proceeds 32640 / 32 = 1020 -> +20
+    # (Sold 2% above that day's close; at the close itself the result is 0.)
+    candles.add("USDTTRY", day_of(400), ["25"])
+    candles.add("USDTTRY", day_of(390), ["32"])
+
+    post_trade(client, user, "USDTTRY", "BUY", "1000", "25", at(day_of(400), 15))
+    sale = post_trade(client, user, "USDTTRY", "SELL", "1000", "32.64", at(day_of(390), 15))["trade"]["id"]
+
+    assert realized_of(db, sale) == Decimal("20")
+    assert_money(trade_based(client, user)["realized_pnl"], "20")   # recorded == replayed

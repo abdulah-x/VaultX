@@ -605,6 +605,22 @@ class AutoSyncScheduler:
 
         self._backup_task = asyncio.create_task(asyncio.to_thread(run))
 
+    async def _reprice_pending(self) -> None:
+        """Value again the accounts whose history is priced by daily closes
+        another account's sync, import or write stored
+        (services/binance/daily_closes.py). Database work only, no Binance
+        call, so it runs whatever the tick decided; bounded per pass."""
+        if self._stopping():
+            return
+        try:
+            from services.binance import daily_closes
+
+            summary = await asyncio.to_thread(daily_closes.reprice_pending)
+            if summary.get("repriced") or summary.get("failed"):
+                logger.info("Historic prices: other accounts repriced: %s", summary)
+        except Exception as e:
+            logger.warning("Historic prices: repricing pass failed (%s)", type(e).__name__)
+
     async def run_forever(self, install_signals: bool = True) -> bool:
         """Tick until asked to stop. Returns True when runs had to be abandoned
         mid-flight, in which case the caller must not wait for their threads.
@@ -645,6 +661,7 @@ class AutoSyncScheduler:
                 if tick.done() and not tick.cancelled() and tick.exception() is not None:
                     logger.error("Auto-sync tick failed: %r", tick.exception())
                 self._maybe_start_backup()
+                await self._reprice_pending()
                 await self._sleep(config.TICK_SECONDS * random.uniform(0.85, 1.15))
         finally:
             heartbeat.cancel()
