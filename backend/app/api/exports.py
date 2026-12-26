@@ -22,6 +22,7 @@ import csv
 import io
 import logging
 import re
+import threading
 from datetime import datetime, timedelta, timezone
 from decimal import Decimal
 from typing import Optional, Tuple
@@ -29,6 +30,7 @@ from typing import Optional, Tuple
 from fastapi import APIRouter, Depends, Query
 from fastapi.responses import StreamingResponse, Response
 from sqlalchemy.orm import Session
+from starlette.concurrency import run_in_threadpool
 
 from core.dependencies import get_db, get_current_active_user
 from core.errors import APIError, ValidationError
@@ -133,7 +135,14 @@ def _naive(dt: Optional[datetime]) -> Optional[datetime]:
 
 def _trade_rows(db: Session, user_id: int, start: datetime = None, end: datetime = None):
     """Stored trades with start <= executed_at < end."""
-    query = db.query(Trade).filter(Trade.user_id == user_id)
+    # Plain column rows: an export reads thousands of trades and never needs
+    # them as ORM entities.
+    query = db.query(
+        Trade.executed_at, Trade.symbol, Trade.side, Trade.order_type, Trade.quantity,
+        Trade.price, Trade.quote_quantity, Trade.commission, Trade.commission_asset,
+        Trade.realized_pnl_usd, Trade.base_asset_id, Trade.quote_asset_id,
+        Trade.binance_trade_id, Trade.binance_order_id, Trade.status,
+    ).filter(Trade.user_id == user_id)
     if start:
         query = query.filter(Trade.executed_at >= _naive(start))
     if end:
@@ -324,7 +333,7 @@ def _csv_response(columns, rows, filename):
     return StreamingResponse(
         iter([buf.getvalue()]),
         media_type="text/csv",
-        headers={"Content-Disposition": f'attachment; filename="{filename}"'},
+        headers=_attachment(filename),
     )
 
 
@@ -355,7 +364,28 @@ def _column_widths(pdf, columns, rows, total_width: float):
     return [w * scale for w in wanted]
 
 
+PDF_LINE_HEIGHT = 3.5
+# Text that can only ever be laid out as one line when it fits its column:
+# printable ASCII words separated by single spaces. Anything else (line breaks,
+# soft hyphens, runs of spaces, non-ASCII) takes the wrapping path.
+_ONE_LINE_TEXT = re.compile(r"^[\x21-\x7e]+(?: [\x21-\x7e]+)*$")
+# Cells this close (mm) to their column's usable width are measured by the
+# wrapping path instead of being assumed to fit.
+_FIT_TOLERANCE = 0.01
+
+
 def render_pdf(title, columns, rows) -> bytes:
+    """A bordered table, header repeated on every page, cell text wrapped.
+
+    Blocking and CPU-bound: call it from a worker thread.
+
+    Lays the table out directly instead of through `FPDF.table()`. That API
+    renders every cell twice with `multi_cell` (once to measure, once to draw),
+    which made a 5,000-row export take ~13 s. Here a cell that provably fits on
+    one line is drawn with a single `cell()`; only a row that really needs
+    wrapping pays for `multi_cell`. Geometry (column widths, row heights,
+    vertical centring, page breaks) follows the same rules as `FPDF.table()`.
+    """
     from fpdf import FPDF
 
     pdf = FPDF(orientation="L")
@@ -364,31 +394,135 @@ def render_pdf(title, columns, rows) -> bytes:
     pdf.set_font("Helvetica", "B", 14)
     pdf.cell(0, 10, _latin1(title), new_x="LMARGIN", new_y="NEXT")
     pdf.set_font("Helvetica", "", 6)
-    widths = _column_widths(pdf, columns, rows, pdf.w - pdf.l_margin - pdf.r_margin)
-    # table() wraps cell text over as many lines as it needs, breaking inside a
-    # long unspaced identifier such as a txId, and repeats the header per page.
-    with pdf.table(col_widths=tuple(widths), line_height=3.5, text_align="LEFT",
-                   first_row_as_headings=True) as table:
-        header = table.row()
-        for c in columns:
-            header.cell(_latin1(c))
-        for r in rows:
-            row = table.row()
-            for c in columns:
-                row.cell(_latin1(r.get(c, "")))
+    total_width = pdf.w - pdf.l_margin - pdf.r_margin
+    widths = _column_widths(pdf, columns, rows, total_width)
+
+    scale = total_width / sum(widths)
+    col_widths = [w * scale for w in widths]
+    col_x = []
+    offset = 0.0
+    for w in col_widths:
+        col_x.append(offset)
+        offset += w
+    left = pdf.l_margin
+    line = PDF_LINE_HEIGHT
+    usable = [w - 2 * pdf.c_margin - _FIT_TOLERANCE for w in col_widths]
+    one_line = _ONE_LINE_TEXT.match
+
+    def measure(texts, text_widths):
+        """(row height, per-cell text heights or None when every cell is one line)."""
+        for j, text in enumerate(texts):
+            if text and not (one_line(text) and text_widths(text) <= usable[j]):
+                break
+        else:
+            return line, None
+        heights = []
+        y = pdf.y
+        for j, text in enumerate(texts):
+            if not text:
+                heights.append(0)
+            elif one_line(text) and text_widths(text) <= usable[j]:
+                heights.append(line)
+            else:
+                # Measured from the top of the page so the dry run never meets
+                # the page-break trigger.
+                pdf.y = pdf.t_margin
+                heights.append(pdf.multi_cell(
+                    w=col_widths[j], h=line, text=text, max_line_height=line, border=0,
+                    align="L", new_x="RIGHT", new_y="TOP", dry_run=True, output="HEIGHT",
+                ))
+                pdf.y = y
+        return (max(heights) or line), heights
+
+    def draw(texts, row_height, heights):
+        y = pdf.y
+        if heights is None:
+            for j, text in enumerate(texts):
+                pdf.set_xy(left + col_x[j], y)
+                pdf.cell(col_widths[j], line, text, border=1, align="L")
+        else:
+            for j, text in enumerate(texts):
+                x = left + col_x[j]
+                pdf.rect(x, y, col_widths[j], row_height)
+                if text:
+                    # Vertically centred, as FPDF.table() does by default.
+                    pdf.set_xy(x, y + (row_height - heights[j]) / 2)
+                    pdf.multi_cell(
+                        w=col_widths[j], h=line, text=text, max_line_height=line, border=0,
+                        align="L", new_x="RIGHT", new_y="TOP",
+                    )
+        pdf.set_xy(left, y + row_height)
+
+    regular_widths = {}
+
+    def regular_width(text):
+        width = regular_widths.get(text)
+        if width is None:
+            width = regular_widths[text] = pdf.get_string_width(text)
+        return width
+
+    header = [_latin1(c) for c in columns]
+    pdf.set_font("Helvetica", "B", 6)
+    header_height, header_heights = measure(header, pdf.get_string_width)
+
+    def draw_header():
+        pdf.set_font("Helvetica", "B", 6)
+        draw(header, header_height, header_heights)
+        pdf.set_font("Helvetica", "", 6)
+
+    if pdf.will_page_break(header_height):
+        pdf.add_page(same=True)
+    draw_header()
+
+    for r in rows:
+        texts = [_latin1(r.get(c, "")) for c in columns]
+        row_height, heights = measure(texts, regular_width)
+        if pdf.will_page_break(row_height):
+            pdf.add_page(same=True)
+            draw_header()
+        draw(texts, row_height, heights)
     return bytes(pdf.output())  # fpdf2 returns a bytearray
+
+
+def _attachment(filename: str) -> dict:
+    return {"Content-Disposition": f'attachment; filename="{filename}"'}
 
 
 def _pdf_response(title, columns, rows, filename):
     return Response(
         content=render_pdf(title, columns, rows),
         media_type="application/pdf",
-        headers={"Content-Disposition": f'attachment; filename="{filename}"'},
+        headers=_attachment(filename),
     )
 
 
+# Rendering a PDF is pure Python under the GIL: twenty at once take as long in
+# total as twenty in a row, but every one of them then finishes last. A couple
+# at a time per process lets the early ones return early.
+_PDF_RENDER_SLOTS = threading.BoundedSemaphore(2)
+
+
+def _export_response(format: str, title, columns, rows, filename):
+    """Build the download body. Blocking and CPU-bound (the PDF especially):
+    call it from a worker thread, after the database session has been released."""
+    if format == "csv":
+        return _csv_response(columns, rows, filename)
+    with _PDF_RENDER_SLOTS:
+        return _pdf_response(title, columns, rows, filename)
+
+
+def _load_trade_rows(db: Session, user_id: int, start, end):
+    """Read the trades, then give the connection back: nothing after this point
+    (Binance calls, CSV/PDF rendering) needs the database, and a PDF can take
+    seconds to render."""
+    try:
+        return list(_trade_rows(db, user_id, start, end))
+    finally:
+        db.close()
+
+
 @router.get("/export/transactions")
-async def export_transactions(
+def export_transactions(
     format: str = Query("csv", pattern="^(csv|pdf)$"),
     start_date: datetime = Query(None, description="Include trades from this date (ISO 8601, UTC if no offset)"),
     end_date: datetime = Query(None, description="Include trades up to and including this date (ISO 8601)"),
@@ -396,12 +530,12 @@ async def export_transactions(
     db: Session = Depends(get_db),
 ):
     """Download the user's trade history as CSV or PDF, optionally date-bounded."""
+    # A plain `def`: the query and the rendering are blocking, so FastAPI runs
+    # the whole handler in its threadpool.
     start, end = resolve_range(start_date, end_date)
-    rows = list(_trade_rows(db, current_user.id, start, end))
+    rows = _load_trade_rows(db, current_user.id, start, end)
     fname = f"vaultx_transactions_{datetime.now(timezone.utc):%Y%m%d}.{format}"
-    if format == "csv":
-        return _csv_response(TRADE_COLUMNS, rows, fname)
-    return _pdf_response("VaultX Transactions", TRADE_COLUMNS, rows, fname)
+    return _export_response(format, "VaultX Transactions", TRADE_COLUMNS, rows, fname)
 
 
 @router.get("/export/tax")
@@ -425,8 +559,12 @@ async def export_tax(
     rows = []
     warnings = []
 
-    # Trades (always available, from our own DB).
-    for t in _trade_rows(db, current_user.id, start, end):
+    # Trades (always available, from our own DB). Loaded in a worker thread;
+    # the session is closed there, so no connection is held while Binance is
+    # awaited or the document is rendered. `current_user` stays readable: its
+    # columns are already loaded.
+    user_id = current_user.id
+    for t in await run_in_threadpool(_load_trade_rows, db, user_id, start, end):
         rows.append(_tax_row(
             record_type="TRADE",
             datetime=t["executed_at"],
@@ -449,7 +587,7 @@ async def export_tax(
         try:
             client = await get_user_client(current_user)
         except APIError as e:
-            logger.info("Tax export without Binance data for user %s: %s", current_user.id, e.error_code)
+            logger.info("Tax export without Binance data for user %s: %s", user_id, e.error_code)
             warnings.append(e.error_code.lower())
 
     if client is not None:
@@ -473,10 +611,7 @@ async def export_tax(
     fname = f"vaultx_tax_{datetime.now(timezone.utc):%Y%m%d}.{format}"
     last_day = end - timedelta(milliseconds=1)
     title = f"VaultX Tax & Audit Export - {start:%Y-%m-%d} to {last_day:%Y-%m-%d} (UTC)"
-    if format == "csv":
-        response = _csv_response(TAX_COLUMNS, rows, fname)
-    else:
-        response = _pdf_response(title, TAX_COLUMNS, rows, fname)
+    response = await run_in_threadpool(_export_response, format, title, TAX_COLUMNS, rows, fname)
 
     if warnings:
         response.headers["X-Export-Warnings"] = ",".join(warnings)
