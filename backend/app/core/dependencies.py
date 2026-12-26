@@ -5,6 +5,7 @@ Authentication dependencies for FastAPI endpoints
 
 from fastapi import Depends
 from fastapi.security import HTTPBearer, HTTPAuthorizationCredentials
+from sqlalchemy.exc import SQLAlchemyError
 from sqlalchemy.orm import Session
 from typing import Optional
 import logging
@@ -14,7 +15,9 @@ from database.connection import SessionLocal
 from database.models import User
 from core.auth import auth_manager
 from core.config import settings
-from core.errors import AuthenticationError, AuthorizationError, RateLimitError
+from core.errors import (
+    AuthenticationError, AuthorizationError, RateLimitError, ServiceUnavailableError,
+)
 from core.guest import GUEST_CLAIM, GUEST_READONLY_MESSAGE, is_guest_user
 from core.redis_client import redis_client
 
@@ -35,6 +38,29 @@ def get_db():
     finally:
         db.close()
 
+# Sent as Retry-After when a token could not be checked because Redis or the
+# database did not answer.
+AUTH_BACKEND_RETRY_AFTER_SECONDS = 2
+AUTH_BACKEND_UNAVAILABLE_MESSAGE = "Service temporarily unavailable. Please try again shortly."
+
+
+def _auth_backend_unavailable(what: str, exc: Optional[BaseException] = None) -> ServiceUnavailableError:
+    """503 for a token that could not be CHECKED, as opposed to one that failed.
+
+    The request is refused either way, so revocation still fails closed. The
+    difference is what the client is told: a 401 means "this session is over"
+    and the frontend signs the user out, which is the wrong reaction to an
+    exhausted connection pool or a Redis blip that clears in a second.
+    """
+    if exc is not None:
+        logger.error("Token check could not complete (%s): %s: %s", what, type(exc).__name__, exc)
+    else:
+        logger.error("Token check could not complete (%s)", what)
+    return ServiceUnavailableError(
+        AUTH_BACKEND_UNAVAILABLE_MESSAGE, retry_after=AUTH_BACKEND_RETRY_AFTER_SECONDS
+    )
+
+
 def resolve_user_from_token(token: str, db: Session) -> User:
     """Resolve a raw access token to its user, or raise AuthenticationError.
 
@@ -42,6 +68,10 @@ def resolve_user_from_token(token: str, db: Session) -> User:
     dependency below and the WebSocket endpoint: signature and expiry, token
     type, blacklist, the per-user revocation epoch, and that the user still
     exists. It does not check is_active / is_verified — callers decide that.
+
+    Blocking (one Redis round trip, one DB query): call it from a worker
+    thread, never directly on the event loop. Raises ServiceUnavailableError
+    (503) instead when Redis or the database could not be asked.
     """
     if not token or not isinstance(token, str):
         raise AuthenticationError("Authentication token required")
@@ -54,12 +84,21 @@ def resolve_user_from_token(token: str, db: Session) -> User:
         if payload.get("type", "access") != "access":
             raise AuthenticationError("This token cannot be used for authentication")
 
-        if redis_client.is_token_blacklisted(token):
-            raise AuthenticationError("Token has been invalidated")
-
         try:
             user_id = int(payload.get("sub"))
         except (ValueError, TypeError):
+            user_id = None
+
+        # Blacklist and revocation epoch in a single pipelined round trip.
+        revocation = redis_client.get_token_revocation(token, user_id)
+        if revocation is None:
+            raise _auth_backend_unavailable("redis")
+        blacklisted, epoch = revocation
+
+        if blacklisted:
+            raise AuthenticationError("Token has been invalidated")
+
+        if user_id is None:
             raise AuthenticationError("Invalid user ID in token")
 
         # Reject tokens issued at or before this user's revocation epoch (set by
@@ -67,7 +106,6 @@ def resolve_user_from_token(token: str, db: Session) -> User:
         # are integer microseconds, so a token minted after the revocation is
         # always strictly newer, even within the same second. Tokens from
         # before the `iat_us` claim fall back to the start of their `iat` second.
-        epoch = redis_client.get_token_epoch(user_id)
         if epoch is not None:
             issued_us = payload.get("iat_us")
             if not isinstance(issued_us, int) or isinstance(issued_us, bool):
@@ -75,7 +113,12 @@ def resolve_user_from_token(token: str, db: Session) -> User:
             if issued_us <= epoch:
                 raise AuthenticationError("Token has been invalidated")
 
-        user = db.query(User).filter(User.id == user_id).first()
+        try:
+            user = db.query(User).filter(User.id == user_id).first()
+        except SQLAlchemyError as e:
+            # Pool exhausted, connection refused, statement failed: nothing here
+            # says anything about the token.
+            raise _auth_backend_unavailable("database", e) from None
         if user is None:
             raise AuthenticationError("User not found")
 
@@ -87,7 +130,7 @@ def resolve_user_from_token(token: str, db: Session) -> User:
 
         return user
 
-    except AuthenticationError:
+    except (AuthenticationError, ServiceUnavailableError):
         raise
     except Exception as e:
         # Logged server-side only — the exception text can reveal why a token was
@@ -95,7 +138,13 @@ def resolve_user_from_token(token: str, db: Session) -> User:
         logger.warning("Token verification failed: %s: %s", type(e).__name__, e)
         raise AuthenticationError("Invalid authentication token")
 
-async def get_current_user(
+# Token resolution blocks on Redis and the database, so the dependencies that
+# do it are plain `def`: FastAPI runs those in its threadpool and the event
+# loop stays free. (As `async def` they stalled every other request, /health
+# included, for as long as a pooled DB connection took to become available.)
+# The checks layered on top only read attributes that are already loaded, so
+# they stay `async def` and cost no extra thread hop.
+def get_current_user(
     credentials: Optional[HTTPAuthorizationCredentials] = Depends(security),
     db: Session = Depends(get_db)
 ) -> User:
@@ -170,7 +219,7 @@ async def require_admin(
         raise AuthorizationError("Administrator privileges required")
     return current_user
 
-async def get_optional_current_user(
+def get_optional_current_user(
     credentials: Optional[HTTPAuthorizationCredentials] = Depends(security),
     db: Session = Depends(get_db)
 ) -> Optional[User]:
@@ -182,7 +231,7 @@ async def get_optional_current_user(
         return None
     
     try:
-        return await get_current_user(credentials, db)
+        return get_current_user(credentials, db)
     except Exception:
         return None
 

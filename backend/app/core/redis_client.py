@@ -34,6 +34,19 @@ logger = logging.getLogger(__name__)
 RECONNECT_INTERVAL_SECONDS = 5
 SOCKET_TIMEOUT_SECONDS = 2
 
+# The client is shared by every thread of the process: FastAPI's threadpool (40
+# threads by default), asyncio's default executor and the event loop itself.
+# The pool is bounded so a runaway caller cannot open sockets without limit,
+# and it BLOCKS (briefly) when empty instead of raising: redis-py's plain pool
+# raises ConnectionError at the cap, which would be mistaken for an outage and
+# switch every token check to fail-closed.
+MAX_CONNECTIONS = int(os.getenv("REDIS_MAX_CONNECTIONS", "100"))
+POOL_WAIT_SECONDS = SOCKET_TIMEOUT_SECONDS
+# An idle pooled connection is PINGed before reuse once it is older than this,
+# so a socket silently dropped by a proxy/NAT is replaced instead of costing
+# the first command after a quiet period a full socket timeout.
+HEALTH_CHECK_INTERVAL_SECONDS = 30
+
 # Longest user-derived key suffix stored verbatim; anything longer (or holding
 # characters that don't belong in a key) is replaced by its SHA-256.
 _MAX_KEY_PART_LENGTH = 96
@@ -85,12 +98,16 @@ class RedisClient:
 
     def _connect(self, startup: bool = False) -> bool:
         try:
-            client = redis.from_url(
+            pool = redis.BlockingConnectionPool.from_url(
                 self._url,
+                max_connections=MAX_CONNECTIONS,
+                timeout=POOL_WAIT_SECONDS,
                 decode_responses=True,
                 socket_timeout=SOCKET_TIMEOUT_SECONDS,
                 socket_connect_timeout=SOCKET_TIMEOUT_SECONDS,
+                health_check_interval=HEALTH_CHECK_INTERVAL_SECONDS,
             )
+            client = redis.Redis(connection_pool=pool)
             client.ping()
         except redis.AuthenticationError:
             message = (
@@ -191,12 +208,8 @@ class RedisClient:
             logger.warning("Could not set token revocation epoch for user %s", user_id)
             return False
 
-    def get_token_epoch(self, user_id: int) -> Optional[int]:
-        """The user's revocation cutoff in microseconds, or None if never revoked."""
-        try:
-            value = self._run(lambda r: r.get(f"token_epoch:{int(user_id)}"))
-        except _RedisUnavailable:
-            return now_us()
+    @staticmethod
+    def _parse_epoch(value: Any) -> Optional[int]:
         if value is None:
             return None
         try:
@@ -207,6 +220,44 @@ class RedisClient:
         if epoch < 1e12:
             epoch *= 1_000_000
         return int(epoch)
+
+    def get_token_epoch(self, user_id: int) -> Optional[int]:
+        """The user's revocation cutoff in microseconds, or None if never revoked."""
+        try:
+            value = self._run(lambda r: r.get(f"token_epoch:{int(user_id)}"))
+        except _RedisUnavailable:
+            return now_us()
+        return self._parse_epoch(value)
+
+    def get_token_revocation(
+        self, token: str, user_id: Optional[int] = None
+    ) -> Optional[Tuple[bool, Optional[int]]]:
+        """Blacklist state and revocation epoch in ONE round trip.
+
+        Returns ``(blacklisted, epoch_us)`` -- the same answers as
+        `is_token_blacklisted` and `get_token_epoch` -- or None when Redis could
+        not answer. The caller must still refuse the request in that case (the
+        fail-closed rule above); None only lets it say "try again" instead of
+        "your session is gone". With ``user_id`` None only the blacklist is
+        read and the epoch is reported as None.
+        """
+        keys = [self._blacklist_key(token)]
+        if len(token) <= _LEGACY_BLACKLIST_MAX_TOKEN_LENGTH:
+            keys.append(f"blacklist:{token}")
+
+        def op(r: redis.Redis):
+            if user_id is None:
+                return r.exists(*keys), None
+            pipe = r.pipeline(transaction=False)
+            pipe.exists(*keys)
+            pipe.get(f"token_epoch:{int(user_id)}")
+            return pipe.execute()
+
+        try:
+            exists, raw_epoch = self._run(op)
+        except _RedisUnavailable:
+            return None
+        return exists > 0, self._parse_epoch(raw_epoch)
 
     # ---- OTP storage (email verification codes) ----
 

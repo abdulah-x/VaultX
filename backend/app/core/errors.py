@@ -128,12 +128,20 @@ class RateLimitError(APIError):
 
 class ServiceUnavailableError(APIError):
     """A dependency this request needs (Redis, a third party) is unreachable or not configured"""
-    def __init__(self, message: str = "Service temporarily unavailable", details: Optional[Dict[str, Any]] = None):
+    def __init__(
+        self,
+        message: str = "Service temporarily unavailable",
+        details: Optional[Dict[str, Any]] = None,
+        retry_after: Optional[int] = None,
+    ):
+        # retry_after (seconds) adds a Retry-After header for failures that are
+        # expected to clear by themselves, e.g. an exhausted connection pool.
         super().__init__(
             message=message,
             status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
             error_code="SERVICE_UNAVAILABLE",
-            details=details
+            details=details,
+            headers={"Retry-After": str(max(1, int(retry_after)))} if retry_after else None,
         )
 
 class ExternalAPIError(APIError):
