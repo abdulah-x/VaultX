@@ -32,6 +32,9 @@ from datetime import datetime, timezone
 from decimal import Decimal
 from typing import Any, Dict, List, Optional, Tuple
 
+import numpy as np
+
+from core.cache import cache_get, cache_set, user_key
 from core.decimal_utils import ZERO, PERCENT_QUANTUM
 from services.analytics.symbols import USD_QUOTE_ASSETS
 
@@ -49,6 +52,8 @@ _RATE_GRID = [
     -0.9999, -0.999, -0.99, -0.95, -0.9, -0.75, -0.5, -0.25, -0.1, 0.0, 0.1, 0.25, 0.5,
     1.0, 2.0, 5.0, 10.0, 20.0, 50.0, 100.0, 1e3, 1e4, 1e5, 1e6,
 ]
+
+_VECTOR_NPV_MIN_FLOWS = 64
 
 
 def solve_xirr(cashflows: List[Tuple[datetime, float]]) -> Tuple[Optional[float], Optional[str]]:
@@ -75,11 +80,29 @@ def solve_xirr(cashflows: List[Tuple[datetime, float]]) -> Tuple[Optional[float]
     if all(y == 0 for y in years):
         return None, "single_day"
 
-    def npv(rate: float) -> float:
+    def npv_scalar(rate: float) -> float:
         try:
             return sum(amt / (1.0 + rate) ** yr for amt, yr in zip(amounts, years))
         except (OverflowError, ZeroDivisionError):
             return math.nan
+
+    amount_array = np.asarray(amounts, dtype=np.float64)
+    year_array = np.asarray(years, dtype=np.float64)
+
+    def npv_vector(rate: float) -> float:
+        # One vector expression per evaluation; brentq calls this dozens of
+        # times. A discount factor that overflows, or underflows to zero, makes
+        # the whole value "not a number", as the scalar loop's OverflowError /
+        # ZeroDivisionError does.
+        with np.errstate(over="ignore", under="ignore", divide="ignore", invalid="ignore"):
+            factors = (1.0 + rate) ** year_array
+            if not np.isfinite(factors).all():
+                return math.nan
+            value = float(np.sum(amount_array / factors))
+        return value if math.isfinite(value) else math.nan
+
+    # Below this size the array call overhead costs more than the loop.
+    npv = npv_vector if len(amounts) >= _VECTOR_NPV_MIN_FLOWS else npv_scalar
 
     values = [npv(r) for r in _RATE_GRID]
     brackets = []
@@ -145,14 +168,13 @@ def _empty_result(note: Optional[str]) -> Dict[str, Any]:
     }
 
 
-def portfolio_growth(trades, positions, converter, now: Optional[datetime] = None) -> Dict[str, Any]:
-    """Growth-rate block for the KPI endpoint, per the model in the module docstring.
+# The trade-derived half of `portfolio_growth` (cash flows, ledger, oversold
+# assets) is cached per user for this long; see `_trade_flows`.
+TRADE_FLOWS_TTL_SECONDS = 30
 
-    `trades` is the user's full history in execution order, `positions` their
-    current holdings (`valuation.Position`), `converter` a `QuoteConverter`.
-    """
-    now = _naive_utc(now or datetime.utcnow())
 
+def _compute_trade_flows(trades, converter):
+    """Replay the trades into dated USD cash flows and a per-asset ledger."""
     ledger: Dict[int, Decimal] = {}
     peak: Dict[int, Decimal] = {}
     oversold = set()
@@ -164,6 +186,29 @@ def portfolio_growth(trades, positions, converter, now: Optional[datetime] = Non
         peak[asset_id] = max(peak.get(asset_id, ZERO), quantity)
         if quantity < -(LEDGER_DUST + peak[asset_id] * LEDGER_TOLERANCE):
             oversold.add(asset_id)
+
+    # Fees charged in a third asset are priced at the trade's moment: resolve
+    # all of those prices in one statement instead of one query per trade.
+    preload_prices = getattr(converter, "preload_prices", None)
+    if preload_prices is not None:
+        fee_ids: Dict[str, Optional[int]] = {}
+        pairs = []
+        for t in trades:
+            fee_asset = t.commission_asset
+            if (
+                not fee_asset
+                or fee_asset in USD_QUOTE_ASSETS
+                or t.executed_at is None
+                or not (t.commission or ZERO) > 0
+            ):
+                continue
+            if fee_asset in (converter.symbol(t.base_asset_id), converter.symbol(t.quote_asset_id)):
+                continue  # taken out of that leg's quantity, never priced
+            if fee_asset not in fee_ids:
+                fee_ids[fee_asset] = converter.asset_id(fee_asset)
+            if fee_ids[fee_asset]:
+                pairs.append((fee_ids[fee_asset], t.executed_at))
+        preload_prices(pairs)
 
     for t in trades:
         if t.executed_at is None or t.quantity is None or t.quote_quantity is None:
@@ -210,6 +255,59 @@ def portfolio_growth(trades, positions, converter, now: Optional[datetime] = Non
 
         if cash != 0:
             flows.append((_naive_utc(t.executed_at), cash))
+
+    return flows, ledger, oversold
+
+
+def _trade_flows(trades, converter):
+    """`_compute_trade_flows`, cached per user when that is safe.
+
+    Cached only for a history that says whose it is (`cache_scope`, set by
+    `valuation.TradeHistory`) and only when no fee had to be priced at a
+    *current* price, so the cached part depends on trades and stored historical
+    prices alone. Decimals and datetimes are stored as their exact strings.
+    """
+    scope = getattr(trades, "cache_scope", None)
+    if scope is None or not hasattr(converter, "current_price_fallbacks"):
+        return _compute_trade_flows(trades, converter)
+
+    user_id, asset_id = scope
+    key = user_key(user_id, "irr_flows1", asset_id if asset_id is not None else "all")
+    cached = cache_get(key)
+    if isinstance(cached, dict):
+        try:
+            return (
+                [(datetime.fromisoformat(moment), Decimal(amount)) for moment, amount in cached["flows"]],
+                {int(asset): Decimal(quantity) for asset, quantity in cached["ledger"]},
+                {int(asset) for asset in cached["oversold"]},
+            )
+        except (KeyError, TypeError, ValueError, ArithmeticError) as e:
+            logger.warning("ignoring malformed cached cash flows: %s", e)
+
+    fallbacks_before = converter.current_price_fallbacks
+    flows, ledger, oversold = _compute_trade_flows(trades, converter)
+    if converter.current_price_fallbacks == fallbacks_before:
+        cache_set(
+            key,
+            {
+                "flows": [[moment.isoformat(), str(amount)] for moment, amount in flows],
+                "ledger": [[asset, str(quantity)] for asset, quantity in ledger.items()],
+                "oversold": sorted(oversold),
+            },
+            TRADE_FLOWS_TTL_SECONDS,
+        )
+    return flows, ledger, oversold
+
+
+def portfolio_growth(trades, positions, converter, now: Optional[datetime] = None) -> Dict[str, Any]:
+    """Growth-rate block for the KPI endpoint, per the model in the module docstring.
+
+    `trades` is the user's full history in execution order, `positions` their
+    current holdings (`valuation.Position`), `converter` a `QuoteConverter`.
+    """
+    now = _naive_utc(now or datetime.utcnow())
+
+    flows, ledger, oversold = _trade_flows(trades, converter)
 
     if not flows:
         return _empty_result("No trades against a USD stablecoin are recorded, so there is no growth rate yet.")

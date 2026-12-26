@@ -11,8 +11,9 @@ from typing import List
 
 from sqlalchemy.orm import Session
 
+from database.models import Asset, Trade
 from services.analytics import mpt
-from services.analytics.valuation import load_account_pnl
+from services.analytics.valuation import load_positions, load_realized_totals, summarize_positions
 
 RECENT_TRADES_LIMIT = 20
 
@@ -29,8 +30,7 @@ def build_portfolio_context(db: Session, user_id: int) -> tuple[str, List[str]]:
     Synchronous and CPU/DB-bound: call it through `run_in_threadpool` from an
     async handler.
     """
-    account = load_account_pnl(db, user_id)
-    positions = account.positions
+    positions = load_positions(db, user_id)
 
     if not positions:
         return (
@@ -38,13 +38,14 @@ def build_portfolio_context(db: Session, user_id: int) -> tuple[str, List[str]]:
             [],
         )
 
-    totals = account.totals
+    totals = summarize_positions(positions)
+    realized_totals = load_realized_totals(db, user_id)
     symbols: List[str] = []
     lines = ["User's current holdings:"]
 
     for p in positions:
         symbols.append(p.symbol)
-        realized = account.realized.by_asset.get(p.asset_id, Decimal("0"))
+        realized = realized_totals.by_asset.get(p.asset_id, Decimal("0"))
         if p.is_priced:
             valuation = (
                 f"current_price=${_fmt(p.price)}, current_value=${_fmt(p.value)}, "
@@ -60,7 +61,7 @@ def build_portfolio_context(db: Session, user_id: int) -> tuple[str, List[str]]:
     lines.append(
         f"Portfolio total (priced holdings): value=${_fmt(totals.total_value)}, "
         f"cost_basis=${_fmt(totals.cost_basis)}, unrealized_pnl=${_fmt(totals.unrealized)}, "
-        f"all_time_realized_pnl=${_fmt(account.realized.total)}"
+        f"all_time_realized_pnl=${_fmt(realized_totals.total)}"
     )
     if totals.unpriced_assets:
         lines.append(
@@ -100,14 +101,23 @@ def build_portfolio_context(db: Session, user_id: int) -> tuple[str, List[str]]:
             f"annual_volatility={stats['annual_volatility']:.2%}, sharpe_ratio={stats['sharpe_ratio']:.2f}"
         )
 
-    recent_trades = account.trades[-RECENT_TRADES_LIMIT:][::-1]
+    # Newest first: the tail of the history in (executed_at, id) order.
+    recent_trades = (
+        db.query(
+            Trade.executed_at, Trade.side, Trade.quantity, Trade.symbol, Trade.price, Asset.symbol
+        )
+        .outerjoin(Asset, Trade.quote_asset_id == Asset.id)
+        .filter(Trade.user_id == user_id)
+        .order_by(Trade.executed_at.desc(), Trade.id.desc())
+        .limit(RECENT_TRADES_LIMIT)
+        .all()
+    )
     if recent_trades:
         lines.append(f"\nMost recent trades (up to {RECENT_TRADES_LIMIT}):")
-        for trade in recent_trades:
-            quote = account.converter.symbol(trade.quote_asset_id)
+        for executed_at, side, quantity, symbol, price, quote in recent_trades:
             lines.append(
-                f"- {trade.executed_at.isoformat()}: {trade.side} {_fmt(trade.quantity)} "
-                f"{trade.symbol} @ {_fmt(trade.price)} {quote}"
+                f"- {executed_at.isoformat()}: {side} {_fmt(quantity)} "
+                f"{symbol} @ {_fmt(price)} {quote or ''}"
             )
     else:
         lines.append("\nNo trade history recorded.")

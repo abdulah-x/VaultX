@@ -29,20 +29,31 @@ Percentages
     Total return % is (realized + unrealized) over total invested capital: the
     USD cost of every BUY, which does not shrink when a position is sold down.
 """
+import logging
+from bisect import bisect_right
+from collections.abc import Sequence
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta, timezone
 from decimal import Decimal
-from typing import Dict, Iterable, List, Optional, Tuple
+from typing import Any, Callable, Dict, Iterable, List, Optional, Tuple
 
-from sqlalchemy import bindparam, text
+from sqlalchemy import ARRAY, DateTime, Integer, bindparam, text
 from sqlalchemy.orm import Session
 
+from core.cache import cache_get, cache_set, user_key
 from core.decimal_utils import ZERO, percent
 from database.models import Asset, CurrentPrice, Holding, PriceHistory, Trade
 from services.analytics.symbols import USD_QUOTE_ASSETS
 
+logger = logging.getLogger(__name__)
+
 # How far back a stored price may be from the trade it is used to value.
 QUOTE_PRICE_MAX_AGE = timedelta(days=7)
+
+# Trade-derived totals (realized P&L, invested capital) are cached per user for
+# this long. They hold no current price, and the key carries the user's data
+# version, so `core.cache.bump_user_version` drops them at once after a write.
+TRADE_TOTALS_TTL_SECONDS = 30
 
 
 # ── Holdings ────────────────────────────────────────────────────────────────
@@ -107,6 +118,13 @@ def load_positions(
     include_zero: bool = False,
     asset_id: Optional[int] = None,
 ) -> List[Position]:
+    return _load_positions(db, user_id, include_zero, asset_id)[0]
+
+
+def _load_positions(
+    db: Session, user_id: int, include_zero: bool, asset_id: Optional[int]
+) -> Tuple[List[Position], Dict[int, Optional[Decimal]]]:
+    """Positions plus each listed asset's live price (None when it has none)."""
     query = (
         db.query(Holding, Asset, CurrentPrice.price_usd)
         .join(Asset, Holding.asset_id == Asset.id)
@@ -119,7 +137,9 @@ def load_positions(
         query = query.filter(Holding.asset_id == asset_id)
 
     positions = []
+    live: Dict[int, Optional[Decimal]] = {}
     for holding, asset, live_price in query.all():
+        live[asset.id] = live_price if live_price is not None and live_price > 0 else None
         quantity = holding.total_quantity or ZERO
         average_cost = holding.average_cost_usd or ZERO
         cost_basis = (
@@ -137,7 +157,7 @@ def load_positions(
             price=price,
             price_source=source,
         ))
-    return positions
+    return positions, live
 
 
 @dataclass
@@ -242,16 +262,139 @@ def load_prices_at(
 
 # ── Trades ──────────────────────────────────────────────────────────────────
 
+# Every Trade column a P&L / portfolio / advisor caller reads. Loading these as
+# plain rows skips building an ORM entity per trade for the whole history.
+_TRADE_COLUMNS = (
+    Trade.id,
+    Trade.user_id,
+    Trade.binance_order_id,
+    Trade.binance_trade_id,
+    Trade.symbol,
+    Trade.base_asset_id,
+    Trade.quote_asset_id,
+    Trade.side,
+    Trade.order_type,
+    Trade.quantity,
+    Trade.price,
+    Trade.quote_quantity,
+    Trade.commission,
+    Trade.commission_asset,
+    Trade.is_maker,
+    Trade.status,
+    Trade.executed_at,
+    Trade.realized_pnl_usd,
+    Trade.realized_pnl_percentage,
+)
+
+
 def load_trades(db: Session, user_id: int, asset_id: Optional[int] = None) -> List[Trade]:
-    """The user's full trade history in execution order."""
-    query = db.query(Trade).filter(Trade.user_id == user_id)
+    """The user's full trade history in execution order.
+
+    Read-only rows carrying the columns in `_TRADE_COLUMNS` under the same
+    attribute names as `Trade` (no `notes`, `created_at`, `import_source` or
+    relationships).
+    """
+    query = db.query(*_TRADE_COLUMNS).filter(Trade.user_id == user_id)
     if asset_id is not None:
         query = query.filter(Trade.base_asset_id == asset_id)
     return query.order_by(Trade.executed_at.asc(), Trade.id.asc()).all()
 
 
+class TradeHistory(Sequence):
+    """A trade list that is read from the database on first use.
+
+    `AccountPnL.trades` is one of these, so an endpoint that only reports the
+    cached totals never loads the history. It behaves as a read-only list.
+    `cache_scope` is `(user_id, asset_id)` for a history that is exactly what
+    `load_trades(db, user_id, asset_id)` returns, which lets `irr.py` cache what
+    it derives from it.
+    """
+
+    def __init__(
+        self,
+        loader: Callable[[], List[Trade]],
+        cache_scope: Optional[Tuple[int, Optional[int]]] = None,
+        on_load: Optional[Callable[[List[Trade]], Any]] = None,
+    ):
+        self._loader = loader
+        self._on_load = on_load
+        self._rows: Optional[List[Trade]] = None
+        self.cache_scope = cache_scope
+
+    @classmethod
+    def of(cls, rows: List[Trade], cache_scope=None) -> "TradeHistory":
+        history = cls(lambda: rows, cache_scope)
+        history._rows = rows
+        return history
+
+    @property
+    def loaded(self) -> bool:
+        return self._rows is not None
+
+    def rows(self) -> List[Trade]:
+        if self._rows is None:
+            rows = self._loader()
+            if self._on_load is not None:
+                self._on_load(rows)
+            self._rows = rows
+        return self._rows
+
+    def __len__(self) -> int:
+        return len(self.rows())
+
+    def __getitem__(self, index):
+        return self.rows()[index]
+
+    def __iter__(self):
+        return iter(self.rows())
+
+    def __eq__(self, other):
+        if isinstance(other, TradeHistory):
+            other = other.rows()
+        return self.rows() == other
+
+    __hash__ = None
+
+    def __repr__(self) -> str:
+        return f"TradeHistory({self._rows!r})" if self.loaded else "TradeHistory(<not loaded>)"
+
+
 def _as_utc(moment: datetime) -> datetime:
     return moment if moment.tzinfo else moment.replace(tzinfo=timezone.utc)
+
+
+# `QuoteConverter.asset_usd_price` for many (asset, moment) pairs in one
+# statement: the same bounded "last price at or before the moment" probe, run
+# once per pair by the LATERAL join. Pairs without a stored price yield NULL.
+_PRICES_AT_MOMENTS_SQL = text(
+    """
+    SELECT q.ord, p.price_usd
+    FROM unnest(:asset_ids, :moments, :floors) WITH ORDINALITY AS q(asset_id, moment, floor, ord)
+    LEFT JOIN LATERAL (
+        SELECT ph.price_usd
+        FROM price_history ph
+        WHERE ph.asset_id = q.asset_id
+          AND ph.timestamp <= q.moment
+          AND ph.timestamp >= q.floor
+        ORDER BY ph.timestamp DESC
+        LIMIT 1
+    ) p ON TRUE
+    """
+).bindparams(
+    bindparam("asset_ids", type_=ARRAY(Integer)),
+    bindparam("moments", type_=ARRAY(DateTime(timezone=True))),
+    bindparam("floors", type_=ARRAY(DateTime(timezone=True))),
+)
+_PRICES_AT_MOMENTS_BATCH = 5000
+
+# An asset with at least this many moments to price is first tried as ONE range
+# read of its stored prices (resolved in memory), which is far cheaper than a
+# probe per moment when the history is daily closes. The read is capped; an
+# asset with dense tick history exceeds the cap and uses the probes instead.
+_RANGE_READ_MIN_PAIRS = 32
+_RANGE_READ_ROWS_PER_PAIR = 4
+_RANGE_READ_EXTRA_ROWS = 500
+_RANGE_READ_MAX_ROWS = 20000
 
 
 class QuoteConverter:
@@ -260,6 +403,9 @@ class QuoteConverter:
     Identity for USD stablecoins. Otherwise the quote asset's last stored price
     at or before the trade (the prior daily close once history is backfilled),
     then its current price, else None (unknown).
+
+    `preload` / `preload_prices` resolve everything a batch of trades needs in a
+    fixed number of statements; anything not preloaded is looked up on demand.
     """
 
     def __init__(self, db: Session):
@@ -268,18 +414,123 @@ class QuoteConverter:
         self._ids: Dict[str, Optional[int]] = {}
         self._current: Dict[int, Optional[Decimal]] = {}
         self._historic: Dict[Tuple[int, datetime], Optional[Decimal]] = {}
+        # Times `asset_usd_price` had no stored price and fell back to the
+        # current one: a result that used it is not purely historical.
+        self.current_price_fallbacks = 0
+
+    def seed(
+        self,
+        symbols: Optional[Dict[int, str]] = None,
+        current: Optional[Dict[int, Optional[Decimal]]] = None,
+    ) -> "QuoteConverter":
+        """Register already-known asset symbols / current prices (no query)."""
+        for asset_id, symbol in (symbols or {}).items():
+            if asset_id not in self._symbols:
+                self._symbols[asset_id] = symbol
+                self._ids[symbol] = asset_id
+        for asset_id, price in (current or {}).items():
+            self._current.setdefault(asset_id, price)
+        return self
 
     def preload(self, trades: Iterable[Trade]) -> "QuoteConverter":
+        """Symbols and current prices of the trades' assets, and the historic
+        rate of every non-USD-quoted trade, in at most two statements."""
+        trades = trades if isinstance(trades, (list, tuple)) else list(trades)
         ids = set()
         for t in trades:
             ids.add(t.base_asset_id)
             ids.add(t.quote_asset_id)
-        missing = [i for i in ids if i is not None and i not in self._symbols]
+        ids.discard(None)
+        missing = [i for i in ids if i not in self._symbols or i not in self._current]
         if missing:
-            for asset_id, symbol in self.db.query(Asset.id, Asset.symbol).filter(Asset.id.in_(missing)).all():
-                self._symbols[asset_id] = symbol
-                self._ids[symbol] = asset_id
+            rows = (
+                self.db.query(Asset.id, Asset.symbol, CurrentPrice.price_usd)
+                .outerjoin(CurrentPrice, Asset.id == CurrentPrice.asset_id)
+                .filter(Asset.id.in_(missing))
+                .all()
+            )
+            for asset_id, symbol, price in rows:
+                if asset_id not in self._symbols:
+                    self._symbols[asset_id] = symbol
+                    self._ids[symbol] = asset_id
+                self._current.setdefault(asset_id, price if price is not None and price > 0 else None)
+        usd_ids = {i for i in ids if self._symbols.get(i) in USD_QUOTE_ASSETS}
+        self.preload_prices(
+            (t.quote_asset_id, t.executed_at)
+            for t in trades
+            if t.executed_at is not None
+            and t.quote_asset_id is not None
+            and t.quote_asset_id not in usd_ids
+        )
         return self
+
+    def preload_prices(self, pairs: Iterable[Tuple[int, datetime]]) -> "QuoteConverter":
+        """Resolve `asset_usd_price`'s stored price for every (asset_id, moment)
+        pair in one statement per batch, picking the row the lazy path would."""
+        wanted = []
+        seen = set()
+        for asset_id, at in pairs:
+            if asset_id is None or at is None or self._symbols.get(asset_id) in USD_QUOTE_ASSETS:
+                continue
+            key = (asset_id, _as_utc(at))
+            if key in self._historic or key in seen:
+                continue
+            seen.add(key)
+            wanted.append(key)
+
+        by_asset: Dict[int, List[Tuple[int, datetime]]] = {}
+        for key in wanted:
+            by_asset.setdefault(key[0], []).append(key)
+        wanted = []
+        for asset_id, keys in by_asset.items():
+            if len(keys) < _RANGE_READ_MIN_PAIRS or not self._fill_from_range(asset_id, keys):
+                wanted.extend(keys)
+
+        for start in range(0, len(wanted), _PRICES_AT_MOMENTS_BATCH):
+            batch = wanted[start:start + _PRICES_AT_MOMENTS_BATCH]
+            rows = self.db.execute(
+                _PRICES_AT_MOMENTS_SQL,
+                {
+                    "asset_ids": [asset_id for asset_id, _ in batch],
+                    "moments": [moment for _, moment in batch],
+                    "floors": [moment - QUOTE_PRICE_MAX_AGE for _, moment in batch],
+                },
+            ).all()
+            for ordinal, price in rows:
+                self._historic[batch[ordinal - 1]] = price if price is not None and price > 0 else None
+        return self
+
+    def _fill_from_range(self, asset_id: int, keys: List[Tuple[int, datetime]]) -> bool:
+        """Resolve one asset's moments from a single capped read of its stored
+        prices. False (nothing filled) when the range holds more rows than the cap."""
+        moments = [moment for _, moment in keys]
+        limit = min(
+            len(keys) * _RANGE_READ_ROWS_PER_PAIR + _RANGE_READ_EXTRA_ROWS, _RANGE_READ_MAX_ROWS
+        )
+        rows = (
+            self.db.query(PriceHistory.timestamp, PriceHistory.price_usd)
+            .filter(
+                PriceHistory.asset_id == asset_id,
+                PriceHistory.timestamp <= max(moments),
+                PriceHistory.timestamp >= min(moments) - QUOTE_PRICE_MAX_AGE,
+            )
+            .limit(limit + 1)
+            .all()
+        )
+        if len(rows) > limit:
+            return False
+        # (asset_id, timestamp) is unique, so the latest row at or before a
+        # moment is unambiguous: the one the per-moment query would return.
+        rows.sort(key=lambda row: row[0])
+        stamps = [_as_utc(row[0]) for row in rows]
+        for key in keys:
+            moment = key[1]
+            index = bisect_right(stamps, moment) - 1
+            price = None
+            if index >= 0 and stamps[index] >= moment - QUOTE_PRICE_MAX_AGE:
+                price = rows[index][1]
+            self._historic[key] = price if price is not None and price > 0 else None
+        return True
 
     def symbol(self, asset_id: int) -> str:
         if asset_id not in self._symbols:
@@ -323,7 +574,10 @@ class QuoteConverter:
             )
             price = row[0] if row and row[0] is not None and row[0] > 0 else None
             self._historic[key] = price
-        return self._historic[key] if self._historic[key] is not None else self.current_price(asset_id)
+        if self._historic[key] is not None:
+            return self._historic[key]
+        self.current_price_fallbacks += 1
+        return self.current_price(asset_id)
 
     def is_usd_quoted(self, trade: Trade) -> bool:
         return self.symbol(trade.quote_asset_id) in USD_QUOTE_ASSETS
@@ -431,7 +685,7 @@ class AccountPnL:
     """Everything the summary endpoints report, computed once."""
     positions: List[Position]
     totals: PortfolioTotals
-    trades: List[Trade]
+    trades: Sequence  # TradeHistory: a read-only list of trade rows, loaded on first use
     realized: RealizedTotals
     capital: InvestedCapital
     converter: QuoteConverter
@@ -474,23 +728,129 @@ class AccountPnL:
         }
 
 
+# ── Cached trade totals ─────────────────────────────────────────────────────
+# Decimals travel as `str(Decimal)` and come back through `Decimal(str)`, which
+# restores the exact value and exponent; dicts travel as ordered pair lists so
+# integer keys and insertion order survive JSON.
+
+def _pairs_out(mapping: Dict[int, Decimal]) -> List[List[Any]]:
+    return [[key, str(value)] for key, value in mapping.items()]
+
+
+def _pairs_in(pairs: List[List[Any]]) -> Dict[int, Decimal]:
+    return {int(key): Decimal(value) for key, value in pairs}
+
+
+def _trade_totals_key(user_id: int, asset_id: Optional[int]) -> str:
+    return user_key(user_id, "trade_totals1", asset_id if asset_id is not None else "all")
+
+
+def _dump_trade_totals(
+    realized: RealizedTotals, capital: InvestedCapital, symbols: Dict[int, str]
+) -> Dict[str, Any]:
+    return {
+        "realized": {
+            "total": str(realized.total),
+            "by_asset": _pairs_out(realized.by_asset),
+            "known_trades": realized.known_trades,
+            "unknown_realized_trades": realized.unknown_realized_trades,
+        },
+        "capital": {
+            "total": str(capital.total),
+            "by_asset": _pairs_out(capital.by_asset),
+            "non_usd_trades_excluded": capital.non_usd_trades_excluded,
+        },
+        "symbols": [[asset_id, symbol] for asset_id, symbol in symbols.items()],
+    }
+
+
+def _restore_trade_totals(
+    payload: Any,
+) -> Optional[Tuple[RealizedTotals, InvestedCapital, Dict[int, str]]]:
+    """The cached totals, or None when the payload is missing or malformed."""
+    if not isinstance(payload, dict):
+        return None
+    try:
+        r, c = payload["realized"], payload["capital"]
+        realized = RealizedTotals(
+            total=Decimal(r["total"]),
+            by_asset=_pairs_in(r["by_asset"]),
+            known_trades=int(r["known_trades"]),
+            unknown_realized_trades=int(r["unknown_realized_trades"]),
+        )
+        capital = InvestedCapital(
+            total=Decimal(c["total"]),
+            by_asset=_pairs_in(c["by_asset"]),
+            non_usd_trades_excluded=int(c["non_usd_trades_excluded"]),
+        )
+        symbols = {int(asset_id): str(symbol) for asset_id, symbol in payload["symbols"]}
+    except (KeyError, TypeError, ValueError, ArithmeticError) as e:
+        logger.warning("ignoring malformed cached trade totals: %s", e)
+        return None
+    return realized, capital, symbols
+
+
 def load_account_pnl(
     db: Session,
     user_id: int,
     include_zero: bool = False,
     asset_id: Optional[int] = None,
 ) -> AccountPnL:
-    positions = load_positions(db, user_id, include_zero=include_zero, asset_id=asset_id)
-    trades = load_trades(db, user_id, asset_id=asset_id)
-    converter = QuoteConverter(db).preload(trades)
+    """Positions are always read fresh (they carry current prices). Realized
+    totals and invested capital come from the per-user cache when it holds
+    them, in which case `trades` is only read if the caller uses it."""
+    positions, live = _load_positions(db, user_id, include_zero, asset_id)
+    converter = QuoteConverter(db).seed({p.asset_id: p.symbol for p in positions}, live)
+    scope = (user_id, asset_id)
+    totals = summarize_positions(positions)
+
+    key = _trade_totals_key(user_id, asset_id)
+    cached = _restore_trade_totals(cache_get(key))
+    if cached is not None:
+        realized, capital, symbols = cached
+        converter.seed(symbols)
+        trades = TradeHistory(
+            lambda: load_trades(db, user_id, asset_id=asset_id),
+            cache_scope=scope,
+            on_load=converter.preload,
+        )
+        return AccountPnL(
+            positions=positions, totals=totals, trades=trades,
+            realized=realized, capital=capital, converter=converter,
+        )
+
+    rows = load_trades(db, user_id, asset_id=asset_id)
+    converter.preload(rows)
+    realized = realized_totals(rows)
+    capital = invested_capital(rows, converter)
+    if converter.current_price_fallbacks == 0:
+        # A BUY valued at the quote asset's *current* price moves with the
+        # market, so such totals are recomputed on every request instead.
+        trade_assets = {t.base_asset_id for t in rows} | {t.quote_asset_id for t in rows}
+        symbols = {a: converter.symbol(a) for a in sorted(a for a in trade_assets if a is not None)}
+        cache_set(key, _dump_trade_totals(realized, capital, symbols), TRADE_TOTALS_TTL_SECONDS)
     return AccountPnL(
         positions=positions,
-        totals=summarize_positions(positions),
-        trades=trades,
-        realized=realized_totals(trades),
-        capital=invested_capital(trades, converter),
+        totals=totals,
+        trades=TradeHistory.of(rows, cache_scope=scope),
+        realized=realized,
+        capital=capital,
         converter=converter,
     )
+
+
+def load_realized_totals(db: Session, user_id: int) -> RealizedTotals:
+    """All-time realized totals without loading the full trade rows."""
+    cached = _restore_trade_totals(cache_get(_trade_totals_key(user_id, None)))
+    if cached is not None:
+        return cached[0]
+    rows = (
+        db.query(Trade.base_asset_id, Trade.side, Trade.realized_pnl_usd)
+        .filter(Trade.user_id == user_id)
+        .order_by(Trade.executed_at.asc(), Trade.id.asc())
+        .all()
+    )
+    return realized_totals(rows)
 
 
 def commission_prices(db: Session, trades: Iterable[Trade]) -> Dict[str, Decimal]:
