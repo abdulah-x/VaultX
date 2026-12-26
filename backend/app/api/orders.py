@@ -26,7 +26,7 @@ from core.cache import bump_user_version
 from core.dependencies import get_db, require_not_guest
 from core.decimal_utils import stringify_decimals
 from core.errors import APIError, ExternalAPIError, ValidationError
-from database.models import User, Trade, Holding
+from database.models import Asset, User, Trade, Holding
 from services.binance.client import (
     BinanceCredentialsRejectedError,
     get_user_client,
@@ -37,7 +37,9 @@ from services.binance.client import (
     utc_from_ms,
     utcnow_naive,
 )
-from api.trade_import import USD_QUOTE_ASSETS, realize_sell, split_symbol
+from api.trade_import import (
+    POSITION_COST, POSITION_QTY, POSITION_UNCOSTED_QTY, USD_QUOTE_ASSETS, replay_realized_pnl, split_symbol,
+)
 from api.portfolio_sync import get_or_create_asset
 
 router = APIRouter()
@@ -217,6 +219,50 @@ def _fill_legs(order_result: Dict[str, Any], executed_qty: Decimal, cummulative_
     }]
 
 
+def _locked_holdings(db: Session, user_id: int) -> Dict[int, Holding]:
+    """The user's holdings by asset id, each row locked until the transaction ends.
+
+    The same statement the balance sync and the ledger rebuild use
+    (`portfolio_sync`, `services/ledger/holdings.rebuild_holdings`), so a
+    concurrent fill, sync or rebuild for this user waits here instead of
+    reading the same pre-update quantities, and all of them take the rows in
+    the same order. A fill can move up to three holdings (base, quote coin,
+    fee coin).
+    """
+    rows = db.query(Holding).filter(Holding.user_id == user_id).with_for_update().all()
+    return {row.asset_id: row for row in rows}
+
+
+def _open_holding(db: Session, user_id: int, asset_id: int) -> Holding:
+    """An empty holding for coins about to arrive, or the row a concurrent
+    request created first.
+
+    with_for_update() cannot lock a row that does not exist yet, so two
+    concurrent first-ever fills (or a fill and a sync) can both try to insert
+    one. The UNIQUE(user_id, asset_id) constraint turns the loser into an
+    IntegrityError; the SAVEPOINT confines it and the winner's row is updated
+    instead of failing an order that already executed.
+    """
+    try:
+        with db.begin_nested():
+            holding = Holding(
+                user_id=user_id, asset_id=asset_id,
+                total_quantity=Decimal("0"), available_quantity=Decimal("0"),
+                locked_quantity=Decimal("0"), average_cost_usd=Decimal("0"),
+                total_cost_usd=Decimal("0"),
+            )
+            db.add(holding)
+            db.flush()
+        return holding
+    except IntegrityError:
+        return (
+            db.query(Holding)
+            .filter(Holding.user_id == user_id, Holding.asset_id == asset_id)
+            .with_for_update()
+            .first()
+        )
+
+
 def _record_fill(db: Session, user_id: int, order_result: Dict[str, Any],
                  quote_usd_rate: Optional[Decimal] = None,
                  pair: Optional[Tuple[str, str]] = None) -> Dict[str, Any]:
@@ -225,10 +271,30 @@ def _record_fill(db: Session, user_id: int, order_result: Dict[str, Any],
     Only the filled portion is recorded (a resting LIMIT order is a no-op until
     it fills). Trade.price / quote_quantity stay in the quote asset; everything
     written to a *_usd column is converted with `quote_usd_rate` (USD per unit
-    of the quote asset; 1 for USD stablecoin quotes). When the rate is unknown
-    a BUY is carried at the holding's existing average cost and a SELL's
+    of the quote asset; 1 for USD stablecoin quotes).
+
+    The holdings move by the one shared rule, `trade_import.replay_realized_pnl`
+    (its docstring states it): the fill's executions are replayed through that
+    function, starting from the holdings the fill touches, and the end
+    positions are written back. So, as everywhere else:
+
+    * the base coin moves by the quantity, less a fee charged in it;
+    * on a pair not quoted in dollars the quote coin moves too (a BUY takes
+      `quote amount + fee in the quote coin` out at its average cost, a SELL
+      adds `quote amount - fee` at the USD value of the sale), with no P&L
+      booked on that leg;
+    * a fee in a third coin (BNB on BTCUSDT) leaves that coin's holding at its
+      average cost with nothing realized; a coin with no holding row has
+      nothing to take it from and gets no row;
+    * USD stablecoin amounts (quote leg or fee) move nothing: cash is not
+      tracked;
+    * taking more than is held leaves zero, never a negative quantity;
+    * a fee never changes the realized P&L of its own trade.
+
+    When the quote's USD rate is unknown, coins that arrive are carried at the
+    holding's existing average cost (zero when it has none) and a SELL's
     realized P&L is left NULL, rather than writing quote-currency amounts as
-    dollars. Realized P&L uses realize_sell, the same rule as the import replay.
+    dollars; what leaves still leaves at average cost.
     """
     executed_qty = Decimal(str(order_result.get("executedQty", "0")))
     if executed_qty <= 0:
@@ -237,7 +303,8 @@ def _record_fill(db: Session, user_id: int, order_result: Dict[str, Any],
     symbol = order_result["symbol"]
     side = order_result.get("side", "BUY")
     base_symbol, quote_symbol = pair or split_symbol(symbol)
-    if quote_symbol in USD_QUOTE_ASSETS:
+    quote_is_usd = quote_symbol in USD_QUOTE_ASSETS
+    if quote_is_usd:
         quote_usd_rate = Decimal("1")
     cummulative_quote = Decimal(str(order_result.get("cummulativeQuoteQty", "0")))
     avg_price = cummulative_quote / executed_qty
@@ -247,44 +314,34 @@ def _record_fill(db: Session, user_id: int, order_result: Dict[str, Any],
 
     base_asset = get_or_create_asset(db, base_symbol)
     quote_asset = get_or_create_asset(db, quote_symbol)
+    legs = _fill_legs(order_result, executed_qty, cummulative_quote)
 
-    # with_for_update() locks the matched row for the rest of this transaction,
-    # so a second concurrent fill (or portfolio_sync) for the same user+asset
-    # waits here instead of reading the same pre-update quantity/cost.
-    holding = (
-        db.query(Holding)
-        .filter(Holding.user_id == user_id, Holding.asset_id == base_asset.id)
-        .with_for_update()
-        .first()
-    )
+    # Every asset this fill can move. A fee coin is only looked up: one the
+    # database has never seen is held by nobody, and no row is made for it.
+    asset_ids = {base_symbol: base_asset.id, quote_symbol: quote_asset.id}
+    fee_symbols = {
+        leg["commission_asset"] for leg in legs
+        if leg["commission"] > 0 and leg["commission_asset"]
+        and leg["commission_asset"] not in asset_ids
+        and leg["commission_asset"] not in USD_QUOTE_ASSETS
+    }
+    if fee_symbols:
+        asset_ids.update(
+            (found_symbol, asset_id) for found_symbol, asset_id in
+            db.query(Asset.symbol, Asset.id).filter(Asset.symbol.in_(sorted(fee_symbols))).all()
+        )
 
-    if side == "BUY" and holding is None:
-        # with_for_update() cannot lock a row that does not exist yet, so two
-        # concurrent first-ever buys can both try to insert one. The
-        # UNIQUE(user_id, asset_id) constraint turns the loser into an
-        # IntegrityError; the SAVEPOINT confines it and the winner's row is
-        # updated instead of failing an order that already executed.
-        try:
-            with db.begin_nested():
-                holding = Holding(
-                    user_id=user_id, asset_id=base_asset.id,
-                    total_quantity=Decimal("0"), available_quantity=Decimal("0"),
-                    locked_quantity=Decimal("0"), average_cost_usd=Decimal("0"),
-                    total_cost_usd=Decimal("0"),
-                )
-                db.add(holding)
-                db.flush()
-        except IntegrityError:
-            holding = (
-                db.query(Holding)
-                .filter(Holding.user_id == user_id, Holding.asset_id == base_asset.id)
-                .with_for_update()
-                .first()
-            )
-        if holding.first_acquired_at is None:
-            holding.first_acquired_at = executed_at
+    holdings = _locked_holdings(db, user_id)
 
-    if side == "SELL" and holding is None:
+    # Only the coin that arrives may need a new row: the base of a BUY, the
+    # quote coin of a SELL on a pair not quoted in dollars. A coin that only
+    # leaves (a sold base, a spent quote coin, a fee) never gets one.
+    arriving = base_symbol if side == "BUY" else (None if quote_is_usd else quote_symbol)
+    if arriving is not None and asset_ids[arriving] not in holdings:
+        holdings[asset_ids[arriving]] = _open_holding(db, user_id, asset_ids[arriving])
+
+    base_holding = holdings.get(base_asset.id)
+    if side == "SELL" and base_holding is None:
         logger.warning(
             "SELL fill for %s (user %s) with no existing Holding -- "
             "realized_pnl_usd left null, cost basis unknown",
@@ -292,44 +349,64 @@ def _record_fill(db: Session, user_id: int, order_result: Dict[str, Any],
         )
 
     zero = Decimal("0")
+    # The replay's positions, started from what is held now: [quantity, its USD
+    # cost, quantity without a known cost, first acquired, last moved]. A coin
+    # without a holding row gets no entry, which is how the replay knows a fee
+    # in it has nothing to come out of.
+    positions: Dict[str, List[Any]] = {}
+    for held_symbol, asset_id in asset_ids.items():
+        row = holdings.get(asset_id)
+        if row is not None:
+            positions[held_symbol] = [
+                max(row.total_quantity or zero, zero), row.total_cost_usd or zero, zero, None, None,
+            ]
+
+    realized_by_leg = replay_realized_pnl(
+        [
+            {
+                "key": index, "side": side, "base": base_symbol, "quote": quote_symbol,
+                "quantity": leg["quantity"], "quote_quantity": leg["quote_quantity"],
+                "commission": leg["commission"], "commission_asset": leg["commission_asset"],
+                "executed_at": executed_at,
+            }
+            for index, leg in enumerate(legs)
+        ],
+        lambda _symbol, _when: quote_usd_rate,   # asked for the quote coin of a non-dollar pair only
+        positions,
+    )
+
+    for held_symbol, position in positions.items():
+        row = holdings.get(asset_ids[held_symbol])
+        if row is None:
+            continue  # the replay opened an empty position for a coin with no row; nothing is held
+        costed_qty, cost, uncosted_qty = (
+            position[POSITION_QTY], position[POSITION_COST], position[POSITION_UNCOSTED_QTY],
+        )
+        # Quantity without a known cost is carried at the average of the rest,
+        # as the ledger rebuild and the balance sync carry it.
+        new_qty = costed_qty + uncosted_qty
+        new_cost = cost + uncosted_qty * ((cost / costed_qty) if costed_qty > 0 else zero)
+        old_qty = row.total_quantity or zero
+        if new_qty == old_qty and new_cost == (row.total_cost_usd or zero):
+            continue
+        available = row.available_quantity or zero
+        if new_qty >= old_qty:
+            row.available_quantity = available + (new_qty - old_qty)
+            if row.first_acquired_at is None and new_qty > 0:
+                row.first_acquired_at = executed_at
+        else:
+            row.available_quantity = min(max(available - (old_qty - new_qty), zero), new_qty)
+        row.total_quantity = new_qty
+        row.total_cost_usd = new_cost
+        row.average_cost_usd = (new_cost / new_qty) if new_qty > 0 else zero
+        row.last_transaction_at = executed_at
+
     total_realized = None
     trades = []
-
-    for leg in _fill_legs(order_result, executed_qty, cummulative_quote):
-        qty = leg["quantity"]
-        # A fee charged in the base asset comes out of the base balance itself.
-        base_fee = leg["commission"] if leg["commission_asset"] == base_symbol else zero
-        leg_usd = (leg["quote_quantity"] * quote_usd_rate) if quote_usd_rate is not None else None
-        realized = None
-
-        if holding is not None:
-            old_qty = holding.total_quantity or zero
-            old_cost = holding.total_cost_usd or zero
-            available = holding.available_quantity or zero
-
-            if side == "BUY":
-                net_qty = max(qty - base_fee, zero)
-                new_qty = old_qty + net_qty
-                if leg_usd is not None:
-                    new_cost = old_cost + leg_usd
-                else:
-                    new_cost = old_cost + ((old_cost / old_qty) * net_qty if old_qty > 0 else zero)
-                holding.available_quantity = available + net_qty
-            else:
-                realized, _, _ = realize_sell(old_qty, old_cost, qty, leg_usd)
-                new_qty = max(old_qty - qty - base_fee, zero)
-                # The remainder keeps its average cost.
-                new_cost = (old_cost * new_qty / old_qty) if old_qty > 0 else zero
-                holding.available_quantity = min(max(available - qty - base_fee, zero), new_qty)
-                if realized is not None:
-                    holding.realized_pnl_usd = (holding.realized_pnl_usd or zero) + realized
-                    total_realized = (total_realized or zero) + realized
-
-            holding.total_quantity = new_qty
-            holding.total_cost_usd = new_cost
-            holding.average_cost_usd = (new_cost / new_qty) if new_qty > 0 else zero
-            holding.last_transaction_at = executed_at
-
+    for index, leg in enumerate(legs):
+        realized = realized_by_leg.get(index)
+        if realized is not None:
+            total_realized = (total_realized or zero) + realized
         trade = Trade(
             user_id=user_id,
             binance_order_id=str(order_result.get("orderId", "")),
@@ -339,7 +416,7 @@ def _record_fill(db: Session, user_id: int, order_result: Dict[str, Any],
             quote_asset_id=quote_asset.id,
             side=side,
             order_type=order_result.get("type", "MARKET"),
-            quantity=qty,
+            quantity=leg["quantity"],
             price=leg["price"],
             quote_quantity=leg["quote_quantity"],
             commission=leg["commission"],
@@ -351,6 +428,8 @@ def _record_fill(db: Session, user_id: int, order_result: Dict[str, Any],
         )
         db.add(trade)
         trades.append(trade)
+    if total_realized is not None and base_holding is not None:
+        base_holding.realized_pnl_usd = (base_holding.realized_pnl_usd or zero) + total_realized
 
     # Ids are read after the flush and before the commit: afterwards each
     # object is expired and reading its id would cost a SELECT per trade.

@@ -60,13 +60,16 @@ Cash-flow model (`portfolio_growth`)
     * the ledger ends away from the actual holding (unrecorded deposits or
       withdrawals, an incomplete import). Fees taken out of the ledger in a
       trade's quote asset or in a third asset widen the allowed difference
-      upwards by exactly their amount, for a holding that has not caught up
-      with them yet. A synced balance and a holding rebuilt from the trade
-      list (`api/trade_import.replay_realized_pnl`) both have those fees
-      taken out and equal the ledger; a live order fill moves only the traded
-      asset's holding until the next balance sync (`api/orders._record_fill`),
-      and a holding rebuilt before the replay deducted these fees keeps them
-      until that account's next ledger write. Either is explained;
+      upwards by exactly their amount, for a holding written before those
+      fees were taken out of holdings. Every current writer takes them out,
+      and its holding equals the ledger: a synced balance, a holding rebuilt
+      from the trade list (`api/trade_import.replay_realized_pnl`) and a
+      live order fill (`api/orders._record_fill`, which applies that same
+      replay to the holdings it touches). What the allowance still explains
+      is older data only: a ledger-mode holding rebuilt before the replay
+      deducted these fees keeps them until that account's next ledger write,
+      and an order filled before `_record_fill` moved the fee coin keeps
+      them until that account's next balance sync;
     * a transfer has no known USD value;
     * a fee cannot be valued (see above);
     * a held asset has no current price, so the terminal value is unknown.
@@ -241,7 +244,7 @@ class TradeFlows:
     # Symbols of fee assets a fee could not be valued in.
     unpriced_fees: Set[str] = field(default_factory=set)
     # Fee quantity taken out of the ledger in a quote or third asset, by asset
-    # id: what a holding that has not caught up yet may still carry.
+    # id: what a holding written before holdings lost these fees may still carry.
     fee_spent: Dict[int, Decimal] = field(default_factory=dict)
 
 
@@ -477,10 +480,11 @@ def portfolio_growth(trades, positions, converter, now: Optional[datetime] = Non
         ledger_qty = ledger.get(asset_id, ZERO)
         held_qty = held[asset_id].quantity if asset_id in held else ZERO
         slack = LEDGER_DUST + max(abs(ledger_qty), held_qty) * LEDGER_TOLERANCE
-        # A holding may still carry the fees this ledger took out of it in a
-        # quote or third asset (after a live order fill until the next sync,
-        # or rebuilt before the replay deducted them; a synced or freshly
-        # rebuilt one does not): anywhere in between is explained.
+        # A holding written before holdings lost these fees may still carry
+        # what this ledger took out of it in a quote or third asset (rebuilt
+        # before the replay deducted them, or filled by an order before
+        # `orders._record_fill` did; nothing written today does): anywhere in
+        # between is explained.
         fees_out = replayed.fee_spent.get(asset_id, ZERO)
         if held_qty < ledger_qty - slack or held_qty > ledger_qty + fees_out + slack:
             mismatched.append(symbol)
