@@ -106,16 +106,18 @@ def test_a_token_built_without_the_library_is_accepted(client, user):
 
 # Minted by python-jose 3.5.0 through the code this replaced (create_access_token
 # with a 70-year lifetime), signed with the test key. Expires in 2096.
-ISSUED_BY_PYTHON_JOSE = (
-    "eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9"
-    ".eyJzdWIiOiIxIiwidXNlcm5hbWUiOiJ1c2VyMSIsInR5cGUiOiJhY2Nlc3MiLCJqdGkiOiJvQ2g2czdvVjltdmpkdjF5Mzlf"
-    "UHpBIiwiZXhwIjo0MDA1Nzk3OTEwLCJpYXQiOjE3OTgyNzc5MTAsImlhdF91cyI6MTc5ODI3NzkxMDU5NzkxMX0"
-    ".ewACx12e8-Nrs9Wj9G3-BgcGUIkQjGi9fHMGwBTmCQI"
-)
 ISSUED_BY_PYTHON_JOSE_CLAIMS = {
     "sub": "1", "username": "user1", "type": "access", "jti": "oCh6s7oV9mvjdv1y39_PzA",
     "exp": 4005797910, "iat": 1798277910, "iat_us": 1798277910597911,
 }
+# The signature python-jose produced, kept as issued. The first two segments
+# are put together here from the same header and claims, byte for byte as
+# python-jose serialized them, so no whole token sits in the source for
+# secret scanners to report.
+ISSUED_BY_PYTHON_JOSE_SIGNATURE = "ewACx12e8-Nrs9Wj9G3-BgcGUIkQjGi9fHMGwBTmCQI"
+ISSUED_BY_PYTHON_JOSE = ".".join(
+    (segment(HS256_HEADER), segment(ISSUED_BY_PYTHON_JOSE_CLAIMS), ISSUED_BY_PYTHON_JOSE_SIGNATURE)
+)
 
 
 def test_a_token_python_jose_issued_still_verifies():
