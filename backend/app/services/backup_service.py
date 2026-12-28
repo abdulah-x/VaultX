@@ -215,6 +215,11 @@ class BackupService:
         # under Docker Compose), e.g. to write to a mounted off-host disk.
         self.backup_dir = Path(os.getenv("BACKUP_DIR") or BACKUP_DIR)
         self.backup_dir.mkdir(parents=True, exist_ok=True)
+        # A dump is the whole database: readable by the application user only.
+        try:
+            self.backup_dir.chmod(0o700)
+        except OSError as e:
+            logger.warning("The backup directory could not be made private: %s", type(e).__name__)
         self.is_postgres = IS_POSTGRES
         self._validity_cache: Dict[Tuple[str, int, int], bool] = {}
 
@@ -291,6 +296,7 @@ class BackupService:
         engine = create_engine(
             url,
             poolclass=NullPool,
+            hide_parameters=True,
             connect_args={"connect_timeout": 10, "application_name": "vaultx-backup"},
         )
         try:
@@ -313,6 +319,7 @@ class BackupService:
             subprocess.run(
                 cmd, env=env, check=True, capture_output=True, text=True,
                 timeout=PG_TOOL_TIMEOUT_SECONDS,
+                umask=0o077,  # a dump file is private from its first byte
             )
         except subprocess.TimeoutExpired:
             logger.error("%s timed out after %ss", cmd[0], PG_TOOL_TIMEOUT_SECONDS)
@@ -948,6 +955,10 @@ class BackupService:
 
             try:
                 validation = self._restore_into(target, backup_path, manifest, conn)
+                # After the validation, which compares with the manifest. Here
+                # and not only in the switch: DATABASE_URL may be pointed at
+                # the restored database by hand.
+                self._end_sessions_in(target, "database_restored")
                 marker = {
                     "restore_id": restore_id,
                     "state": "restored",
@@ -1287,6 +1298,28 @@ class BackupService:
         except BackupBusy:
             return False
 
+    def _end_sessions_in(self, database: str, reason: str) -> int:
+        """End every open session recorded in a database that is about to go live.
+
+        A refresh token is checked against its row alone, so an older copy of
+        user_sessions would accept tokens again that were revoked since: signed
+        out, stolen and noticed, or ended by a password change.
+        """
+        with self._connect(database) as connection:
+            # A dump from before the table (or before revocation) has no session to end.
+            if not connection.execute(text(
+                "SELECT 1 FROM information_schema.columns WHERE table_schema = 'public' "
+                "AND table_name = 'user_sessions' AND column_name = 'revoked_reason'"
+            )).first():
+                return 0
+            return connection.execute(
+                text(
+                    "UPDATE public.user_sessions SET revoked_at = timezone('UTC', now()), revoked_reason = :reason "
+                    "WHERE revoked_at IS NULL"
+                ),
+                {"reason": reason},
+            ).rowcount
+
     def _after_switch(self, user_ids: List[int]) -> Dict[str, Any]:
         """What has to follow a switch of the live database, in this and every other process."""
         outcome: Dict[str, Any] = {}
@@ -1412,6 +1445,10 @@ class BackupService:
                     "stack right after the switch so the entrypoint migrates it.",
                     "ALEMBIC_REVISION_MISMATCH",
                 )
+
+            # Before anything moves, so a failure leaves everything as it was.
+            # A rollback brings back the sessions of the database set aside.
+            self._end_sessions_in(incoming, "database_restored")
 
             user_ids = sorted(set(self._user_ids_of(live)) | set(self._user_ids_of(incoming)))
             now = _utcnow().isoformat()

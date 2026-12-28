@@ -28,11 +28,12 @@ logger = logging.getLogger(__name__)
 sys.path.append(os.path.dirname(os.path.abspath(__file__)))
 
 from core.config import settings
+from core.deployment import check_deployment
 from core.errors import (
     APIError, PayloadTooLargeError, create_error_response,
     api_error_handler, validation_error_handler,
     http_exception_handler, database_error_handler,
-    binance_error_handler, general_exception_handler
+    binance_error_handler, general_exception_handler, unencodable_text_handler
 )
 
 @asynccontextmanager
@@ -44,6 +45,9 @@ async def lifespan(app: FastAPI):
     is fine because the body only executes once the module has fully imported.
     """
     task = None
+
+    # Before anything is served: raises on a public deployment with published passwords.
+    check_deployment()
 
     threading.Thread(target=_finish_startup, name="finish-startup", daemon=True).start()
 
@@ -196,7 +200,7 @@ class GuestRestrictionMiddleware:
             return
 
         request = Request(scope)
-        path = request.url.path
+        path = scope["path"]  # what the router matches, not a URL rebuilt from headers
         method = request.method
 
         needs_check = (
@@ -362,6 +366,7 @@ class SecurityHeadersMiddleware:
 
     * X-Content-Type-Options: nosniff - a response is what its Content-Type says.
     * X-Frame-Options: DENY - no page of this origin (the docs UI included) can be framed.
+    * Content-Security-Policy on JSON answers: opened as a page, one can load and run nothing.
     * Referrer-Policy: no-referrer - URLs of this API never travel in a Referer header.
     * Cache-Control: no-store on JSON answers to requests that carried an
       Authorization header, unless the handler set its own, so account data is
@@ -389,6 +394,8 @@ class SecurityHeadersMiddleware:
                 headers.setdefault("X-Content-Type-Options", "nosniff")
                 headers.setdefault("X-Frame-Options", "DENY")
                 headers.setdefault("Referrer-Policy", "no-referrer")
+                if headers.get("content-type", "").startswith("application/json"):
+                    headers.setdefault("Content-Security-Policy", "default-src 'none'; frame-ancestors 'none'")
                 if self.hsts:
                     headers.setdefault("Strict-Transport-Security", self.hsts)
                 if (
@@ -681,8 +688,9 @@ _register("account", _optional_router("api.account", "Account routes"), tags=["A
 _register("auto_sync", _optional_router("api.auto_sync", "Auto-sync routes"), tags=["Auto Sync"])
 # Static /trades/manual and /trades/import/csv paths: must precede the trades catch-all.
 _register("manual_trades", _optional_router("api.manual_trades", "Manual trades routes"),
-          tags=["Manual Trades"])
-_register("transfers", _optional_router("api.transfers", "Transfers routes"), tags=["Transfers"])
+          tags=["Manual Trades"], limit="ledger")
+_register("transfers", _optional_router("api.transfers", "Transfers routes"), tags=["Transfers"],
+          limit="ledger")
 
 # ── end of the new-router block ─────────────────────────────────────────────
 
@@ -1127,6 +1135,7 @@ async def api_info():
 app.add_exception_handler(APIError, api_error_handler)
 app.add_exception_handler(RequestValidationError, validation_error_handler)
 app.add_exception_handler(StarletteHTTPException, http_exception_handler)
+app.add_exception_handler(UnicodeEncodeError, unencodable_text_handler)
 app.add_exception_handler(SQLAlchemyError, database_error_handler)
 app.add_exception_handler(BinanceAPIException, binance_error_handler)
 app.add_exception_handler(Exception, general_exception_handler)

@@ -62,6 +62,7 @@ from sqlalchemy import exists, func, text
 from sqlalchemy.dialects.postgresql import insert as pg_insert
 from sqlalchemy.orm import Session
 
+from core.errors import RateLimitError
 from core.redis_client import redis_client
 from database.connection import SessionLocal
 from database.models import Asset, HistoricDailyClose, Holding, Trade, Transfer, User
@@ -666,11 +667,15 @@ def _ensure_closes(
         if todo:
             client = None
             try:
-                from services.binance.client import public_client_blocking
+                from services.binance.client import BinanceUnavailableError, public_client_blocking
 
                 # Mainnet whatever BINANCE_TESTNET says: testnet prices are not
                 # market prices (see data_pipeline/live_stream.py).
                 client = public_client_blocking(False)
+                if charge is None:  # the scheduler counts its own
+                    from services.binance.budget import guarded
+
+                    client = guarded(client, "daily-closes")
             except Exception as e:
                 logger.warning("Historic prices: Binance is not reachable (%s)", type(e).__name__)
                 for symbol in sorted({run.symbol for run in todo}):
@@ -692,7 +697,7 @@ def _ensure_closes(
                         continue
                     try:
                         closes, market, reason = _fetch_run(client, run, pairs, budget, charge, hints)
-                    except _Stop:
+                    except (_Stop, RateLimitError, BinanceUnavailableError):
                         stopped = True
                         miss(run, "rate_limited")
                         continue

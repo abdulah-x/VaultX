@@ -11,6 +11,7 @@ from starlette.exceptions import HTTPException as StarletteHTTPException
 from binance.exceptions import BinanceAPIException
 from typing import Any, Dict, Optional
 import logging
+import re
 import traceback
 from datetime import datetime
 
@@ -24,6 +25,17 @@ def _strip_exception_text(message: Any) -> str:
     """Keep only the leading description of a server-error message."""
     text = str(message).split(":", 1)[0].strip()
     return text[:200] or "An unexpected error occurred"
+
+
+_REQUEST_IP = re.compile(r"[,;.]?\s*request ip:?\s*[0-9a-fA-F.:]*", re.IGNORECASE)
+_ADDRESS = re.compile(r"\b\d{1,3}(?:\.\d{1,3}){3}\b|\b(?:[0-9a-fA-F]{1,4}:){3,}[0-9a-fA-F:]*")
+
+
+def safe_binance_text(message: Any) -> str:
+    """Binance's own wording for the client, without this server's address in it
+    (rejected keys and rate limits are answered with the IP the call came from)."""
+    text = _ADDRESS.sub("[address]", _REQUEST_IP.sub("", str(message or ""))).strip()
+    return text[:200] or "no reason given"
 
 
 class APIError(Exception):
@@ -331,10 +343,10 @@ async def binance_error_handler(request: Request, exc: BinanceAPIException) -> J
     request_id = getattr(request.state, 'request_id', None)
     
     api_error = ExternalAPIError(
-        f"Binance API error: {exc.message}",
+        f"Binance API error: {safe_binance_text(exc.message)}",
         {
             "binance_code": exc.code,
-            "binance_message": exc.message,
+            "binance_message": safe_binance_text(exc.message),
             "status_code": exc.status_code
         }
     )
@@ -352,6 +364,14 @@ async def binance_error_handler(request: Request, exc: BinanceAPIException) -> J
     return JSONResponse(
         status_code=api_error.status_code,
         content=create_error_response(api_error, request_id)
+    )
+
+async def unencodable_text_handler(request: Request, exc: UnicodeEncodeError) -> JSONResponse:
+    """Half a surrogate pair ("\\ud800"): valid JSON, but not text that can be stored or sent."""
+    error = ValidationError("The request contains text that is not valid Unicode.")
+    return JSONResponse(
+        status_code=error.status_code,
+        content=create_error_response(error, getattr(request.state, "request_id", None)),
     )
 
 async def general_exception_handler(request: Request, exc: Exception) -> JSONResponse:

@@ -265,7 +265,7 @@ async def _csv_request(request: Request, options: Dict[str, Any]) -> Dict[str, A
         raw = await _read_body(request, csv_import.MAX_CSV_BYTES * 2 + 4096)
         try:
             body = json.loads(raw)
-        except ValueError:
+        except (ValueError, RecursionError):  # not JSON, or nested without end
             raise ValidationError("The request body is not valid JSON.")
         if not isinstance(body, dict) or not isinstance(body.get("csv"), str):
             raise ValidationError('Send {"csv": "<the CSV text>"} or the CSV itself with Content-Type: text/csv.')

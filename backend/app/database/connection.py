@@ -134,10 +134,13 @@ def session_options(idle_in_transaction: float, statement: float) -> dict:
 
 _session_options = session_options(IDLE_IN_TRANSACTION_TIMEOUT, STATEMENT_TIMEOUT)
 
+# hide_parameters: a database error is logged with its statement, and the bound
+# values would put password hashes and encrypted API keys into the log.
 engine = create_engine(
     DATABASE_URL,
     connect_args=_session_options,
     echo=False,
+    hide_parameters=True,
     pool_size=POOL_SIZE,
     max_overflow=MAX_OVERFLOW,
     pool_timeout=POOL_TIMEOUT,
@@ -174,6 +177,7 @@ SLOT_TIMEOUT = max(0.1, _env_number("DB_SLOT_TIMEOUT", 30.0, float))
 health_engine = create_engine(
     DATABASE_URL,
     echo=False,
+    hide_parameters=True,
     pool_size=1,
     max_overflow=0,
     pool_timeout=2,

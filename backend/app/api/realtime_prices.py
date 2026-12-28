@@ -72,9 +72,9 @@ from core.dependencies import get_db, get_current_active_user, resolve_user_from
 from core.errors import AuthenticationError, ServiceUnavailableError
 from core.redis_client import redis_client
 from core.redis_streams import redis_streams, to_pair_symbol
-from core.validators import get_client_ip
+from core.validators import get_client_ip, network_of
 from database.connection import SessionLocal
-from database.models import User, Holding, Asset, CurrentPrice
+from database.models import User, UserSession, Holding, Asset, CurrentPrice
 
 router = APIRouter()
 logger = logging.getLogger(__name__)
@@ -281,16 +281,23 @@ def _recheck_sessions_blocking(
     _RECHECK_UNAVAILABLE.
 
     Runs in a worker thread, once per interval for all of this worker's
-    sockets: one short database query for every user involved, then one Redis
+    sockets: two short database queries (users, sessions), then one Redis
     round trip per distinct token and one per distinct session. No connection
     is held between runs.
     """
     user_ids = {user_id for _cid, _token, user_id, _issued, _sid in sessions}
     active: Optional[Dict[int, bool]] = None
+    open_sessions: Set[str] = set()
     db = None
     try:
         db = SessionLocal()
         rows = db.query(User.id, User.is_active).filter(User.id.in_(user_ids)).all()
+        session_ids = {sid for *_rest, sid in sessions if sid}
+        open_sessions = {
+            sid for (sid,) in db.query(UserSession.session_token).filter(
+                UserSession.session_token.in_(session_ids), UserSession.revoked_at.is_(None)
+            )
+        } if session_ids else set()
         active = {user_id: bool(is_active) for user_id, is_active in rows}
     except SQLAlchemyError as e:
         logger.warning("Price-stream re-check could not read users: %s", type(e).__name__)
@@ -314,7 +321,10 @@ def _recheck_sessions_blocking(
         # sessions list, a replayed refresh token) takes every access token it
         # issued with it: the same check resolve_user_from_token makes.
         if session_id and session_id not in ended_sessions:
-            ended_sessions[session_id] = auth_manager.is_session_revoked({ACCESS_SESSION_CLAIM: session_id})
+            ended_sessions[session_id] = (
+                session_id not in open_sessions
+                or auth_manager.is_session_revoked({ACCESS_SESSION_CLAIM: session_id})
+            )
         if blacklisted or (epoch is not None and issued_us <= epoch) or ended_sessions.get(session_id, False):
             verdicts[connection_id] = "Token has been invalidated"
         elif user_id not in active:
@@ -903,7 +913,7 @@ async def websocket_price_stream(websocket: WebSocket):
         # 1. A slot for this address before anything is done for it: this is
         #    what bounds both open sockets and sockets waiting to authenticate.
         full = await price_manager.acquire_slots(connection_id, held_slots, [
-            (f"conns:ip:{client_ip}", WS_MAX_CONNECTIONS_PER_IP),
+            (f"conns:ip:{network_of(client_ip)}", WS_MAX_CONNECTIONS_PER_IP),
             (SLOT_ALL, WS_MAX_CONNECTIONS_TOTAL),
         ])
         if full is not None:

@@ -153,7 +153,7 @@ async def import_transfers(
     )
     # After the response: closes this import stored also price other accounts.
     background_tasks.add_task(reprice_pending)
-    connection = await get_user_connection(current_user)
+    connection = await get_user_connection(current_user, patient=True)
     end = utcnow_naive()
     # Same per-user lock as the scheduler and the manual sync/import routes;
     # raises UserSyncBusyError (409) when one of them is already running.

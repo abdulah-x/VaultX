@@ -28,6 +28,7 @@ import csv
 import io
 import os
 import re
+from collections import Counter
 from dataclasses import dataclass, field
 from typing import Any, Dict, List, Optional, Tuple
 
@@ -35,6 +36,8 @@ from api.trade_import import QUOTE_ASSETS
 from core.errors import APIError, ValidationError
 
 MAX_CSV_BYTES = int(os.getenv("TRADE_CSV_MAX_BYTES", str(2 * 1024 * 1024)))
+# The layouts have at most twelve; exports from elsewhere carry a few more.
+MAX_CSV_COLUMNS = 100
 MAX_CSV_ROWS = int(os.getenv("TRADE_CSV_MAX_ROWS", "5000"))
 # A cell longer than this is not a trade field (notes are capped at 2000).
 _MAX_CELL_CHARS = 4000
@@ -117,8 +120,10 @@ def _delimiter(header_line: str) -> str:
 
 def _detect(header: List[str], requested: str) -> Tuple[str, Dict[str, int]]:
     """(format, {field: column index}). Raises ValidationError for an unknown layout."""
+    if len(header) > MAX_CSV_COLUMNS:
+        raise ValidationError(f"The CSV has {len(header)} columns; at most {MAX_CSV_COLUMNS} are expected.")
     names = [_normalize_header(cell) for cell in header]
-    duplicates = sorted({n for n in names if n and names.count(n) > 1})
+    duplicates = sorted(n for n, times in Counter(names).items() if n and times > 1)
     if duplicates:
         raise ValidationError(f"The CSV header repeats a column: {', '.join(duplicates)}")
     present = set(names)

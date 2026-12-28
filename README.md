@@ -80,6 +80,16 @@ All settings are documented in [`backend/.env.example`](backend/.env.example). O
 
 `GEMINI_API_KEY`, the Google values and `REDIS_PASSWORD` must also be set in the root `.env`, which Docker Compose reads.
 
+## Running it for other people
+
+By default VaultX can only be reached from the computer it runs on. To put it on a server:
+
+1. Set your own `POSTGRES_PASSWORD` and `REDIS_PASSWORD` in the root `.env`, and `CREDENTIAL_ENCRYPTION_KEY` in `backend/.env`.
+2. Put a reverse proxy with HTTPS in front, and set `FRONTEND_URL`, `ALLOWED_ORIGINS`, `NEXT_PUBLIC_API_URL` and `FORWARDED_ALLOW_IPS` to match it.
+3. Keep `DEBUG=false`, and set `ENABLE_DOCS=false` and `HSTS_ENABLED=true`.
+
+VaultX refuses to start on a public address with the default passwords, with debug mode on, or with every website allowed to call it.
+
 ## Project layout
 
 ```
@@ -91,7 +101,7 @@ docs/       Architecture diagrams
 ## Good to know
 
 - Backtests and the optimizer analyse past data. They are not predictions, and nothing here is financial advice.
-- VaultX never places a trade. It only reads your Binance account, and it refuses API keys that are allowed to withdraw.
+- VaultX never places a trade. It only reads your Binance account, refuses API keys that are allowed to withdraw, and warns about keys that can trade. A read-only key is all it needs.
 - The Binance testnet has no deposit or withdrawal history, so none is imported there. You can add transfers by hand.
 
 ## License

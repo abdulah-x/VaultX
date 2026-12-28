@@ -209,7 +209,10 @@ def parse_time(value: Any, field: str = "executed_at") -> datetime:
                     f"{field} must be an ISO 8601 date and time in UTC, e.g. 2026-03-01T14:30:00Z"
                 )
     if moment.tzinfo is not None:
-        moment = moment.astimezone(timezone.utc).replace(tzinfo=None)
+        try:
+            moment = moment.astimezone(timezone.utc).replace(tzinfo=None)
+        except OverflowError:  # year 1 or 9999, moved out of range by its offset
+            raise ValueError(f"{field} is not a valid date and time")
     if moment < EARLIEST_TRADE:
         raise ValueError(f"{field} is before {EARLIEST_TRADE:%Y-%m-%d}")
     if moment > datetime.now(timezone.utc).replace(tzinfo=None) + FUTURE_TOLERANCE:
@@ -223,7 +226,7 @@ def clean_notes(value: Any) -> Optional[str]:
         return None
     if not isinstance(value, str):
         raise ValueError("notes must be text")
-    text = "".join(ch for ch in value if ch in "\n\t" or (ord(ch) >= 32 and ord(ch) != 127)).strip()
+    text = "".join(ch for ch in value if ch in "\n\t" or (ord(ch) >= 32 and ord(ch) != 127 and not 0xD800 <= ord(ch) <= 0xDFFF)).strip()
     if len(text) > MAX_NOTES_LENGTH:
         raise ValueError(f"notes may be at most {MAX_NOTES_LENGTH} characters")
     return text or None

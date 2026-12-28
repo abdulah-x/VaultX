@@ -22,7 +22,7 @@ from core.config import settings
 from core.errors import AuthenticationError
 from core.jwt_codec import TokenError, decode_token, encode_token
 from core.redis_client import redis_client
-from core.validators import MAX_PASSWORD_BYTES, normalize_ip
+from core.validators import MAX_PASSWORD_BYTES, UNKNOWN_IP, network_of, normalize_ip
 from database.models import EmailVerificationWaiver, User, UserSession
 
 logger = logging.getLogger(__name__)
@@ -259,6 +259,32 @@ class AuthManager:
             return False
         return self.verify_password(password, user.hashed_password)
 
+    def lock_user(self, db: Session, user_id: int) -> Optional[User]:
+        """The user's row as it is now, locked until the transaction ends. None if gone.
+
+        A sign-in and a password change (or reset, or hand-over) both take
+        this lock around what they write. Without it a sign-in that checked
+        the old password just before the change could record its session just
+        after, and that session would outlive the password. Unwritten changes
+        to the object are overwritten, so call it before making any.
+
+        FOR NO KEY UPDATE: rows that merely refer to the user can still be added.
+        """
+        return (
+            db.query(User).filter(User.id == user_id)
+            .populate_existing().with_for_update(key_share=True).first()
+        )
+
+    def has_signed_in_from(self, db: Session, user_id: int, ip_address: Optional[str]) -> bool:
+        """Whether a recorded session of this user was used from the caller's network."""
+        network = network_of(ip_address)
+        if network == UNKNOWN_IP:
+            return False
+        rows = db.query(UserSession.ip_address, UserSession.last_ip_address).filter(
+            UserSession.user_id == user_id
+        ).all()
+        return any(network_of(seen) == network for row in rows for seen in row if seen)
+
     # ---- Sessions and refresh tokens ----
 
     @property
@@ -485,8 +511,11 @@ class AuthManager:
         except SQLAlchemyError as e:
             logger.error("Could not clear the unverified-address marker of user %s (%s)", user_id, type(e).__name__)
 
-    def email_is_unproven(self, db: Session, user_id: int) -> bool:
-        """True if the account was activated without anyone proving they own its address."""
+    def email_is_unproven(self, db: Session, user_id: int, if_unreadable: bool = False) -> bool:
+        """True if the account was activated without anyone proving they own its address.
+
+        `if_unreadable` is the answer when the database cannot say.
+        """
         try:
             with db.begin_nested():
                 return db.query(EmailVerificationWaiver.user_id).filter(
@@ -494,7 +523,7 @@ class AuthManager:
                 ).first() is not None
         except SQLAlchemyError as e:
             logger.error("Could not read the unverified-address marker of user %s (%s)", user_id, type(e).__name__)
-            return False
+            return if_unreadable
 
 # Global auth manager instance
 auth_manager = AuthManager()

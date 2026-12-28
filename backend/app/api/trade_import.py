@@ -18,7 +18,7 @@ import os
 from binance.exceptions import BinanceAPIException
 
 from core.dependencies import enforce_rate_limit, get_db, get_current_active_user, rate_limited, require_not_guest
-from core.errors import APIError, DatabaseError, ExternalAPIError, ValidationError
+from core.errors import APIError, DatabaseError, ExternalAPIError, ValidationError, safe_binance_text
 from core.audit import log_audit_event
 from core.decimal_utils import stringify_decimals
 from services.analytics.trade_stats import average_holding_times, fee_breakdown, win_rate
@@ -652,7 +652,7 @@ class TradeHistoryImporter:
         # Nothing below may hold a pooled connection across a Binance call: an
         # import makes up to MAX_IMPORT_SYMBOLS of them, one after another.
         release_db(db)
-        connection = await get_user_connection(user)
+        connection = await get_user_connection(user, patient=True)
         client = connection.client
 
         logger.info(f"🔄 Starting trade import for user {user_id}")
@@ -688,7 +688,7 @@ class TradeHistoryImporter:
             except BinanceAPIException as e:
                 if e.code in (-2014, -2015, -1022):
                     raise BinanceCredentialsRejectedError(details={"binance_code": e.code})
-                failed_symbols.append({"symbol": trading_symbol, "error": e.message, "binance_code": e.code})
+                failed_symbols.append({"symbol": trading_symbol, "error": safe_binance_text(e.message), "binance_code": e.code})
                 logger.warning(f"⚠️ Failed to get trades for {trading_symbol}: {e.code}")
                 if e.code in _RATE_LIMIT_CODES or e.status_code in (418, 429):
                     skipped_symbols.extend(

@@ -23,6 +23,9 @@ if [ -d "$backup_dir" ] && [ ! -w "$backup_dir" ]; then
   echo "    docker compose run --rm --no-deps --user root --entrypoint chown backend -R $(id -u):$(id -g) ${backup_dir}" >&2
 fi
 
+# Before anything else: not with published passwords on a public address.
+python -m core.deployment
+
 echo "→ Applying database migrations..."
 # One retry loop rather than failing outright: compose already gates on
 # postgres being healthy, but "accepting connections" and "ready for DDL" are

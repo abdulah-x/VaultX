@@ -44,6 +44,7 @@ class FakeBinance:
         self.prices: Dict[str, str] = dict(prices or {})        # "BTCUSDT" -> "50000"
         self.pairs = dict(DEFAULT_PAIRS if pairs is None else pairs)
         self.can_withdraw, self.can_read = can_withdraw, can_read
+        self.key_rights: Dict[str, bool] = {}   # further rights of the key, e.g. {"enableFutures": True}
         self.trades: Dict[str, List[Dict[str, Any]]] = {}
         self.deposits: List[Dict[str, Any]] = []
         self.withdrawals: List[Dict[str, Any]] = []
@@ -119,8 +120,8 @@ class FakeBinance:
     def get_account_api_permissions(self, **params):
         self._called("get_account_api_permissions")
         return {
-            "enableReading": self.can_read, "enableSpotAndMarginTrading": True,
-            "enableWithdrawals": self.can_withdraw,
+            "enableReading": self.can_read, "enableSpotAndMarginTrading": False,
+            "enableWithdrawals": self.can_withdraw, **self.key_rights,
         }
 
     def get_all_tickers(self):

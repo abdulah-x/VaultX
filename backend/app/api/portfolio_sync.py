@@ -15,7 +15,7 @@ import uuid
 from binance.exceptions import BinanceAPIException
 
 from core.dependencies import get_db, get_current_active_user, require_not_guest
-from core.errors import APIError, DatabaseError, ExternalAPIError
+from core.errors import APIError, DatabaseError, ExternalAPIError, safe_binance_text
 from core.audit import log_audit_event
 from core.decimal_utils import stringify_decimals
 from database.models import User, Holding, Asset, Trade
@@ -258,7 +258,7 @@ class AdvancedPortfolioSync:
             sync_start_time = utcnow_naive()
             logger.info(f"🔄 Starting portfolio sync for user {user_id}")
 
-            connection = await get_user_connection(user)
+            connection = await get_user_connection(user, patient=True)
             client = connection.client
 
             # An empty list here is a real, empty account; errors raise.
@@ -321,7 +321,7 @@ class AdvancedPortfolioSync:
         except Exception as e:
             if isinstance(e, BinanceAPIException):
                 error: APIError = ExternalAPIError(
-                    f"Binance API error: {e.message}", {"binance_code": e.code}
+                    f"Binance API error: {safe_binance_text(e.message)}", {"binance_code": e.code}
                 )
             elif isinstance(e, APIError):
                 error = e

@@ -13,6 +13,7 @@ from pydantic import BaseModel, EmailStr, Field, field_validator
 from typing import Optional, Dict, Any, Tuple
 from datetime import datetime, timedelta
 import hashlib
+import hmac
 import logging
 import math
 import time
@@ -57,6 +58,7 @@ from core.audit import log_audit_event
 from core.validators import (
     MAX_LOGIN_PASSWORD_LENGTH,
     get_client_ip,
+    network_of,
     normalize_email,
     validate_currency,
     validate_login_identifier,
@@ -89,6 +91,12 @@ router = APIRouter()
 MAX_LOGIN_ATTEMPTS = 10
 LOGIN_ATTEMPT_WINDOW_SECONDS = 900  # 15 minutes
 
+# The same account tried from many addresses at once. Only for networks the
+# account has no session from, so a flood of guesses cannot lock its owner out
+# of the places they use (and a password reset works from anywhere).
+MAX_LOGIN_ATTEMPTS_FROM_NEW_NETWORKS = 100
+NEW_NETWORK_LOGIN_WINDOW_SECONDS = 3600
+
 # Wrong current-password guesses, per account. One budget for every route that
 # asks for the current password (change password, change email, delete
 # account), so adding such a route does not add guesses.
@@ -108,6 +116,10 @@ REFRESH_WINDOW_SECONDS = 300
 # Email changes: requests (each may send an email) and code guesses, per account.
 EMAIL_CHANGE_REQUESTS_PER_USER = 5
 EMAIL_CHANGE_REQUEST_WINDOW_SECONDS = 3600
+# Codes sent to one new address, whichever accounts ask. Each code can be
+# guessed at a few times, so without this many accounts together could have
+# enough of them out to hit one, and could flood a mailbox.
+EMAIL_CHANGE_CODES_PER_ADDRESS = 3
 EMAIL_CHANGE_CONFIRM_ATTEMPTS = 10
 EMAIL_CHANGE_CONFIRM_WINDOW_SECONDS = 900
 
@@ -160,7 +172,7 @@ def _login_throttle_key(client_ip: str, user: Optional[User], identifier: str) -
         subject = f"u{user.id}"
     else:
         subject = "x" + hashlib.sha256(identifier.lower().encode("utf-8", "surrogatepass")).hexdigest()[:32]
-    return f"login:{client_ip}:{subject}"
+    return f"login:{network_of(client_ip)}:{subject}"
 
 def is_demo_email(email: Optional[str]) -> bool:
     return (email or "").strip().lower() == settings.demo_user_email.strip().lower()
@@ -424,7 +436,7 @@ def register_user(
 
     # Counted before the bcrypt hash and before anything is written.
     enforce_rate_limit(
-        "register", client_ip, REGISTER_MAX_PER_IP, REGISTER_WINDOW_SECONDS,
+        "register", network_of(client_ip), REGISTER_MAX_PER_IP, REGISTER_WINDOW_SECONDS,
         "Too many sign-up attempts from this address. Please try again later.",
     )
 
@@ -448,9 +460,10 @@ def register_user(
         if existing_user or is_demo_email(user_data.email):
             # A username collision is safe to state plainly — usernames are public
             # and the user has to be told to pick another. An *email* collision is
-            # not: saying "email already registered" confirms an address has an
-            # account here. Both cases therefore return the same wording, and
-            # the real reason is recorded only in the audit log.
+            # something to announce, so both cases share one wording and the real
+            # reason goes to the audit log only. That hides it from a person, not
+            # from a script: a fresh username refused with this answer means the
+            # address is known. What bounds such a script is the limit above.
             if existing_user is None:
                 reason = "email_reserved"
             elif existing_user.username.lower() == user_data.username.lower():
@@ -558,7 +571,7 @@ def guest_login(request: Request, response: Response, db: Session = Depends(get_
     # This endpoint takes no credentials, so the IP is the only thing to throttle
     # on. Without it, anyone could mint tokens in a loop and drive traffic to the
     # market-data and export endpoints on our Binance rate limit.
-    retry_after = redis_client.hit_rate_limit(f"guest:{client_ip}", GUEST_MAX_PER_IP, GUEST_WINDOW_SECONDS)
+    retry_after = redis_client.hit_rate_limit(f"guest:{network_of(client_ip)}", GUEST_MAX_PER_IP, GUEST_WINDOW_SECONDS)
     if retry_after:
         raise RateLimitError(
             "Too many demo sessions from this address. Please try again later.",
@@ -619,23 +632,46 @@ def login_user(
     try:
         user = auth_manager.find_user_by_identifier(db, identifier)
         rate_key = _login_throttle_key(client_ip, user, identifier)
+        # For the audit log. What was typed is not written down when it matches
+        # no account: people type their password into the wrong box.
+        who = f"'{user.username}'" if user is not None else "an unknown account"
 
         # Every attempt is counted before any password work (one atomic step,
         # so parallel guesses cannot all pass the check first), and a locked-out
         # attacker can't keep consuming bcrypt CPU. A success clears the count.
         retry_after = redis_client.hit_rate_limit(rate_key, MAX_LOGIN_ATTEMPTS, LOGIN_ATTEMPT_WINDOW_SECONDS)
         if retry_after:
-            log_audit_event(db, None, "login", f"Login blocked for '{identifier}': too many attempts",
+            log_audit_event(db, None, "login", f"Login blocked for {who}: too many attempts",
                              ip_address=client_ip, user_agent=user_agent, success=False, error_message="rate_limited")
             raise RateLimitError(
                 "Too many failed login attempts. Please try again later.",
                 retry_after=retry_after,
             )
 
+        if user is not None and not auth_manager.has_signed_in_from(db, user.id, client_ip):
+            retry_after = redis_client.hit_rate_limit(
+                f"login_new_network:u{user.id}", MAX_LOGIN_ATTEMPTS_FROM_NEW_NETWORKS, NEW_NETWORK_LOGIN_WINDOW_SECONDS
+            )
+            if retry_after:
+                log_audit_event(db, user.id, "login", "Login blocked: too many attempts from new networks",
+                                 ip_address=client_ip, user_agent=user_agent, success=False,
+                                 error_message="rate_limited_account")
+                raise RateLimitError(
+                    "Too many failed login attempts. Please try again later.",
+                    retry_after=retry_after,
+                )
+
         password_ok = auth_manager.check_password(user, login_data.password)
+        if password_ok:
+            # The password may have been changed while it was being checked.
+            # From here to the commit in sign_in the row is locked, so a change
+            # comes either before this look or after the session it must end.
+            checked_hash = user.hashed_password
+            user = auth_manager.lock_user(db, user.id)
+            password_ok = user is not None and hmac.compare_digest(user.hashed_password, checked_hash)
 
         if not password_ok:
-            log_audit_event(db, None, "login", f"Login failed for '{identifier}': invalid credentials",
+            log_audit_event(db, None, "login", f"Login failed for {who}: invalid credentials",
                              ip_address=client_ip, user_agent=user_agent, success=False, error_message="invalid_credentials")
             raise AuthenticationError("Invalid username/email or password")
 
@@ -714,7 +750,7 @@ def refresh_session(
     user_agent = request_user_agent(request)
 
     enforce_rate_limit(
-        "auth_refresh", client_ip, REFRESH_MAX_PER_IP, REFRESH_WINDOW_SECONDS,
+        "auth_refresh", network_of(client_ip), REFRESH_MAX_PER_IP, REFRESH_WINDOW_SECONDS,
         "Too many token refresh attempts. Please try again later.",
     )
 
@@ -1088,6 +1124,13 @@ def change_password(
 
         new_hashed_password = auth_manager.get_password_hash(password_data.new_password)
 
+        # Locked until the commit, so that a sign-in with the old password is
+        # either finished (and ended below) or refused. See lock_user.
+        checked_hash = user.hashed_password
+        user = auth_manager.lock_user(db, user_id)
+        if user is None or not hmac.compare_digest(user.hashed_password, checked_hash):
+            raise ValidationError("Current password is incorrect")
+
         # Revoke first: every outstanding token (this request's included) must
         # stop working with the old password. If that cannot be recorded the
         # password is left unchanged rather than changed with live sessions.
@@ -1235,7 +1278,10 @@ def request_email_change(
         # Whether the address already belongs to an account is not something
         # this answer gives away: the response is the same, and only an address
         # that can be used is sent a code.
-        if taken:
+        flooded = bool(redis_client.hit_rate_limit(
+            f"change_email:to:{new_email}", EMAIL_CHANGE_CODES_PER_ADDRESS, EMAIL_CHANGE_REQUEST_WINDOW_SECONDS
+        ))
+        if taken or flooded:
             email_service.cancel_email_change(user_id)
         else:
             run_in_background(email_service.issue_email_change_code, user_id, new_email)
@@ -1243,7 +1289,8 @@ def request_email_change(
         log_audit_event(db, user_id, "email_change_requested",
                          f"Email change requested for '{username}' (to {_mask_email(new_email)})",
                          entity_type="user", entity_id=user_id, ip_address=client_ip, user_agent=user_agent,
-                         success=not taken, error_message="email_unavailable" if taken else None)
+                         success=not (taken or flooded),
+                         error_message="email_unavailable" if taken else "too_many_codes" if flooded else None)
 
         return {
             "message": "If that address can be used, a confirmation code has been sent to it. "

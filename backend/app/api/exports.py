@@ -44,7 +44,7 @@ import time
 from contextlib import nullcontext
 from datetime import datetime, timedelta, timezone
 from decimal import Decimal
-from typing import Optional, Tuple
+from typing import Dict, List, Optional, Tuple
 
 from fastapi import APIRouter, Depends, Query
 from fastapi.responses import StreamingResponse, Response
@@ -415,13 +415,12 @@ def _latin1(text) -> str:
 def _column_widths(pdf, columns, rows, total_width: float):
     """Width per column, proportional to its widest content, within bounds.
 
-    A cell wider than its column wraps onto more lines (see render_pdf); it is
-    never cut.
+    A cell wider than its column wraps onto more lines (see render_pdf).
     """
     wanted = []
     for c in columns:
         longest = max([pdf.get_string_width(_latin1(c))] + [
-            pdf.get_string_width(_latin1(r.get(c, ""))) for r in rows[:500]
+            pdf.get_string_width(_pdf_text(r.get(c, ""))) for r in rows[:500]
         ])
         wanted.append(min(max(longest + 3, 12), 60))
     scale = total_width / sum(wanted)
@@ -429,13 +428,45 @@ def _column_widths(pdf, columns, rows, total_width: float):
 
 
 PDF_LINE_HEIGHT = 3.5
-# Text that can only ever be laid out as one line when it fits its column:
-# printable ASCII words separated by single spaces. Anything else (line breaks,
-# soft hyphens, runs of spaces, non-ASCII) takes the wrapping path.
-_ONE_LINE_TEXT = re.compile(r"^[\x21-\x7e]+(?: [\x21-\x7e]+)*$")
-# Cells this close (mm) to their column's usable width are measured by the
-# wrapping path instead of being assumed to fit.
+# Cells this close (mm) to their column's usable width are wrapped.
 _FIT_TOLERANCE = 0.01
+# A page holds about fifty rows, and rendering is CPU time every other request
+# waits for. More than this belongs in a spreadsheet, which the CSV is for.
+MAX_PDF_ROWS = 5000
+# Longer text (a reference may have 255 characters, a transaction hash has 64)
+# is shortened in the PDF; the CSV has it in full.
+MAX_PDF_CELL = 120
+
+
+def _pdf_text(value) -> str:
+    """A cell as the PDF shows it: one run of latin-1 text, of bounded length."""
+    text = " ".join(_latin1("" if value is None else value).split())
+    return text if len(text) <= MAX_PDF_CELL else text[: MAX_PDF_CELL - 3] + "..."
+
+
+def _wrap(text: str, usable: float, width_of) -> List[str]:
+    """The lines `text` takes in a column: broken at spaces, and inside a word
+    only when the word alone is wider than the column."""
+    if width_of(text) <= usable:
+        return [text]
+    lines: List[str] = []
+    current = ""
+    for word in text.split(" "):
+        joined = f"{current} {word}" if current else word
+        if width_of(joined) <= usable:
+            current = joined
+            continue
+        if current:
+            lines.append(current)
+            current = ""
+        for ch in word:
+            if current and width_of(current + ch) > usable:
+                lines.append(current)
+                current = ch
+            else:
+                current += ch
+    lines.append(current)
+    return lines
 
 
 def render_pdf(title, columns, rows) -> bytes:
@@ -445,9 +476,9 @@ def render_pdf(title, columns, rows) -> bytes:
 
     Lays the table out directly instead of through `FPDF.table()`. That API
     renders every cell twice with `multi_cell` (once to measure, once to draw),
-    which made a 5,000-row export take ~13 s. Here a cell that provably fits on
-    one line is drawn with a single `cell()`; only a row that really needs
-    wrapping pays for `multi_cell`. Geometry (column widths, row heights,
+    which made a 5,000-row export take ~13 s, and several times that with long
+    references. Here the lines of a cell are worked out from cached character
+    widths and drawn with `cell()`. Geometry (column widths, row heights,
     vertical centring, page breaks) follows the same rules as `FPDF.table()`.
     """
     from fpdf import FPDF
@@ -471,67 +502,48 @@ def render_pdf(title, columns, rows) -> bytes:
     left = pdf.l_margin
     line = PDF_LINE_HEIGHT
     usable = [w - 2 * pdf.c_margin - _FIT_TOLERANCE for w in col_widths]
-    one_line = _ONE_LINE_TEXT.match
 
-    def measure(texts, text_widths):
-        """(row height, per-cell text heights or None when every cell is one line)."""
-        for j, text in enumerate(texts):
-            if text and not (one_line(text) and text_widths(text) <= usable[j]):
-                break
-        else:
-            return line, None
-        heights = []
-        y = pdf.y
-        for j, text in enumerate(texts):
-            if not text:
-                heights.append(0)
-            elif one_line(text) and text_widths(text) <= usable[j]:
-                heights.append(line)
-            else:
-                # Measured from the top of the page so the dry run never meets
-                # the page-break trigger.
-                pdf.y = pdf.t_margin
-                heights.append(pdf.multi_cell(
-                    w=col_widths[j], h=line, text=text, max_line_height=line, border=0,
-                    align="L", new_x="RIGHT", new_y="TOP", dry_run=True, output="HEIGHT",
-                ))
-                pdf.y = y
-        return (max(heights) or line), heights
+    def widths_in_current_font():
+        """Text width as the sum of its characters', which is what the built-in fonts add up to."""
+        known: Dict[str, float] = {}
 
-    def draw(texts, row_height, heights):
+        def width_of(text: str) -> float:
+            total = 0.0
+            for ch in text:
+                width = known.get(ch)
+                if width is None:
+                    width = known[ch] = pdf.get_string_width(ch)
+                total += width
+            return total
+
+        return width_of
+
+    def lay_out(texts, width_of):
+        cells = [_wrap(text, usable[j], width_of) if text else [] for j, text in enumerate(texts)]
+        return cells, max([1] + [len(lines) for lines in cells]) * line
+
+    def draw(cells, row_height):
         y = pdf.y
-        if heights is None:
-            for j, text in enumerate(texts):
-                pdf.set_xy(left + col_x[j], y)
-                pdf.cell(col_widths[j], line, text, border=1, align="L")
-        else:
-            for j, text in enumerate(texts):
-                x = left + col_x[j]
-                pdf.rect(x, y, col_widths[j], row_height)
-                if text:
-                    # Vertically centred, as FPDF.table() does by default.
-                    pdf.set_xy(x, y + (row_height - heights[j]) / 2)
-                    pdf.multi_cell(
-                        w=col_widths[j], h=line, text=text, max_line_height=line, border=0,
-                        align="L", new_x="RIGHT", new_y="TOP",
-                    )
+        for j, lines in enumerate(cells):
+            x = left + col_x[j]
+            if row_height == line:
+                pdf.set_xy(x, y)
+                pdf.cell(col_widths[j], line, lines[0] if lines else "", border=1, align="L")
+                continue
+            pdf.rect(x, y, col_widths[j], row_height)
+            top = y + (row_height - len(lines) * line) / 2  # vertically centred
+            for i, text in enumerate(lines):
+                pdf.set_xy(x, top + i * line)
+                pdf.cell(col_widths[j], line, text, align="L")
         pdf.set_xy(left, y + row_height)
 
-    regular_widths = {}
-
-    def regular_width(text):
-        width = regular_widths.get(text)
-        if width is None:
-            width = regular_widths[text] = pdf.get_string_width(text)
-        return width
-
-    header = [_latin1(c) for c in columns]
+    regular_width = widths_in_current_font()
     pdf.set_font("Helvetica", "B", 6)
-    header_height, header_heights = measure(header, pdf.get_string_width)
+    header_cells, header_height = lay_out([_pdf_text(c) for c in columns], widths_in_current_font())
 
     def draw_header():
         pdf.set_font("Helvetica", "B", 6)
-        draw(header, header_height, header_heights)
+        draw(header_cells, header_height)
         pdf.set_font("Helvetica", "", 6)
 
     if pdf.will_page_break(header_height):
@@ -539,12 +551,11 @@ def render_pdf(title, columns, rows) -> bytes:
     draw_header()
 
     for r in rows:
-        texts = [_latin1(r.get(c, "")) for c in columns]
-        row_height, heights = measure(texts, regular_width)
+        cells, row_height = lay_out([_pdf_text(r.get(c, "")) for c in columns], regular_width)
         if pdf.will_page_break(row_height):
             pdf.add_page(same=True)
             draw_header()
-        draw(texts, row_height, heights)
+        draw(cells, row_height)
     return bytes(pdf.output())  # fpdf2 returns a bytearray
 
 
@@ -594,6 +605,12 @@ def _export_response(format: str, title, columns, rows, filename, user_id: Optio
     """
     if format == "csv":
         return _csv_response(columns, rows, filename)
+    if len(rows) > MAX_PDF_ROWS:
+        raise ValidationError(
+            f"A PDF can hold {MAX_PDF_ROWS} rows and this report has {len(rows)}. "
+            "Choose a shorter period, or export it as CSV.",
+            {"rows": len(rows), "max_rows": MAX_PDF_ROWS},
+        )
     with _PDF_GATE.slot(user_id, time.monotonic() + PDF_RENDER_WAIT_SECONDS):
         return _pdf_response(title, columns, rows, filename)
 
@@ -702,7 +719,7 @@ async def _tax_export(format: str, start: datetime, end: datetime, current_user:
     client = None
     if not is_guest_user(current_user):
         try:
-            client = await get_user_client(current_user)
+            client = await get_user_client(current_user, patient=True)
         except APIError as e:
             if e.error_code != "BINANCE_NOT_CONNECTED":
                 # Connected, but unreachable right now: its conversions are missing.

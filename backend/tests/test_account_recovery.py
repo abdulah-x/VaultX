@@ -18,7 +18,7 @@ from tests.support import (
 )
 
 INVALID_LINK = "This password reset link is invalid or has expired. Please request a new one."
-INVALID_CODE = "Invalid or expired verification code"
+INVALID_CODE = "Invalid or expired verification code. If the code is right, sign in on this device and enter it again."
 INVALID_CONFIRMATION = "Invalid or expired confirmation code"
 EMAIL_UNAVAILABLE = "Email address is unavailable"
 
@@ -188,8 +188,9 @@ def test_requesting_a_reset_is_audited_without_the_token(client, db, user, smtp_
 
 # ── Email verification ──────────────────────────────────────────────────────
 
-def verify(client, email, code):
-    return client.post("/api/auth/verify-email", json={"email": email, "otp": code})
+def verify(client, account, code, email=None):
+    """Enter a code while signed in as `account`."""
+    return client.post("/api/auth/verify-email", json={"email": email or account.email, "otp": code}, headers=account.headers)
 
 
 def register_unverified(client, outbox):
@@ -215,7 +216,7 @@ def test_a_new_account_must_verify_its_address_when_the_server_can_send_email(cl
     profile = client.get("/api/auth/profile", headers=account.headers)
     assert profile.status_code == 200 and profile.json()["is_verified"] is False
 
-    response = verify(client, account.email.upper(), f" {code} ")
+    response = verify(client, account, f" {code} ", email=account.email.upper())
 
     assert response.status_code == 200 and response.json()["verified"] is True
     assert client.get("/api/portfolio/summary", headers=account.headers).status_code == 200
@@ -226,12 +227,12 @@ def test_a_verification_code_works_once_and_failures_all_read_the_same(client, s
     account, code = register_unverified(client, smtp_configured)
 
     refused = [
-        verify(client, account.email, wrong(code)),      # wrong code
-        verify(client, "nobody@example.com", code),      # no such account
-        verify(client, user.email, code),                # already verified account
+        verify(client, account, wrong(code)),      # wrong code
+        verify(client, account, code, email="nobody@example.com"),      # no such account
+        verify(client, account, code, email=user.email),                # already verified account
     ]
-    assert verify(client, account.email, code).status_code == 200
-    refused.append(verify(client, account.email, code))  # used
+    assert verify(client, account, code).status_code == 200
+    refused.append(verify(client, account, code))  # used
 
     for response in refused:
         assert assert_error(response, 422, "VALIDATION_ERROR")["message"] == INVALID_CODE
@@ -240,9 +241,9 @@ def test_a_verification_code_works_once_and_failures_all_read_the_same(client, s
 def test_a_verification_code_is_gone_after_three_wrong_guesses(client, smtp_configured):
     account, code = register_unverified(client, smtp_configured)
     for _ in range(3):
-        assert verify(client, account.email, wrong(code)).status_code == 422
+        assert verify(client, account, wrong(code)).status_code == 422
 
-    assert_error(verify(client, account.email, code), 422, "VALIDATION_ERROR")
+    assert_error(verify(client, account, code), 422, "VALIDATION_ERROR")
 
     assert one_time_codes.peek("verify_email", account.email) is None
     assert_error(client.get("/api/portfolio/summary", headers=account.headers), 403, "AUTHORIZATION_ERROR")
@@ -251,9 +252,9 @@ def test_a_verification_code_is_gone_after_three_wrong_guesses(client, smtp_conf
 def test_verification_guesses_are_limited_per_client_address(client, smtp_configured):
     account, code = register_unverified(client, smtp_configured)
     for _ in range(10):
-        assert verify(client, "nobody@example.com", "123456").status_code == 422
+        assert verify(client, account, "123456", email="nobody@example.com").status_code == 422
 
-    assert_error(verify(client, account.email, code), 429, "RATE_LIMITED")
+    assert_error(verify(client, account, code), 429, "RATE_LIMITED")
 
 
 def test_resend_replaces_the_code_but_not_more_than_once_a_minute(client, redis, smtp_configured):
@@ -271,8 +272,8 @@ def test_resend_replaces_the_code_but_not_more_than_once_a_minute(client, redis,
     live = one_time_codes.peek("verify_email", account.email)
     assert live["code"] == codes[1]
     if first != codes[1]:
-        assert verify(client, account.email, first).status_code == 422
-    assert verify(client, account.email, codes[1]).status_code == 200
+        assert verify(client, account, first).status_code == 422
+    assert verify(client, account, codes[1]).status_code == 200
 
 
 def test_send_verification_never_says_whether_an_address_is_registered(client, redis, smtp_configured, user):

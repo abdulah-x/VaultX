@@ -52,6 +52,8 @@ services:
       - noeviction
       - --appendonly
       - "yes"
+    environment:
+      REDISCLI_AUTH: ${REDIS_PASSWORD:-changeme_dev_redis_password}
     volumes:
       - redis_data:/data
     ports:
@@ -62,7 +64,9 @@ services:
       - vaultx_network
     restart: unless-stopped
     healthcheck:
-      test: ["CMD", "redis-cli", "-a", "${REDIS_PASSWORD:-changeme_dev_redis_password}", "ping"]
+      # The password comes from REDISCLI_AUTH, not the command line, where every
+      # process list would show it.
+      test: ["CMD", "redis-cli", "ping"]
       interval: 5s
       timeout: 5s
       retries: 5
@@ -72,8 +76,15 @@ services:
     build:
       context: ./backend
     container_name: VaultX-Backend
+    # The API is an ordinary unprivileged program and never becomes anything more.
+    cap_drop: [ALL]
+    security_opt: ["no-new-privileges:true"]
     ports:
-      - "8001:8000"
+      # This computer only, like the database: the API speaks plain HTTP, so on
+      # a server it belongs behind a proxy that adds HTTPS. API_BIND=0.0.0.0
+      # publishes it to the network; core/deployment.py then insists on real
+      # passwords.
+      - "${API_BIND:-127.0.0.1}:8001:8000"
     environment:
       # DEBUG feeds FastAPI(debug=...), which sends exception detail to clients.
       # Defaults to false so a deployment that forgets to set it is quiet rather
@@ -98,6 +109,7 @@ services:
       - DATABASE_URL=postgresql://${POSTGRES_USER:-crypto_user}:${POSTGRES_PASSWORD:-crypto_password}@postgres:5432/${POSTGRES_DB:-crypto_portfolio}
       - REDIS_URL=redis://:${REDIS_PASSWORD:-changeme_dev_redis_password}@redis:6379/0
       - FRONTEND_URL=${FRONTEND_URL:-http://localhost:3100}
+      - API_BIND=${API_BIND:-127.0.0.1}
       # Google OAuth
       - GOOGLE_CLIENT_ID=${GOOGLE_CLIENT_ID}
       - GOOGLE_CLIENT_SECRET=${GOOGLE_CLIENT_SECRET}
@@ -110,7 +122,10 @@ services:
       # Allow frontend to access backend
       - ALLOWED_ORIGINS=${ALLOWED_ORIGINS:-["http://localhost:3100", "http://127.0.0.1:3100"]}
     volumes:
-      - ./backend:/app
+      # Read-only: code that is taken over at run time must not be able to rewrite
+      # the source it runs (and that you commit). What the application writes goes
+      # to the volumes mounted inside it; the folders for them are in the repository.
+      - ./backend:/app:ro
       - backend_data:/app/data
       - backup_data:/app/backups
     networks:
@@ -147,6 +162,8 @@ services:
     build:
       context: ./backend
     container_name: VaultX-Worker
+    cap_drop: [ALL]
+    security_opt: ["no-new-privileges:true"]
     # cwd stays /app (matching the backend service) so the mounted backend/.env
     # (at /app/.env) resolves via pydantic-settings' relative env_file path;
     # PYTHONPATH adds /app/app so `worker`/`core`/`database` resolve as bare
@@ -161,6 +178,10 @@ services:
     environment:
       - DEBUG=${DEBUG:-false}
       - PYTHONPATH=/app/app
+      # Read by core/deployment.py, as in the backend service.
+      - FRONTEND_URL=${FRONTEND_URL:-http://localhost:3100}
+      - ALLOWED_ORIGINS=${ALLOWED_ORIGINS:-["http://localhost:3100", "http://127.0.0.1:3100"]}
+      - API_BIND=${API_BIND:-127.0.0.1}
       - DATABASE_URL=postgresql://${POSTGRES_USER:-crypto_user}:${POSTGRES_PASSWORD:-crypto_password}@postgres:5432/${POSTGRES_DB:-crypto_portfolio}
       - REDIS_URL=redis://:${REDIS_PASSWORD:-changeme_dev_redis_password}@redis:6379/0
       # Three small loops share this pool: a batch writer, a reader of held
@@ -176,7 +197,7 @@ services:
       # them lets pydantic-settings read the real values straight from the
       # mounted backend/.env instead of an empty override shadowing it.
     volumes:
-      - ./backend:/app
+      - ./backend:/app:ro
       - backup_data:/app/backups
     networks:
       - vaultx_network
@@ -222,7 +243,7 @@ services:
         - NEXT_PUBLIC_GOOGLE_CLIENT_ID=${GOOGLE_CLIENT_ID}
     container_name: VaultX-Frontend
     ports:
-      - "3100:3000"
+      - "${FRONTEND_BIND:-127.0.0.1}:3100:3000"
     environment:
       - NEXT_PUBLIC_API_URL=${NEXT_PUBLIC_API_URL:-http://localhost:8001}
       - NEXT_PUBLIC_GOOGLE_CLIENT_ID=${GOOGLE_CLIENT_ID}

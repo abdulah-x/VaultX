@@ -51,8 +51,23 @@ def strip_control_chars(value: str) -> str:
     return "".join(" " if unicodedata.category(ch) == "Cc" else ch for ch in value)
 
 
+# Passwords that satisfy the policy below and are on every attacker's first
+# page. Compared without regard to case.
+COMMON_PASSWORDS = frozenset("""
+    password1 password12 password123 password1234 password01 password2 passw0rd passw0rd1 p@ssw0rd p@ssw0rd1
+    p@ssword1 p@ssword123 pa55word pa55w0rd password1! password123! qwerty12 qwerty123 qwerty1234 qwertyuiop1
+    1q2w3e4r 1q2w3e4r5t 1qaz2wsx zaq12wsx q1w2e3r4 q1w2e3r4t5 abc12345 abcd1234 abcd12345 a1b2c3d4 aa123456
+    aa12345678 a1234567 a12345678 abc123456 asdf1234 welcome1 welcome12 welcome123 welcome1! admin123 admin1234
+    admin12345 administrator1 letmein1 letmein123 iloveyou1 iloveyou2 iloveyou123 sunshine1 princess1 football1
+    baseball1 superman1 batman123 dragon123 monkey123 master123 shadow123 michael1 charlie1 jordan23 trustno1
+    changeme1 changeme123 secret123 test1234 test12345 testing123 temp1234 hello123 hello1234 summer2024
+    summer2025 summer2026 winter2024 winter2025 winter2026 spring2025 spring2026 autumn2025 autumn2026
+    bitcoin1 bitcoin123 ethereum1 crypto123 binance1 binance123 vaultx123 vaultx1234
+""".split())
+
+
 def validate_password_strength(v: str) -> str:
-    """Password policy: 8+ chars, at most 72 bytes, one upper/lower/digit."""
+    """Password policy: 8+ chars, at most 72 bytes, one upper/lower/digit, not a well-known one."""
     if len(v) < 8:
         raise ValueError('Password must be at least 8 characters long')
     if len(v.encode('utf-8')) > MAX_PASSWORD_BYTES:
@@ -65,6 +80,8 @@ def validate_password_strength(v: str) -> str:
         raise ValueError('Password must contain at least one lowercase letter')
     if not re.search(r'\d', v):
         raise ValueError('Password must contain at least one digit')
+    if v.lower() in COMMON_PASSWORDS:
+        raise ValueError('This password is too common. Please choose another one')
     return v
 
 
@@ -154,6 +171,19 @@ def normalize_ip(value: Optional[str]) -> str:
         return UNKNOWN_IP
     mapped = getattr(ip, "ipv4_mapped", None)
     return str(mapped or ip)
+
+
+def network_of(ip: Optional[str]) -> str:
+    """The unit per-IP limits count: what one client cannot step out of by itself.
+
+    An IPv4 address is itself. An IPv6 client is handed a whole /64 and changes
+    the low 64 bits freely, so its /64 stands for it. Takes the result of
+    normalize_ip; audit rows keep the full address.
+    """
+    ip = normalize_ip(ip)
+    if ":" not in ip:
+        return ip
+    return str(ipaddress.ip_network(f"{ip}/64", strict=False))
 
 
 def get_client_ip(request) -> str:

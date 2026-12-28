@@ -26,7 +26,10 @@ config = context.config
 database_url = os.getenv("DATABASE_URL")
 if not database_url:
     raise RuntimeError("DATABASE_URL must be set to run Alembic migrations.")
-config.set_main_option("sqlalchemy.url", database_url)
+# Doubled, because the ini parser reads % as the start of a placeholder: a
+# password with an escaped character (%40) would stop every migration, with the
+# whole URL in the error.
+config.set_main_option("sqlalchemy.url", database_url.replace("%", "%%"))
 
 if config.config_file_name is not None:
     fileConfig(config.config_file_name)

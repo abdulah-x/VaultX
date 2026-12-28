@@ -2,7 +2,6 @@
 Email Service for sending OTP verification codes
 """
 import html
-import ipaddress
 import logging
 import os
 import smtplib
@@ -17,7 +16,7 @@ from typing import Optional
 from core import one_time_codes
 from core.config import settings
 from core.redis_client import redis_client
-from core.validators import UNKNOWN_IP
+from core.validators import UNKNOWN_IP, network_of
 
 logger = logging.getLogger(__name__)
 
@@ -77,15 +76,8 @@ def code_origin(ip: Optional[str]) -> Optional[str]:
     (privacy addresses), so its /64 network stands for it. None when the
     address is not known, which makes the stricter same-origin rules apply.
     """
-    if not ip or ip == UNKNOWN_IP:
-        return None
-    try:
-        address = ipaddress.ip_address(ip)
-    except ValueError:
-        return None
-    if address.version == 6:
-        return str(ipaddress.ip_network(f"{address}/64", strict=False).network_address) + "/64"
-    return str(address)
+    network = network_of(ip)
+    return None if network == UNKNOWN_IP else network
 
 
 # Email work that must not delay the HTTP response. Starlette's BackgroundTasks

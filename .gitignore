@@ -57,7 +57,8 @@ Thumbs.db
 # every row of the database: password hashes, encrypted API credentials. Under
 # Docker Compose they live in a named volume; a run outside Docker writes them
 # here.
-backend/backups/
+backend/backups/*
+!backend/backups/.gitkeep
 
 # Local scratch scripts and sample data (exclude from repository). Test files
 # are NOT ignored: backend/test_*.py and backend/*test*.py used to be listed

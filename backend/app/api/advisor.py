@@ -7,12 +7,13 @@ own holdings/trades/P&L (see services/ai/context.py) and asks Gemini
 (via LangChain) to answer the question grounded in that context.
 """
 import logging
+import os
 
 from fastapi import APIRouter, Depends
 from pydantic import BaseModel, Field
 from starlette.concurrency import run_in_threadpool
 
-from core.dependencies import get_db, require_not_guest
+from core.dependencies import enforce_rate_limit, get_db, require_not_guest
 from core.errors import ExternalAPIError, RateLimitError, ValidationError
 from core.redis_client import redis_client
 from database import User
@@ -24,6 +25,9 @@ logger = logging.getLogger(__name__)
 
 # Every answer is a paid Gemini call, so each user gets a fixed hourly budget.
 ADVISOR_MAX_PER_HOUR = 20
+# Every answer costs the operator money. This is the most a day can cost,
+# however many accounts ask.
+ADVISOR_MAX_PER_DAY_ALL_USERS = max(1, int(os.getenv("ADVISOR_MAX_PER_DAY_ALL_USERS") or 1000))
 ADVISOR_WINDOW_SECONDS = 3600
 
 
@@ -82,6 +86,10 @@ async def chat(
             # Fixed window: the budget is back at most one window from now.
             retry_after=ADVISOR_WINDOW_SECONDS,
         )
+    await run_in_threadpool(
+        enforce_rate_limit, "advisor_all", "all", ADVISOR_MAX_PER_DAY_ALL_USERS, 86_400,
+        "The advisor has answered as many questions as it can today. Please try again tomorrow.",
+    )
 
     context, referenced_symbols = await run_in_threadpool(_load_context, db, user_id)
 

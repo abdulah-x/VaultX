@@ -130,7 +130,7 @@ def get_daily_prices(db: Session, asset_ids: List[int], lookback_days: int = 90)
             # None (an empty window) is returned as is but never cached.
             return _load_daily_closes(db, ids, today - timedelta(days=window), today) or None
 
-        digest = hashlib.sha1(",".join(map(str, ids)).encode("ascii")).hexdigest()
+        digest = hashlib.sha1(",".join(map(str, ids)).encode("ascii"), usedforsecurity=False).hexdigest()
         key = f"daily_closes:v2:{digest}:{window}:{today.date().isoformat()}"
         rows = cached(key, _CLOSES_CACHE_TTL_SECONDS, load)
         if rows and window != lookback_days:

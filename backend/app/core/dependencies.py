@@ -17,23 +17,23 @@ import anyio
 from anyio import CapacityLimiter
 from fastapi import Depends
 from fastapi.security import HTTPBearer, HTTPAuthorizationCredentials
-from sqlalchemy import event
+from sqlalchemy import and_, event
 from sqlalchemy.exc import SQLAlchemyError
 from sqlalchemy.orm import Session, sessionmaker
 from starlette.requests import HTTPConnection
 
 from database.connection import REQUEST_SLOTS, SLOT_TIMEOUT, engine
-from database.models import User
-from core.auth import auth_manager
+from database.models import User, UserSession
+from core.auth import ACCESS_SESSION_CLAIM, auth_manager
 from core.config import settings
 from core.errors import (
     AuthenticationError, AuthorizationError, RateLimitError, ServiceUnavailableError,
     DB_BUSY_RETRY_AFTER_SECONDS,
 )
-from core.guest import GUEST_CLAIM, GUEST_READONLY_MESSAGE, bearer_token, is_guest_user
+from core.guest import GUEST_CLAIM, GUEST_READONLY_MESSAGE, SAFE_METHODS, bearer_token, is_guest_user
 from core.jwt_codec import TokenError, decode_token
 from core.redis_client import redis_client
-from core.validators import get_client_ip
+from core.validators import get_client_ip, network_of
 
 logger = logging.getLogger(__name__)
 
@@ -305,14 +305,29 @@ def resolve_user_from_token(token: str, db: Session) -> User:
         if auth_manager.is_session_revoked(payload):
             raise AuthenticationError("Token has been invalidated")
 
+        # The session's own row is asked as well: Redis forgets revocations when
+        # its data is lost, and a sign-in or refresh that was under way during a
+        # password change mints a token newer than the epoch above.
+        sid = payload.get(ACCESS_SESSION_CLAIM)
         try:
-            user = db.query(User).filter(User.id == user_id).first()
+            if sid:
+                row = (
+                    db.query(User, UserSession.id, UserSession.revoked_at)
+                    .outerjoin(UserSession, and_(UserSession.session_token == str(sid), UserSession.user_id == User.id))
+                    .filter(User.id == user_id)
+                    .first()
+                )
+                user, session_id, session_revoked_at = row if row is not None else (None, None, None)
+            else:
+                user = db.query(User).filter(User.id == user_id).first()
         except SQLAlchemyError as e:
             # Pool exhausted, connection refused, statement failed: nothing here
             # says anything about the token.
             raise _auth_backend_unavailable("database", e) from None
         if user is None:
             raise AuthenticationError("User not found")
+        if sid and (session_id is None or session_revoked_at is not None):
+            raise AuthenticationError("Token has been invalidated")
 
         # Stamp guest-ness from the token claim, not from the row: the demo
         # account is an ordinary user, and it's the token that is restricted.
@@ -411,8 +426,9 @@ async def require_not_guest(
     return current_user
 
 
-async def require_admin(
-    current_user: User = Depends(get_current_active_user)
+def require_admin(
+    current_user: User = Depends(get_current_active_user),
+    db: Session = Depends(get_db),
 ) -> User:
     """
     Require the current user to be an administrator.
@@ -420,10 +436,21 @@ async def require_admin(
     Admins are defined by the ADMIN_EMAILS setting (comma-separated). The list is
     empty by default, so privileged routes (e.g. database backup/restore) are
     locked down until an operator explicitly opts specific accounts in.
+
+    The address must have been proven. Sign-in checks that too, but an address
+    can be added to the list while its holder is signed in.
     """
     admins = settings.admin_email_list
     email = (current_user.email or "").strip().lower()
     if not email or email not in admins or is_guest_user(current_user):
+        raise AuthorizationError("Administrator privileges required")
+    try:
+        unproven = auth_manager.email_is_unproven(db, current_user.id, if_unreadable=True)
+        release_connection(db)
+    except SQLAlchemyError as e:
+        _rollback_quietly(db)
+        raise _auth_backend_unavailable("database", e) from None
+    if unproven:
         raise AuthorizationError("Administrator privileges required")
     return current_user
 
@@ -611,6 +638,7 @@ RATE_POLICIES: Dict[str, str] = {
     "default": "rate_limit_default_per_minute",
     "analytics": "rate_limit_analytics_per_minute",
     "heavy": "rate_limit_heavy_per_minute",
+    "ledger": "rate_limit_default_per_minute",
 }
 
 RATE_LIMITED_MESSAGE = "Too many requests. Please slow down and try again shortly."
@@ -632,6 +660,11 @@ _policy_in_flight: Dict[str, ConcurrencyLimiter] = {
     "heavy": ConcurrencyLimiter(
         "api-heavy", lambda: settings.rate_limit_heavy_max_concurrent, TOO_MANY_IN_FLIGHT_MESSAGE
     ),
+    # Writes to one ledger exclude each other in the database anyway
+    # (services/ledger/holdings.take_ledger_lock). Waiting there holds a thread
+    # and a database slot each, enough of which stop everybody; waiting here
+    # holds nothing. Reads on these routes do not queue.
+    "ledger": ConcurrencyLimiter("api-ledger", 1, TOO_MANY_IN_FLIGHT_MESSAGE),
 }
 
 # The counters live in Redis (shared by all workers); the round trip runs on
@@ -681,8 +714,8 @@ def identify_caller(conn: HTTPConnection) -> Tuple[str, str]:
         if cached[0] == "user" and cached[1]:
             return "user", cached[1]
         if cached[0] == "guest":
-            return "guest", get_client_ip(conn)
-    return "ip", get_client_ip(conn)
+            return "guest", network_of(get_client_ip(conn))
+    return "ip", network_of(get_client_ip(conn))
 
 
 def rate_budget(policy: str, caller_kind: str) -> int:
@@ -741,7 +774,7 @@ def rate_limited(policy: str = "default") -> Callable:
         held = []
         try:
             group = _policy_in_flight.get(policy)
-            if group is not None:
+            if group is not None and not (policy == "ledger" and conn.scope.get("method") in SAFE_METHODS):
                 await group.wait_or_429(caller, float(settings.rate_limit_queue_seconds))
                 held.append(group)
             _in_flight.acquire_or_429(caller)

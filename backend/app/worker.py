@@ -27,6 +27,7 @@ import logging
 import os
 import sys
 
+from core.deployment import check_deployment
 from core.redis_streams import redis_streams
 from data_pipeline import live_stream, stream_writer
 from data_pipeline.shutdown import install_stop_signals, run_cleanup
@@ -98,6 +99,7 @@ async def run() -> int:
 
 def main() -> None:
     logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(name)s: %(message)s")
+    check_deployment()
     exit_code = asyncio.run(run())
     # Leave at once, as each job does when run alone: an abandoned sync run can
     # leave a thread blocked in a call that a normal exit would wait for.

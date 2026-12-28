@@ -155,8 +155,26 @@ def google_login(
         ).order_by((User.email == email).desc(), User.id).first()
 
         if existing_user:
+            # Held until the hand-over below is committed (see lock_user).
+            existing_user = auth_manager.lock_user(db, existing_user.id)
+            if existing_user is None or (existing_user.email or "").lower() != email:
+                # Deleted, or moved to another address, a moment ago.
+                raise ServiceUnavailableError("Google sign-in is temporarily unavailable", retry_after=1)
             if not existing_user.is_active:
                 raise AuthorizationError(ACCOUNT_DISABLED_MESSAGE)
+
+            # Google's id for a person never changes; an address can be given to
+            # someone else (a company mailbox). The same address with another id
+            # is another person.
+            if existing_user.oauth_id and existing_user.oauth_id != google_id:
+                user_id = existing_user.id
+                log_audit_event(db, user_id, "login", "Google sign-in refused: a different Google account",
+                                 entity_type="user", entity_id=user_id, ip_address=client_ip,
+                                 user_agent=user_agent, success=False, error_message="google_account_mismatch")
+                raise AuthenticationError(
+                    "This VaultX account is linked to a different Google account. Sign in with your password, "
+                    "or reset it."
+                )
 
             # "Unverified" includes an account that was activated without a
             # verification code because this server could not send one: its

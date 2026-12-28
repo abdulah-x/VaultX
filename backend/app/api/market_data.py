@@ -19,9 +19,10 @@ from binance.exceptions import BinanceAPIException, BinanceRequestException
 from requests.exceptions import RequestException
 
 from core.dependencies import get_current_active_user
-from core.errors import ExternalAPIError, NotFoundError, ValidationError
+from core.errors import ExternalAPIError, NotFoundError, ValidationError, safe_binance_text
 from core.decimal_utils import stringify_decimals
 from database.models import User
+from services.binance.budget import caller_of, guarded
 from services.binance.client import (
     BinanceUnavailableError,
     get_public_client,
@@ -56,7 +57,7 @@ def clean_symbol(symbol: str) -> str:
 # enough to share, short enough that the data still reads as live. Per process,
 # successes only -- a failed call is never remembered.
 ORDERBOOK_TTL_SECONDS = 1.5
-TRADES_TTL_SECONDS = 1.5
+TRADES_TTL_SECONDS = 5.0  # the dearest of these calls (request weight 25)
 TICKER_TTL_SECONDS = 2.0
 _KLINES_TTL_SECONDS = {"1s": 1.0, "1m": 5.0, "3m": 10.0, "5m": 10.0, "15m": 20.0, "30m": 20.0}
 _KLINES_TTL_HOURLY = 30.0   # 1h .. 12h candles
@@ -97,22 +98,23 @@ async def _fetch(client, method: str, symbol: str, kwargs: Dict[str, Any]):
     except BinanceAPIException as e:
         if e.code in _BAD_SYMBOL_CODES:
             raise NotFoundError(f"Unknown symbol: {symbol}")
-        raise ExternalAPIError(f"Binance API error: {e.message}", {"binance_code": e.code})
+        raise ExternalAPIError(f"Binance API error: {safe_binance_text(e.message)}", {"binance_code": e.code})
     except (BinanceRequestException, RequestException):
         raise BinanceUnavailableError("Could not reach Binance. Try again shortly.")
 
 
-async def public_call(method: str, symbol: str, ttl: float = 0, **kwargs):
+async def public_call(method: str, symbol: str, user: User, ttl: float = 0, **kwargs):
     """Call a public market-data method for a symbol on the keyless client,
     turning Binance's failures into structured errors.
 
     With `ttl`, a successful answer is reused for that many seconds for the same
     method, symbol and arguments. The result is shared between callers: treat it
-    as read-only.
+    as read-only. A call that is really sent is charged to `user`'s share of the
+    request allowance.
     """
     # Always resolved first: this is where the kill switch / maintenance flag
     # is checked, and a cached answer must not outlive it.
-    client = await get_public_client()
+    client = guarded(await get_public_client(), caller_of(user))
     if ttl <= 0:
         return await _fetch(client, method, symbol, kwargs)
 
@@ -137,6 +139,15 @@ async def public_call(method: str, symbol: str, ttl: float = 0, **kwargs):
     return await asyncio.shield(pending)
 
 
+async def order_book(symbol: str, limit: int, user: User) -> Dict[str, Any]:
+    """Depth with `limit` levels a side, cut from one of the three sizes that
+    Binance prices differently: asking for 101, 102, 103 levels in turn would
+    otherwise be a new call each time."""
+    size = next(s for s in (100, 500, 1000) if limit <= s)
+    depth = await public_call("get_order_book", symbol, user, ttl=ORDERBOOK_TTL_SECONDS, limit=size)
+    return {**depth, "bids": depth.get("bids", [])[:limit], "asks": depth.get("asks", [])[:limit]}
+
+
 @router.get("/market/orderbook/{symbol}", response_model=Dict[str, Any])
 async def get_order_book(
     symbol: str,
@@ -145,7 +156,7 @@ async def get_order_book(
 ):
     """Live order book depth (bids/asks) for a symbol."""
     symbol = clean_symbol(symbol)
-    depth = await public_call("get_order_book", symbol, ttl=ORDERBOOK_TTL_SECONDS, limit=limit)
+    depth = await order_book(symbol, limit, current_user)
     return {
         "success": True,
         "symbol": symbol,
@@ -163,7 +174,7 @@ async def get_recent_trades(
 ):
     """Recent public trades for a symbol (not the current user's own trades)."""
     symbol = clean_symbol(symbol)
-    trades = await public_call("get_recent_trades", symbol, ttl=TRADES_TTL_SECONDS, limit=limit)
+    trades = await public_call("get_recent_trades", symbol, current_user, ttl=TRADES_TTL_SECONDS, limit=limit)
     return {
         "success": True,
         "symbol": symbol,
@@ -184,7 +195,7 @@ async def get_klines(
     if interval not in KLINE_INTERVALS:
         raise ValidationError(f"interval must be one of {', '.join(KLINE_INTERVALS)}")
     raw = await public_call(
-        "get_klines", symbol, ttl=klines_ttl(interval), interval=interval, limit=limit
+        "get_klines", symbol, current_user, ttl=klines_ttl(interval), interval=interval, limit=limit
     )
     candles = [
         {
@@ -214,7 +225,7 @@ async def get_24h_ticker(
 ):
     """24hr price change stats for a symbol."""
     symbol = clean_symbol(symbol)
-    ticker = await public_call("get_ticker", symbol, ttl=TICKER_TTL_SECONDS)
+    ticker = await public_call("get_ticker", symbol, current_user, ttl=TICKER_TTL_SECONDS)
     return {
         "success": True,
         "symbol": symbol,
@@ -240,13 +251,13 @@ async def get_symbol_trading_rules(
     # rather than `get_symbol_info`, which downloads the entire exchangeInfo
     # document on every call to pick one symbol out of it.
     testnet = public_testnet()
-    client = await get_public_client(testnet)
+    client = guarded(await get_public_client(testnet), caller_of(current_user))
     try:
         symbols = await run_sync(load_exchange_symbols, client, testnet)
     except BinanceAPIException as e:
         if e.code in _BAD_SYMBOL_CODES:
             raise NotFoundError(f"Unknown symbol: {symbol}")
-        raise ExternalAPIError(f"Binance API error: {e.message}", {"binance_code": e.code})
+        raise ExternalAPIError(f"Binance API error: {safe_binance_text(e.message)}", {"binance_code": e.code})
     except (BinanceRequestException, RequestException):
         raise BinanceUnavailableError("Could not reach Binance. Try again shortly.")
 
@@ -315,7 +326,7 @@ async def get_volume_profile(
     """Aggregate live order-book depth into a volume-by-price profile and flag
     buy walls (large bids = support) and sell walls (large asks = resistance)."""
     symbol = clean_symbol(symbol)
-    depth = await public_call("get_order_book", symbol, ttl=ORDERBOOK_TTL_SECONDS, limit=limit)
+    depth = await order_book(symbol, limit, current_user)
 
     bids = _analyze_side(depth.get("bids", []), buckets, wall_sigma)
     asks = _analyze_side(depth.get("asks", []), buckets, wall_sigma)

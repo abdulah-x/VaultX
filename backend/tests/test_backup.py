@@ -1493,6 +1493,9 @@ def test_promote_swaps_the_restored_database_in_and_rollback_swaps_it_back(
     # Everyone was signed out, and the application now runs on the restored data.
     assert client.get("/api/auth/profile", headers=bearer(signed_in.tokens["access_token"])).status_code == 401
     assert client.get("/api/backup/info", headers=stale_admin).status_code == 401
+    # Her refresh token was valid in the backup, and is not accepted again.
+    stale_refresh = client.post("/api/auth/refresh", json={"refresh_token": signed_in.tokens["refresh_token"]})
+    assert stale_refresh.status_code == 401
     assert login(client, alice).status_code == 200
     assert_error(login(client, carol), 401, "AUTH_ERROR")  # she registered after the backup
     info = data_of(api(client, admin, "GET", "/info"))
@@ -1525,6 +1528,9 @@ def test_promote_swaps_the_restored_database_in_and_rollback_swaps_it_back(
     assert (rolled_back["action"], rolled_back["previous_database_kept_as"]) == ("rollback", incoming)
     assert (oid_of(LIVE), oid_of(incoming), oid_of(kept)) == (original_oid, restored_oid, None)
     assert usernames(LIVE) == ["admin", "alice", "bob", "carol"] and usernames(incoming) == ["admin", "alice", "bob"]
+    # The sessions of the database that was set aside do not come back with it.
+    assert client.post("/api/auth/refresh", json={"refresh_token": signed_in.tokens["refresh_token"]}).status_code == 401
+    assert server("SELECT count(*) FROM user_sessions WHERE revoked_at IS NULL", database=LIVE) == [(0,)]
     assert marker_of(LIVE) == {} and marker_of(incoming)["state"] == "restored"
     assert login(client, carol).status_code == 200
     info = data_of(api(client, admin, "GET", "/info"))

@@ -9,11 +9,12 @@ from sqlalchemy import func
 from sqlalchemy.orm import Session
 from pydantic import BaseModel, EmailStr, Field, field_validator
 from datetime import datetime
+from typing import Optional
 import logging
 
 from core.auth import auth_manager
 from core.config import settings
-from core.dependencies import get_db, get_current_user
+from core.dependencies import get_db, get_current_user, get_optional_current_user
 from core.errors import APIError, RateLimitError, ServiceUnavailableError, ValidationError
 from core.redis_client import redis_client
 from database.models import User
@@ -24,7 +25,7 @@ from services.email_service import (
     run_in_background,
 )
 from core.audit import log_audit_event
-from core.validators import get_client_ip, normalize_email
+from core.validators import get_client_ip, network_of, normalize_email
 
 logger = logging.getLogger(__name__)
 
@@ -43,10 +44,17 @@ VERIFICATION_SEND_MAX_PER_WINDOW = 5
 VERIFICATION_ATTEMPT_WINDOW_SECONDS = 900
 VERIFICATION_ATTEMPTS_PER_IP = 10
 
+# Code guesses per account and day, from wherever and over however many codes:
+# whoever registered somebody else's address must not get to guess for long.
+VERIFICATION_ATTEMPTS_PER_ACCOUNT = 30
+VERIFICATION_ACCOUNT_WINDOW_SECONDS = 86_400
+
 # One wording for every failed verification — wrong code, expired code, no
 # code, unknown address, address already verified — so the response reveals
 # neither whether the address has an account nor what state it is in.
-INVALID_CODE_MESSAGE = "Invalid or expired verification code"
+INVALID_CODE_MESSAGE = (
+    "Invalid or expired verification code. If the code is right, sign in on this device and enter it again."
+)
 
 # What the two "send me a code" routes say when no code can be sent. Both
 # depend only on how the server is configured, never on the address asked
@@ -104,7 +112,7 @@ def send_verification_email(
 
     # Keyed on the caller, not the address, so the 429 says nothing about any account.
     retry_after = redis_client.hit_rate_limit(
-        f"send_verification:{client_ip}",
+        f"send_verification:{network_of(client_ip)}",
         VERIFICATION_SEND_MAX_PER_WINDOW, VERIFICATION_SEND_WINDOW_SECONDS,
     )
     if retry_after:
@@ -145,15 +153,22 @@ def send_verification_email(
 def verify_email(
     request: VerifyEmailRequest,
     http_request: Request,
+    caller: Optional[User] = Depends(get_optional_current_user),
     db: Session = Depends(get_db)
 ):
     """
     Verify email with OTP code
+
+    The code shows that the caller reads the mailbox, not that the account is
+    theirs: anyone can register somebody else's address, and its owner, on
+    entering the code that arrives, would activate an account whose password a
+    stranger knows. So the caller must also be signed in to the account, or
+    be on a network it was used from (the sign-up a moment ago).
     """
     client_ip = get_client_ip(http_request)
 
     retry_after = redis_client.hit_rate_limit(
-        f"verify_email:{client_ip}", VERIFICATION_ATTEMPTS_PER_IP, VERIFICATION_ATTEMPT_WINDOW_SECONDS
+        f"verify_email:{network_of(client_ip)}", VERIFICATION_ATTEMPTS_PER_IP, VERIFICATION_ATTEMPT_WINDOW_SECONDS
     )
     if retry_after:
         raise RateLimitError(
@@ -165,7 +180,12 @@ def verify_email(
         user = _find_user_by_email(db, request.email)
 
         is_valid = False
-        if user and not user.is_verified:
+        if user and not user.is_verified and (
+            (caller is not None and caller.id == user.id)
+            or auth_manager.has_signed_in_from(db, user.id, client_ip)
+        ) and not redis_client.hit_rate_limit(
+            f"verify_email:account:{user.id}", VERIFICATION_ATTEMPTS_PER_ACCOUNT, VERIFICATION_ACCOUNT_WINDOW_SECONDS
+        ):
             is_valid, _ = email_service.verify_otp(user.email.lower(), request.otp, client_ip)
 
         if not is_valid:

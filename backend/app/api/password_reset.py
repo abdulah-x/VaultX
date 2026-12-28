@@ -29,7 +29,7 @@ from database.connection import SessionLocal
 from database.models import User
 from services.email_service import email_service, run_in_background
 from core.audit import log_audit_event
-from core.validators import get_client_ip, normalize_email, validate_password_strength
+from core.validators import get_client_ip, network_of, normalize_email, validate_password_strength
 
 logger = logging.getLogger(__name__)
 
@@ -143,7 +143,7 @@ def forgot_password(
         # Both counters are touched on every call, whatever the address, so the
         # work done here does not depend on whether the account exists.
         ip_limited = redis_client.hit_rate_limit(
-            f"forgot_password:ip:{ip_address}", RESET_REQUESTS_PER_IP, RESET_REQUEST_WINDOW_SECONDS
+            f"forgot_password:ip:{network_of(ip_address)}", RESET_REQUESTS_PER_IP, RESET_REQUEST_WINDOW_SECONDS
         )
         email_limited = redis_client.hit_rate_limit(
             f"forgot_password:email:{request.email}", RESET_REQUESTS_PER_EMAIL, RESET_REQUEST_WINDOW_SECONDS
@@ -184,7 +184,7 @@ def reset_password(
     user_agent = http_request.headers.get("user-agent", "unknown")
     try:
         retry_after = redis_client.hit_rate_limit(
-            f"reset_password:ip:{ip_address}", RESET_ATTEMPTS_PER_IP, RESET_ATTEMPT_WINDOW_SECONDS
+            f"reset_password:ip:{network_of(ip_address)}", RESET_ATTEMPTS_PER_IP, RESET_ATTEMPT_WINDOW_SECONDS
         )
         if retry_after:
             raise RateLimitError(
@@ -229,6 +229,14 @@ def reset_password(
             raise AuthenticationError(INVALID_RESET_MESSAGE)
 
         new_hashed_password = auth_manager.get_password_hash(request.new_password)
+
+        # Locked from here to the commit, and looked at again: the password or
+        # the address may have changed while the new one was being hashed.
+        user = auth_manager.lock_user(db, user_id)
+        if user is None or not user.is_active or not hmac.compare_digest(
+            fingerprint, auth_manager.password_fingerprint(user.hashed_password, user.email)
+        ):
+            raise AuthenticationError(INVALID_RESET_MESSAGE)
 
         # Revoke every outstanding access token before the password changes;
         # if that cannot be recorded, nothing is changed.

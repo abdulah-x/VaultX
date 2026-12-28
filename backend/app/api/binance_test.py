@@ -4,6 +4,7 @@ Binance connection status, account reads and operator controls.
 Account routes read the CALLING USER's own connected Binance account.
 """
 from fastapi import APIRouter, Depends
+from fastapi.concurrency import run_in_threadpool
 from sqlalchemy.orm import Session
 from typing import Dict, Any
 from decimal import Decimal
@@ -12,15 +13,16 @@ import re
 from binance.exceptions import BinanceAPIException, BinanceRequestException
 from requests.exceptions import RequestException
 
-from core.dependencies import get_current_active_user, get_db, require_admin, require_not_guest
+from core.dependencies import enforce_rate_limit, get_current_active_user, get_db, require_admin, require_not_guest
 from core.decimal_utils import stringify_decimals
-from core.errors import APIError, ExternalAPIError, NotFoundError, ValidationError
+from core.errors import APIError, ExternalAPIError, NotFoundError, ValidationError, safe_binance_text
 from core.guest import is_guest_user
 from database.models import User
 from services.binance.client import (
     BinanceUnavailableError,
     get_public_client,
     get_user_connection,
+    key_warnings,
     public_testnet,
     read_control_flags,
     release_db,
@@ -30,6 +32,7 @@ from services.binance.client import (
     user_connection_state,
 )
 from services.binance.account import get_account_info, get_balances
+from services.binance.budget import caller_of, guarded
 
 router = APIRouter()
 
@@ -41,7 +44,7 @@ async def _account_call(func, client):
     try:
         return await run_sync(func, client)
     except BinanceAPIException as e:
-        raise ExternalAPIError(f"Binance API error: {e.message}", {"binance_code": e.code})
+        raise ExternalAPIError(f"Binance API error: {safe_binance_text(e.message)}", {"binance_code": e.code})
     except (BinanceRequestException, RequestException):
         raise BinanceUnavailableError("Could not reach Binance. Try again shortly.")
 
@@ -76,6 +79,7 @@ async def binance_status(current_user: User, db: Session) -> Dict[str, Any]:
                 connection = await get_user_connection(current_user)
                 status["connected"] = True
                 status["can_trade"] = connection.permissions["can_trade"]
+                status["warnings"] = key_warnings(connection.permissions)
             except APIError as e:
                 status["error_code"] = e.error_code
                 status["error"] = e.message
@@ -121,6 +125,7 @@ async def test_binance_connection(
     not as an HTTP error: the request itself succeeded.
     """
     release_db(db)  # no pooled connection is held while Binance is called
+    await run_in_threadpool(enforce_rate_limit, "binance_test", current_user.id, 6, 60)
     try:
         connection = await get_user_connection(current_user, force_refresh=True)
     except APIError as e:
@@ -142,6 +147,7 @@ async def test_binance_connection(
             "can_withdraw": connection.permissions["can_withdraw"],
             "source": connection.permissions["source"],
         },
+        "warnings": key_warnings(connection.permissions),
         "message": f"Successfully connected to Binance {'Testnet' if connection.testnet else 'Mainnet'}"
     }
 
@@ -259,13 +265,13 @@ async def get_symbol_price(
     if not SYMBOL_PATTERN.match(symbol):
         raise ValidationError("symbol must be 5-20 letters or digits, e.g. BTCUSDT")
 
-    client = await get_public_client()
+    client = guarded(await get_public_client(), caller_of(current_user))
     try:
         ticker = await run_sync(client.get_symbol_ticker, symbol=symbol)
     except BinanceAPIException as e:
         if e.code in (-1121, -1100):
             raise NotFoundError(f"Unknown symbol: {symbol}")
-        raise ExternalAPIError(f"Binance API error: {e.message}", {"binance_code": e.code})
+        raise ExternalAPIError(f"Binance API error: {safe_binance_text(e.message)}", {"binance_code": e.code})
     except (BinanceRequestException, RequestException):
         raise BinanceUnavailableError("Could not reach Binance. Try again shortly.")
 

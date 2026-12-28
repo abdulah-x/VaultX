@@ -53,6 +53,7 @@ def test_connecting_stores_the_key_encrypted_and_shows_only_a_preview(client, db
     body = response.json()
     assert body["connected"] is True and body["testnet"] is False and body["can_withdraw"] is False
     assert body["withdrawal_check"] == "api_key_permissions"
+    assert body["can_trade"] is False and body["warnings"] == []      # a read-only key
     stored = row(db, user)
     assert stored.encrypted_api_key and stored.encrypted_api_secret
     assert API_KEY not in stored.encrypted_api_key and API_SECRET not in stored.encrypted_api_secret
@@ -85,6 +86,44 @@ def test_a_key_that_can_withdraw_is_refused(client, db, user, exchange, testnet)
     error = assert_error(response, 422, "VALIDATION_ERROR")
     assert error["details"]["reason"] == "BINANCE_KEY_CAN_WITHDRAW" and "withdraw" in error["message"]
     assert row(db, user).encrypted_api_key is None
+
+
+@pytest.mark.parametrize("right,code", [
+    ("enableSpotAndMarginTrading", "BINANCE_KEY_CAN_TRADE"), ("enableMargin", "BINANCE_KEY_CAN_TRADE"),
+    ("enableFutures", "BINANCE_KEY_CAN_TRADE"), ("enableVanillaOptions", "BINANCE_KEY_CAN_TRADE"),
+    ("enableFixApiTrade", "BINANCE_KEY_CAN_TRADE"), ("enablePortfolioMarginTrading", "BINANCE_KEY_CAN_TRADE"),
+    ("enableInternalTransfer", "BINANCE_KEY_CAN_TRANSFER"), ("permitsUniversalTransfer", "BINANCE_KEY_CAN_TRANSFER"),
+])
+def test_a_key_that_can_do_more_than_read_is_accepted_with_a_warning(client, db, user, exchange, right, code):
+    fake = exchange.accounts[API_KEY] = FakeBinance()
+    fake.key_rights = {right: True}
+
+    body = connect(client, user).json()
+
+    assert body["connected"] is True and row(db, user).encrypted_api_key
+    assert [warning["code"] for warning in body["warnings"]] == [code]
+    assert body["can_trade"] is (code == "BINANCE_KEY_CAN_TRADE")
+    audit = db.query(AuditLog).filter(AuditLog.action_type == "binance_connect").one()
+    assert code in audit.action_description
+
+    # Repeated wherever the connection is checked, until the key is changed at Binance.
+    assert client.get("/api/binance/test", headers=user.headers).json()["status"]["warnings"] == body["warnings"]
+    checked = client.post("/api/binance/test-connection", headers=user.headers).json()
+    assert checked["connected"] is True and checked["warnings"] == body["warnings"]
+    fake.key_rights = {}
+    checked = client.post("/api/binance/test-connection", headers=user.headers).json()
+    assert checked["warnings"] == [] and checked["permissions"]["can_trade"] is False
+
+
+def test_every_reason_is_named_and_a_testnet_key_is_not_warned_about(client, user, exchange):
+    fake = exchange.accounts[API_KEY] = FakeBinance()
+    fake.key_rights = {"enableFutures": True, "enableInternalTransfer": True}
+
+    both = connect(client, user).json()["warnings"]
+    assert [warning["code"] for warning in both] == ["BINANCE_KEY_CAN_TRADE", "BINANCE_KEY_CAN_TRANSFER"]
+    assert "read-only" in both[0]["message"]
+    # The testnet cannot say what a key may do, and has no real money.
+    assert connect(client, user, testnet=True).json()["warnings"] == []
 
 
 def test_a_key_that_cannot_read_is_refused(client, db, user, exchange):

@@ -28,15 +28,15 @@ import functools
 import hashlib
 import threading
 from concurrent.futures import ThreadPoolExecutor
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from datetime import datetime, timezone
-from typing import Optional, Dict, Any, Callable, Tuple
+from typing import Optional, Dict, Any, Callable, List, Tuple
 from dotenv import load_dotenv
 import logging
 from requests.exceptions import RequestException
 from tenacity import retry, stop_after_attempt, wait_exponential, retry_if_exception_type
 
-from core.errors import APIError, AuthorizationError
+from core.errors import APIError, AuthorizationError, safe_binance_text
 from core.guest import GUEST_READONLY_MESSAGE, is_guest_user
 from core.redis_client import redis_client
 
@@ -260,6 +260,46 @@ def assert_binance_enabled() -> None:
 # Key permissions
 # ---------------------------------------------------------------------------
 
+# Rights in Binance's answer about a key (GET /sapi/v1/account/apiRestrictions).
+# VaultX only reads, so a key needs none of these.
+_TRADING_RIGHTS = (
+    "enableSpotAndMarginTrading", "enableMargin", "enableFutures", "enableVanillaOptions",
+    "enableFixApiTrade", "enablePortfolioMarginTrading",
+)
+_TRANSFER_RIGHTS = ("enableInternalTransfer", "permitsUniversalTransfer")
+
+
+def key_warnings(permissions: Dict[str, Any]) -> List[Dict[str, str]]:
+    """What the owner of an accepted key should tighten, as {code, message}.
+
+    A key that can trade is accepted, so that existing connections keep
+    working, but whoever steals it could trade the account away: the user is
+    told to make a read-only one. Testnet keys get no warning: their rights
+    cannot be read (only the account's flags can) and no money is behind them.
+    """
+    if permissions["source"] != "api_key_permissions":
+        return []
+    warnings = []
+    if permissions["can_trade"]:
+        warnings.append({
+            "code": "BINANCE_KEY_CAN_TRADE",
+            "message": (
+                "This API key is allowed to trade. VaultX only reads your account and never trades, "
+                "so use a read-only key: in Binance, turn off every permission except "
+                "'Enable Reading', or create a new key with only that one."
+            ),
+        })
+    if permissions["can_transfer"]:
+        warnings.append({
+            "code": "BINANCE_KEY_CAN_TRANSFER",
+            "message": (
+                "This API key is allowed to move funds between your Binance accounts. VaultX does not "
+                "need that: turn off the transfer permissions on the key in Binance."
+            ),
+        })
+    return warnings
+
+
 def check_key_permissions(client, testnet: bool, account: Optional[Dict[str, Any]] = None) -> Dict[str, Any]:
     """Establish what this API key may do, refusing keys that can withdraw.
 
@@ -280,6 +320,7 @@ def check_key_permissions(client, testnet: bool, account: Optional[Dict[str, Any
         permissions = {
             "can_read": True,
             "can_trade": bool(account.get("canTrade", False)),
+            "can_transfer": False,
             "can_withdraw": bool(account.get("canWithdraw", False)),
             "source": "account_flag_testnet",
         }
@@ -301,7 +342,8 @@ def check_key_permissions(client, testnet: bool, account: Optional[Dict[str, Any
             )
         permissions = {
             "can_read": bool(restrictions.get("enableReading", False)),
-            "can_trade": bool(restrictions.get("enableSpotAndMarginTrading", False)),
+            "can_trade": any(bool(restrictions.get(right)) for right in _TRADING_RIGHTS),
+            "can_transfer": any(bool(restrictions.get(right)) for right in _TRANSFER_RIGHTS),
             "can_withdraw": bool(restrictions.get("enableWithdrawals")),
             "source": "api_key_permissions",
         }
@@ -418,10 +460,13 @@ class BinanceClientManager:
             client, account = self._open()
             permissions = check_key_permissions(client, self.testnet, account)
         except BinanceAPIException as e:
+            from services.binance.budget import note_refusal
+
+            note_refusal(e)
             if e.code in _CREDENTIAL_ERROR_CODES or e.status_code in (401, 403):
                 raise BinanceCredentialsRejectedError(details={"binance_code": e.code})
             raise BinanceUnavailableError(
-                f"Binance returned an error while connecting: {e.message}",
+                f"Binance returned an error while connecting: {safe_binance_text(e.message)}",
                 details={"binance_code": e.code},
             )
         except (BinanceRequestException, RequestException, ConnectionError, TimeoutError) as e:
@@ -491,8 +536,61 @@ def cached_connection(user_id, manager: BinanceClientManager) -> Optional[Binanc
     return None
 
 
-async def get_user_connection(user, *, force_refresh: bool = False) -> BinanceConnection:
+def _for_caller(user_id, connection: BinanceConnection, patient: bool) -> BinanceConnection:
+    """The connection as a caller gets it: every call on its client is charged
+    to the user's share of the request allowance (services/binance/budget.py).
+    The scheduler's own hook does that job in its process."""
+    if _connection_wrapper is not None:
+        return connection
+    from services.binance.budget import guarded
+
+    return replace(connection, client=guarded(connection.client, user_id, patient))
+
+
+def _forget_credentials(user_id, encrypted_key: str) -> bool:
+    """Delete a stored key that turned out to be able to withdraw. Blocking.
+
+    Only if it is still the stored one: the user may have connected another in
+    the meantime. Automatic sync goes off with it, as on a disconnect.
+    """
+    from core.audit import log_audit_event
+    from core.cache import bump_user_version
+    from database.connection import SessionLocal
+    from database.models import User
+    from services.scheduler import state as auto_sync_state
+
+    db = SessionLocal()
+    try:
+        user = db.query(User).filter(User.id == user_id).with_for_update(key_share=True).first()
+        if user is None or user.encrypted_api_key != encrypted_key:
+            db.rollback()
+            return False
+        user.encrypted_api_key = None
+        user.encrypted_api_secret = None
+        user.auto_sync_enabled = False
+        db.commit()
+        auto_sync_state.clear_state(user_id)
+        bump_user_version(user_id)
+        log_audit_event(
+            db, user_id, "binance_disconnect",
+            "Stored Binance key deleted: it is now allowed to withdraw",
+            entity_type="user", entity_id=user_id, error_message="BINANCE_KEY_CAN_WITHDRAW",
+        )
+        return True
+    except Exception:
+        db.rollback()
+        logger.exception("Could not delete the withdrawal-enabled Binance key of user %s", user_id)
+        return False
+    finally:
+        db.close()
+
+
+async def get_user_connection(user, *, force_refresh: bool = False, patient: bool = False) -> BinanceConnection:
     """The calling user's own connected Binance client.
+
+    `patient` is for a long run of calls (sync, import, export): over the
+    user's share of the request allowance they wait for the next minute, where
+    a single request is refused with 429.
 
     Checks the kill switch on every call, then reuses a cached connection
     or validates the stored key in a worker thread. Raises
@@ -506,27 +604,42 @@ async def get_user_connection(user, *, force_refresh: bool = False) -> BinanceCo
     if not force_refresh:
         cached = cached_connection(user_id, manager)
         if cached is not None:
-            return cached
+            return _for_caller(user_id, cached, patient)
 
     lock = _connect_locks.setdefault(key, asyncio.Lock())
     async with lock:
         if not force_refresh:
             cached = cached_connection(user_id, manager)
             if cached is not None:
-                return cached
+                return _for_caller(user_id, cached, patient)
         try:
+            if _connection_wrapper is None:
+                from services.binance import budget
+
+                await run_sync(budget.charge, str(user_id), budget.CONNECT_WEIGHT, patient)
             connection = await run_sync(manager.connect)
+        except BinanceKeyPermissionError as e:
+            _client_cache.pop(key, None)
+            if (
+                e.error_code == "BINANCE_KEY_CAN_WITHDRAW" and manager.source == "user"
+                and await run_sync(_forget_credentials, user_id, user.encrypted_api_key)
+            ):
+                raise BinanceKeyPermissionError(
+                    "Your Binance API key is now allowed to withdraw, so VaultX has deleted its copy. "
+                    "Create a read-only key in Binance and connect again."
+                )
+            raise
         except APIError:
             _client_cache.pop(key, None)
             raise
         if _connection_wrapper is not None:
             connection = _connection_wrapper(user_id, connection)
         cache_connection(user_id, manager, connection)
-        return connection
+        return _for_caller(user_id, connection, patient)
 
 
-async def get_user_client(user):
-    return (await get_user_connection(user)).client
+async def get_user_client(user, *, patient: bool = False):
+    return (await get_user_connection(user, patient=patient)).client
 
 
 def user_connection_state(user) -> Dict[str, Any]:

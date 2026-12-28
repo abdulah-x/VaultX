@@ -12,7 +12,8 @@ via `core.crypto`, and never returned to the client — only a masked preview.
 VaultX is non-custodial: a key that can withdraw is always refused, with no
 override, because a stored key that can move funds turns a database leak into a
 theft. On mainnet the key's own permissions are read; if they cannot be
-determined the key is refused.
+determined the key is refused. A key that can trade or transfer is accepted with
+a warning (`warnings` in the response): VaultX only reads, so it needs neither.
 """
 import logging
 from typing import Any, Dict
@@ -31,10 +32,11 @@ from core.crypto import (
     encryption_configured,
     mask_key,
 )
-from core.dependencies import get_current_active_user, get_db, require_not_guest
+from core.dependencies import enforce_rate_limit, get_current_active_user, get_db, require_not_guest
 from core.errors import APIError, AuthenticationError, ValidationError
 from database.models import User
 from services.scheduler import state as auto_sync_state
+from services.binance import budget
 from services.binance.client import (
     BinanceClientManager,
     BinanceCredentialsRejectedError,
@@ -43,6 +45,7 @@ from services.binance.client import (
     assert_binance_enabled,
     cache_connection,
     invalidate_user_clients,
+    key_warnings,
     release_db,
     run_sync,
 )
@@ -102,6 +105,10 @@ async def connect_binance(
     # connection is not held across them.
     release_db(db)
     await run_sync(assert_binance_enabled)
+    # Each attempt is several signed calls from this server's address, with a key
+    # that may be anybody's.
+    await run_in_threadpool(enforce_rate_limit, "binance_connect", user_id, 10, 600)
+    await run_sync(budget.charge, str(user_id), budget.CONNECT_WEIGHT)
 
     manager = BinanceClientManager(
         api_key=payload.api_key.strip(), secret_key=payload.api_secret.strip(), testnet=payload.testnet
@@ -138,6 +145,7 @@ async def connect_binance(
         raise
 
     permissions = connection.permissions
+    warnings = key_warnings(permissions)
 
     def store_credentials() -> bool:
         try:
@@ -171,7 +179,8 @@ async def connect_binance(
         log_audit_event(
             db, user_id, "binance_connect",
             f"Binance account connected ({'testnet' if payload.testnet else 'mainnet'}, "
-            f"withdrawal check: {permissions['source']})",
+            f"withdrawal check: {permissions['source']}"
+            f"{''.join(', ' + w['code'] for w in warnings)})",
             entity_type="user", entity_id=user_id,
         )
 
@@ -190,6 +199,7 @@ async def connect_binance(
         "can_trade": permissions["can_trade"],
         "can_withdraw": False,
         "withdrawal_check": permissions["source"],
+        "warnings": warnings,
         "auto_sync_enabled": auto_sync_enabled,
     }
 
