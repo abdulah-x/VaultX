@@ -1223,7 +1223,7 @@ class BackupService:
         """Announce (or clear) the switch-over in Redis, and pause Binance access for it.
 
         The database itself is what stops requests during the switch; the flags
-        keep sync/import/order calls from talking to the exchange and then
+        keep sync and import calls from talking to the exchange and then
         failing to store the result. Both expire on their own, so a crashed
         process cannot leave them set. Returns whether this call set the
         Binance flag (None when Redis could not be used).

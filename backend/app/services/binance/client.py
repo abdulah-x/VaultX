@@ -3,9 +3,10 @@ Binance client access.
 
 Which credentials are used for what:
 
-- Private account data and actions (balances, orders, trade history, deposits,
-  withdrawals) always use the calling user's own stored credentials, obtained
-  through `get_user_connection(user)`. A user who has not connected an account
+- Private account data (balances, orders, trade history, deposits,
+  withdrawals) is only read, never acted on (no order is ever placed), and
+  always with the calling user's own stored credentials, obtained through
+  `get_user_connection(user)`. A user who has not connected an account
   gets `BinanceNotConnectedError`; guest (demo) sessions are refused outright.
 - Public market data (tickers, order book, klines, exchange info) needs no
   account and uses a keyless client from `get_public_client()`.
@@ -242,11 +243,8 @@ def set_emergency_disabled(disabled: bool) -> None:
         logger.warning("Binance API access RE-ENABLED")
 
 
-def assert_binance_enabled(fail_closed: bool = False) -> None:
-    """Raise if Binance access is switched off. Blocking: call via run_sync.
-
-    With fail_closed (order placement), an unreadable switch counts as off.
-    """
+def assert_binance_enabled() -> None:
+    """Raise if Binance access is switched off. Blocking: call via run_sync."""
     flags = read_control_flags()
     if flags["emergency_disabled"]:
         raise BinanceUnavailableError(
@@ -255,11 +253,6 @@ def assert_binance_enabled(fail_closed: bool = False) -> None:
     if flags["maintenance_mode"]:
         raise BinanceUnavailableError(
             "Binance access is paused for maintenance.", error_code="BINANCE_MAINTENANCE"
-        )
-    if fail_closed and not flags["known"]:
-        raise BinanceUnavailableError(
-            "Trading is unavailable: the emergency switch state cannot be verified.",
-            error_code="CONTROL_STORE_UNAVAILABLE",
         )
 
 
@@ -498,15 +491,15 @@ def cached_connection(user_id, manager: BinanceClientManager) -> Optional[Binanc
     return None
 
 
-async def get_user_connection(user, *, for_trading: bool = False, force_refresh: bool = False) -> BinanceConnection:
+async def get_user_connection(user, *, force_refresh: bool = False) -> BinanceConnection:
     """The calling user's own connected Binance client.
 
-    Checks the kill switch on every call (failing closed for trading), then
-    reuses a cached connection or validates the stored key in a worker thread.
-    Raises BinanceNotConnectedError when the user has no credentials.
+    Checks the kill switch on every call, then reuses a cached connection
+    or validates the stored key in a worker thread. Raises
+    BinanceNotConnectedError when the user has no credentials.
     """
     manager = BinanceClientManager.for_user(user)
-    await run_sync(assert_binance_enabled, for_trading)
+    await run_sync(assert_binance_enabled)
 
     user_id = getattr(user, "id", None)
     key = (user_id, manager.fingerprint)
@@ -532,8 +525,8 @@ async def get_user_connection(user, *, for_trading: bool = False, force_refresh:
         return connection
 
 
-async def get_user_client(user, *, for_trading: bool = False):
-    return (await get_user_connection(user, for_trading=for_trading)).client
+async def get_user_client(user):
+    return (await get_user_connection(user)).client
 
 
 def user_connection_state(user) -> Dict[str, Any]:

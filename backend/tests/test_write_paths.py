@@ -186,10 +186,10 @@ def test_the_sync_replays_the_history_before_it_locks_the_holdings(client, db, u
     assert work.replays == 1
 
 
-def test_a_fill_recorded_between_the_replay_and_the_lock_is_in_the_cost_basis(
+def test_a_trade_recorded_between_the_replay_and_the_lock_is_in_the_cost_basis(
         client, db, user, exchange, work, monkeypatch):
     # History: 3 BTC for 200.01. While the sync has replayed but not locked yet,
-    # an order fill adds 1 BTC for 99.99: 300 / 4 = 75 a BTC.
+    # something else records 1 BTC bought for 99.99: 300 / 4 = 75 a BTC.
     connected(db, user, exchange)
     real = AdvancedPortfolioSync._replay_history
     fills = []
@@ -199,7 +199,7 @@ def test_a_fill_recorded_between_the_replay_and_the_lock_is_in_the_cost_basis(
         if not fills:
             fills.append(1)
             exchange_trade(db, user, "BTCUSDT", "BTC", "USDT", "BUY", "1", "99.99", days_ago(1),
-                           import_source="order_endpoint")
+                           import_source="script")
             bump_user_version(user.id)
         return count
 
@@ -468,9 +468,7 @@ def test_rows_changed_by_anything_else_are_always_noticed(client, db, user, chan
     assert with_note[0] is False
 
 
-def test_a_synced_filled_or_imported_account_is_never_taken_for_a_ledger_account(client, db, user, make_user, exchange):
-    from api.orders import _record_fill
-
+def test_a_synced_or_imported_account_is_never_taken_for_a_ledger_account(client, db, user, make_user, exchange):
     # A balance sync, and an import, of an account that was ledger-derived. The
     # credentials are removed again, so only the rows can tell.
     def disconnect(account, **columns):
@@ -498,17 +496,10 @@ def test_a_synced_filled_or_imported_account_is_never_taken_for_a_ledger_account
     disconnect(imported, last_sync_at=None)
     assert verdict(imported.id) == full_check(imported.id) == (False, ledger._REASONS["exchange_trades"])
 
+    # A row left by the order placement VaultX once had.
     filled = make_user()
     ledger_account(client, filled)
-    session = SessionLocal()
-    try:
-        _record_fill(session, filled.id, {
-            "symbol": "BTCUSDT", "orderId": 1, "side": "BUY", "type": "MARKET", "status": "FILLED",
-            "executedQty": "1", "cummulativeQuoteQty": "100",
-            "fills": [{"price": "100", "qty": "1", "commission": "0", "commissionAsset": "BNB", "tradeId": 1}],
-        }, None, ("BTC", "USDT"))
-    finally:
-        session.close()
+    exchange_trade(db, filled, "BTCUSDT", "BTC", "USDT", "BUY", "1", "100", days_ago(1), import_source="order_endpoint")
     assert verdict(filled.id) == full_check(filled.id) == (False, ledger._REASONS["exchange_trades"])
 
 

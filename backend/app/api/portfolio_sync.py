@@ -51,14 +51,14 @@ def get_or_create_asset(db: Session, symbol: str) -> Asset:
     """Fetch the Asset row for a ticker symbol, creating a minimal one if absent.
 
     Holdings reference assets by FK, so a balance sync must ensure the asset
-    exists before it can upsert the holding. This is shared by orders.py,
-    trade_import.py, and portfolio_sync.py -- any two of those racing on the
-    very first sighting of a symbol (a genuinely new listing, or simply two
+    exists before it can upsert the holding. This is shared by
+    trade_import.py, portfolio_sync.py and the ledger -- any two of those
+    racing on the very first sighting of a symbol (a genuinely new listing, or simply two
     users' first trade on the same pair landing in the same instant) both see
     no row and both try to insert one. assets.symbol is UNIQUE, so the loser
     used to raise an uncaught IntegrityError straight out of this helper,
-    aborting whatever order fill / import / sync called it -- proven live via
-    a concurrency test that had one thread's entire BUY fill silently vanish.
+    aborting whatever import / sync called it -- proven live via
+    a concurrency test that had one thread's entire BUY silently vanish.
     Caught here with the same SAVEPOINT-and-retry pattern used at the Holding
     level, so every caller gets the fix for free.
     """
@@ -390,12 +390,12 @@ class AdvancedPortfolioSync:
         when nothing about it changed.
 
         The history is replayed BEFORE the holdings are locked, because the
-        replay takes most of the time and an order fill waits on those locks.
+        replay takes most of the time and other writers wait on those locks.
         What it reads cannot change in between unnoticed: manual and CSV
         writes and repricing wait on the ledger lock taken here, imports and
-        other syncs on the caller's `user_sync_guard`, and a fill, which only
-        ever adds trades, is seen by counting them once the holdings are
-        locked (then the history is replayed again).
+        other syncs on the caller's `user_sync_guard`. Trades added by anything
+        else (a script) are seen by counting them once the holdings are locked
+        (then the history is replayed again).
         """
         replay = replay if replay is not None else LedgerReplay()
         try:
@@ -412,8 +412,8 @@ class AdvancedPortfolioSync:
 
             # Every holding of the user, not only the synced assets: one that is
             # no longer in the account has to be zeroed. with_for_update() makes
-            # a concurrent order fill (orders.py::_record_fill takes the same
-            # lock) wait instead of both reading the same pre-update row.
+            # a concurrent ledger rebuild (which takes the same lock)
+            # wait instead of both reading the same pre-update row.
             existing_holdings = db.query(Holding).filter(
                 Holding.user_id == user_id
             ).with_for_update().all()
@@ -517,7 +517,7 @@ class AdvancedPortfolioSync:
                 continue
 
             # with_for_update() only locks rows that exist, so this sync and
-            # a concurrent order fill can both try to insert the first
+            # a concurrent writer can both try to insert the first
             # holding for an asset. UNIQUE(user_id, asset_id) turns the
             # loser into an IntegrityError; the SAVEPOINT confines it to
             # this insert and the winner's row is updated instead.

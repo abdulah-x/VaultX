@@ -120,8 +120,7 @@ def realize_sell(position_qty: Decimal, position_cost_usd: Decimal,
     Returns (realized_pnl_usd, covered_qty, cost_removed_usd). Only the part of
     the sale covered by tracked quantity has a known cost basis: the realized
     P&L is that part's share of the proceeds minus its cost, and is None when
-    nothing is covered or the proceeds have no USD value. Shared by the live
-    order path (orders.py) and the import replay so both book the same number.
+    nothing is covered or the proceeds have no USD value.
     """
     if sell_qty <= 0:
         return None, Decimal('0'), Decimal('0')
@@ -272,8 +271,8 @@ def replay_realized_pnl(trades: Iterable[Dict[str, Any]],
     def cash_out(asset, qty):
         """Take cash out, as far as there is any (cash never seen arriving has
         no position and gets none). In a pure replay the cost is the quantity;
-        a caller that seeded the position from a stored holding
-        (orders._record_fill) keeps that holding's average instead."""
+        a caller that starts it from positions of its own keeps their
+        average instead."""
         if qty <= 0 or asset not in positions:
             return
         pos = positions[asset]
@@ -537,9 +536,8 @@ def recompute_realized_pnl(db: Session, user_id: int, symbols: Optional[set] = N
     together with the user's completed deposits and withdrawals.
 
     Moving-average cost, per base asset across every pair the user traded (see
-    replay_realized_pnl), the same rule orders.py applies to a live fill through
-    realize_sell. The whole history is replayed whatever `symbols` says, because
-    a trade on one pair changes the position that a sale on another pair is
+    replay_realized_pnl), each sale measured by realize_sell. The whole history
+    is replayed whatever `symbols` says, because a trade on one pair changes the position that a sale on another pair is
     measured against. A sale (or the part of one) that exceeds the tracked
     position has no known cost: it is left out, and realized_pnl_usd is NULL
     when nothing is covered or the trade has no USD value.

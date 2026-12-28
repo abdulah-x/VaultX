@@ -403,8 +403,8 @@ class AdvancedPnLCalculator:
         """Separate realized vs unrealized P&L.
 
         Realized P&L comes straight from Trade.realized_pnl_usd, which is
-        computed via a moving-average-cost replay at trade time
-        (trade_import.py::recompute_realized_pnl / orders.py::_record_fill).
+        computed via a moving-average-cost replay whenever the history changes
+        (trade_import.py::recompute_realized_pnl).
         """
         realized = account.realized.total
         unrealized = account.totals.unrealized

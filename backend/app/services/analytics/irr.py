@@ -62,13 +62,11 @@ Cash-flow model (`portfolio_growth`)
       trade's quote asset or in a third asset widen the allowed difference
       upwards by exactly their amount, for a holding written before those
       fees were taken out of holdings. Every current writer takes them out,
-      and its holding equals the ledger: a synced balance, a holding rebuilt
-      from the trade list (`api/trade_import.replay_realized_pnl`) and a
-      live order fill (`api/orders._record_fill`, which applies that same
-      replay to the holdings it touches). What the allowance still explains
-      is older data only: a ledger-mode holding rebuilt before the replay
-      deducted these fees keeps them until that account's next ledger write,
-      and an order filled before `_record_fill` moved the fee coin keeps
+      and its holding equals the ledger: a synced balance, and a holding
+      rebuilt from the trade list (`api/trade_import.replay_realized_pnl`).
+      What the allowance still explains is older data only: a ledger-mode holding rebuilt
+      before the replay deducted these fees keeps them until that account's next ledger write,
+      and a holding written by the order placement VaultX once had may keep
       them until that account's next balance sync;
     * a transfer has no known USD value;
     * a fee cannot be valued (see above);
@@ -500,9 +498,9 @@ def portfolio_growth(trades, positions, converter, now: Optional[datetime] = Non
         slack = LEDGER_DUST + max(abs(ledger_qty), held_qty) * LEDGER_TOLERANCE
         # A holding written before holdings lost these fees may still carry
         # what this ledger took out of it in a quote or third asset (rebuilt
-        # before the replay deducted them, or filled by an order before
-        # `orders._record_fill` did; nothing written today does): anywhere in
-        # between is explained.
+        # before the replay deducted them, or written by the order placement
+        # VaultX once had; nothing written today does): anywhere in between is
+        # explained.
         fees_out = replayed.fee_spent.get(asset_id, ZERO)
         if held_qty < ledger_qty - slack or held_qty > ledger_qty + fees_out + slack:
             mismatched.append(symbol)

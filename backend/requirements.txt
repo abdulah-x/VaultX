@@ -85,9 +85,7 @@ python-dateutil==2.8.2
 pytz==2023.3
 
 # Retry/backoff for transient failures on external calls (Binance connect,
-# Gemini generate, live WS reconnect). Deliberately NOT used for order
-# placement (orders.py): retrying a timed-out create_order call risks
-# double-execution since Binance order placement isn't idempotent.
+# Gemini generate, live WS reconnect).
 tenacity==8.2.3
 
 # PDF generation for tax/audit exports (CSV uses the stdlib csv module).

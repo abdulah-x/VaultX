@@ -91,7 +91,7 @@ docs/       Architecture diagrams
 ## Good to know
 
 - Backtests and the optimizer analyse past data. They are not predictions, and nothing here is financial advice.
-- VaultX never places a trade on its own, and it refuses API keys that are allowed to withdraw.
+- VaultX never places a trade. It only reads your Binance account, and it refuses API keys that are allowed to withdraw.
 - The Binance testnet has no deposit or withdrawal history, so none is imported there. You can add transfers by hand.
 
 ## License

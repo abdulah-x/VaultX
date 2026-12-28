@@ -218,9 +218,8 @@ class Trade(Base):
         # app-level check-then-insert alone couldn't stop two concurrent
         # imports from both seeing "no existing trade" and both inserting.
         # Per-symbol, not just binance_trade_id: IDs are only unique within
-        # a symbol. NULL binance_trade_id (order-endpoint fills with no fill
-        # data) is exempt -- Postgres treats every NULL as distinct in a
-        # UNIQUE index.
+        # a symbol. NULL binance_trade_id (possible in old rows only) is
+        # exempt -- Postgres treats every NULL as distinct in a UNIQUE index.
         UniqueConstraint(
             "user_id", "symbol", "binance_trade_id", name="uq_trades_user_symbol_binance_trade_id"
         ),
@@ -250,7 +249,7 @@ class Trade(Base):
     # Fees
     commission = Column(DECIMAL(20, 8), default=0)
     commission_asset = Column(String(10))
-    is_maker = Column(Boolean, nullable=True)  # True=maker, False=taker, None=unknown (order-endpoint/legacy rows)
+    is_maker = Column(Boolean, nullable=True)  # True=maker, False=taker, None=unknown (not every source says)
 
     # Status
     status = Column(String(20), default='FILLED')

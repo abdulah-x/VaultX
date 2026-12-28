@@ -5,11 +5,11 @@ THE RULE (one place, so every ledger write applies the same one)
 
 Holdings have two possible sources, and an account uses exactly one of them:
 
-- **exchange**: a balance sync or a live order fill wrote them
-  (`api/portfolio_sync.py`, `api/orders.py`). Balances include deposits,
-  withdrawals, rewards and everything else the trade list does not show, so
-  they are the truth and nothing here may overwrite them. For such an account a
-  manual or CSV trade, or a transfer, changes the history and realized P&L only.
+- **exchange**: a balance sync wrote them (`api/portfolio_sync.py`). Balances
+  include deposits, withdrawals, rewards and everything else the trade list
+  does not show, so they are the truth and nothing here may overwrite them. For
+  such an account a manual or CSV trade, or a transfer, changes the history and
+  realized P&L only.
 - **ledger**: the account has never been connected to an exchange, so the trade
   list and the manual transfers are all there is. After every write to them
   (manual trade, CSV import, manual transfer, edit, delete) the holdings are
@@ -21,7 +21,8 @@ An account is in ledger mode only when ALL of these hold (`holdings_mode`):
    BINANCE_SINGLE_USER_MODE, where every user acts on the env account);
 2. it has never completed a balance sync (`users.last_sync_at` is NULL);
 3. every trade it has was entered by hand or by CSV (`import_source` is
-   'manual' or 'csv'): no Binance-imported, order-endpoint or seeded trades;
+   'manual' or 'csv'): no Binance-imported or seeded trades, and none recorded
+   by the order placement VaultX once had ('order_endpoint');
    and every transfer it has was entered by hand (`source` is 'manual');
 4. the holdings it has right now are exactly what its trades and completed
    transfers produce (or it has none). Holdings that came from anywhere else
@@ -53,7 +54,7 @@ trade list cannot disagree:
   trade;
 - quantity bought on a pair whose quote had no USD price at the time is held
   at the average cost of the rest of the position (zero when there is none),
-  the same fallback `orders._record_fill` and the balance sync use;
+  the same fallback the balance sync uses;
 - a SELL of more than the ledger holds leaves the position at zero;
 - a completed deposit adds its amount at its USD value at the time (quantity
   without a known value is held like the unpriced BUY above); a completed
@@ -65,8 +66,8 @@ trade list cannot disagree:
 
 EXCHANGE MODE: quantity from the exchange, cost basis from the history
 
-In exchange mode the QUANTITY of a holding is whatever the balance sync or a
-live fill wrote, and nothing here changes it. Its COST BASIS comes from the
+In exchange mode the QUANTITY of a holding is whatever the balance sync
+wrote, and nothing here changes it. Its COST BASIS comes from the
 same replay (`apply_history_cost_basis`), applied after every balance sync,
 trade import, transfer import and ledger write:
 
@@ -455,7 +456,7 @@ def rebuild_holdings(db: Session, user_id: int, positions: Dict[str, List[Any]])
     asset_id_by_symbol = {symbol: asset_id for asset_id, symbol in assets}
     target_by_asset_id = {asset_id_by_symbol[symbol]: target for symbol, target in targets.items()}
 
-    # The same row lock the balance sync and the order path take.
+    # The same row lock the balance sync takes.
     existing = db.query(Holding).filter(Holding.user_id == user_id).with_for_update().all()
     holding_by_asset_id = {h.asset_id: h for h in existing}
 

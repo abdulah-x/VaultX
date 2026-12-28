@@ -56,7 +56,7 @@ CSV_SOURCE = "csv"
 
 ZERO = Decimal("0")
 QUANTUM = Decimal("0.00000001")
-# Same ceilings as a live order (api/orders.py); the product must fit DECIMAL(20, 8).
+# Far above any real spot trade; the product must fit DECIMAL(20, 8).
 MAX_QUANTITY = Decimal("1000000000")
 MAX_PRICE = Decimal("1000000000")
 MAX_QUOTE_QUANTITY = Decimal("1000000000000")

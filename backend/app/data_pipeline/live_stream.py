@@ -98,7 +98,7 @@ KNOWN_RENAMES = {"MATICUSDT": "POLUSDT"}
 SYMBOL_ALIASES = _env_aliases("PRICE_SYMBOL_ALIASES", KNOWN_RENAMES)
 
 # Market-data ticks always come from mainnet, regardless of BINANCE_TESTNET
-# (which only controls where *orders* execute, via services/binance/client.py).
+# (which only selects the accounts users connect, via services/binance/client.py).
 # Testnet last-trade prices can diverge materially from real market prices, and
 # this producer writes into the same price_history series that
 # backfill_price_history.py deliberately seeds from mainnet -- mixing the two
