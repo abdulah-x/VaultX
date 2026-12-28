@@ -6,11 +6,15 @@ the whole history down and up again in scratch databases of their own; run
 them with `-m slow`.
 """
 import uuid
+from datetime import datetime, timedelta, timezone
+from decimal import Decimal
 
 import pytest
 from alembic.config import Config
 from alembic.script import ScriptDirectory
-from sqlalchemy import create_engine, inspect, text
+from sqlalchemy import create_engine, event, inspect, text
+from sqlalchemy.dialects.postgresql import insert as pg_insert
+from sqlalchemy.orm import Session
 
 from database.connection import Base, engine
 
@@ -303,3 +307,100 @@ def test_the_id_sequence_cycles_at_the_head_however_the_database_got_there(scrat
     drift = scratch_database.alembic("check")
     succeeded(drift)
     assert "No new upgrade operations detected" in drift.stdout + drift.stderr
+
+
+# ── Settings and statistics (e8f9a0b1c2d3) ──────────────────────────────────
+
+BEFORE_VACUUM_SETTINGS = "d7e8f9a0b1c2"
+
+
+def storage_settings(connection) -> dict:
+    return {name: set(options or []) for name, options in connection.execute(text(
+        "SELECT relname, reloptions FROM pg_class "
+        "WHERE relnamespace = 'public'::regnamespace AND relname IN ('current_prices', 'assets', 'transfers')"
+    ))}
+
+
+def test_current_prices_is_vacuumed_when_it_needs_it_not_every_ten_seconds(db):
+    """Every row of it is updated once a second; at the default thresholds
+    autovacuum ran on every pass, at 0 % scale factor and these numbers only
+    when dead rows really pile up."""
+    settings = storage_settings(db.connection())
+
+    assert settings["current_prices"] == {
+        "fillfactor=50",
+        "autovacuum_vacuum_threshold=1000", "autovacuum_vacuum_scale_factor=0",
+        "autovacuum_analyze_threshold=20000", "autovacuum_analyze_scale_factor=0",
+    }
+    assert settings["assets"] == settings["transfers"] == {"autovacuum_analyze_threshold=10"}
+
+
+@pytest.mark.slow
+def test_the_vacuum_settings_come_and_go_and_existing_rows_get_statistics(scratch_database):
+    succeeded(scratch_database.alembic("upgrade", BEFORE_VACUUM_SETTINGS))
+    with scratch_database.engine.begin() as connection:
+        connection.execute(text(
+            "INSERT INTO assets (symbol, name) SELECT 'A' || n, 'Asset ' || n FROM generate_series(1, 20) n"
+        ))
+        assert not any(storage_settings(connection).values())
+
+    def rows_known_to_the_planner():
+        with scratch_database.engine.connect() as connection:
+            return connection.execute(text("SELECT reltuples FROM pg_class WHERE oid = 'assets'::regclass")).scalar()
+
+    assert rows_known_to_the_planner() == -1  # never analyzed
+
+    succeeded(scratch_database.alembic("upgrade", "e8f9a0b1c2d3"))
+    assert rows_known_to_the_planner() == 20
+    with scratch_database.engine.connect() as connection:
+        assert all(storage_settings(connection).values())
+    succeeded(scratch_database.alembic("downgrade", BEFORE_VACUUM_SETTINGS))
+
+    with scratch_database.engine.connect() as connection:
+        assert not any(storage_settings(connection).values())
+        assert connection.execute(text("SELECT count(*) FROM assets")).scalar() == 20
+
+
+# ── What data_pipeline/tick_store.py protects against ───────────────────────
+
+@pytest.mark.slow
+@pytest.mark.parametrize("position", [0, 30, 59])
+def test_no_tick_is_lost_on_a_table_with_one_unique_index(scratch_database, position):
+    """The fault itself, on a price_history whose primary key was dropped (two
+    unique indexes hide it): TimescaleDB 2.17.2 ends a multi-row INSERT ... ON
+    CONFLICT DO NOTHING at the first row already stored in a compressed chunk.
+    `insert_ticks` must store every tick all the same, without going back to
+    one statement per tick."""
+    from data_pipeline.tick_store import insert_ticks
+    from database.models import PriceHistory
+
+    start = datetime(2026, 6, 1, 12, tzinfo=timezone.utc)
+    batch = [
+        {"asset_id": 1, "price_usd": Decimal(n + 1), "timestamp": start + timedelta(seconds=n)} for n in range(60)
+    ]
+    succeeded(scratch_database.alembic("upgrade", "head"))
+    with Session(scratch_database.engine) as session:
+        session.execute(text("ALTER TABLE price_history DROP CONSTRAINT price_history_pkey"))
+        session.execute(text("INSERT INTO assets (symbol, name) VALUES ('BTC', 'Bitcoin')"))
+        assert insert_ticks(session, [batch[position]]) == 1
+        session.commit()
+        session.execute(text("SELECT compress_chunk(c) FROM show_chunks('price_history') c"))
+        session.commit()
+
+        # What a plain statement does with this batch. Should this ever store
+        # all 59, the fault is gone and the second pass is only a safety net.
+        plain = session.execute(
+            pg_insert(PriceHistory).values(batch).on_conflict_do_nothing(index_elements=["asset_id", "timestamp"])
+        ).rowcount
+        assert plain == position
+        session.rollback()
+
+        sent = []
+        event.listen(session.connection(), "before_cursor_execute", lambda *args: sent.append(args[2]))
+        assert insert_ticks(session, batch) == 59
+        session.commit()
+
+        assert len(sent) == (2 if position == 59 else 3)
+        assert session.execute(text(
+            'SELECT price_usd FROM price_history ORDER BY "timestamp"'
+        )).scalars().all() == [tick["price_usd"] for tick in batch]

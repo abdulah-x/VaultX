@@ -1123,6 +1123,8 @@ def test_the_precision_migration_widens_marks_and_reverts(scratch_database):
         assert connection.execute(text(
             "SELECT close_usd FROM historic_daily_closes WHERE day = DATE '2024-03-02' ORDER BY close_usd"
         )).scalars().all() == [Decimal("0.000000001234567891"), Decimal("0.033333333333333333")]
+    # `alembic check` only runs at the newest revision, which may be a later one.
+    succeeded(scratch_database.alembic("upgrade", "head"))
     succeeded(scratch_database.alembic("check"))
 
     succeeded(scratch_database.alembic("downgrade", "c6d7e8f9a0b1"))

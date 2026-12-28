@@ -5,9 +5,9 @@ from datetime import datetime, timedelta, timezone
 from decimal import Decimal
 
 import pytest
-from sqlalchemy import text
+from sqlalchemy import event, text
 
-from data_pipeline import stream_writer
+from data_pipeline import stream_writer, tick_store
 from data_pipeline.tick_store import insert_ticks
 from database.models import Asset, CurrentPrice, PriceHistory
 
@@ -212,6 +212,121 @@ def test_insert_ticks_reports_how_many_rows_were_new(db):
     db.commit()
 
     assert [price for price, _ in history(db, "BTC")] == [Decimal("1"), Decimal("2"), Decimal("3"), Decimal("4")]
+
+# ── A batch some of which is stored already ─────────────────────────────────
+
+class Statements:
+    """Counts what one session sends while the block runs."""
+
+    def __init__(self, db):
+        self.connection = db.connection()
+
+    def _count(self, *args):
+        self.sent += 1
+
+    def __enter__(self):
+        self.sent = 0
+        event.listen(self.connection, "before_cursor_execute", self._count)
+        return self
+
+    def __exit__(self, *exc):
+        event.remove(self.connection, "before_cursor_execute", self._count)
+
+
+def ticks(asset_ids, count, start=T0, price="100") -> list:
+    """`count` ticks, a second apart, taking turns between the assets."""
+    return [
+        {"asset_id": asset_ids[n % len(asset_ids)], "price_usd": Decimal(price), "timestamp": start + timedelta(seconds=n)}
+        for n in range(count)
+    ]
+
+
+def stored_ticks(db) -> list:
+    return [tuple(row) for row in db.execute(text(
+        'SELECT asset_id, "timestamp", price_usd FROM price_history ORDER BY "timestamp", asset_id'
+    ))]
+
+
+def as_stored(rows) -> list:
+    return sorted(((r["asset_id"], r["timestamp"], r["price_usd"]) for r in rows), key=lambda r: (r[1], r[0]))
+
+
+@pytest.mark.parametrize("compressed", [False, True], ids=["recent", "compressed"])
+@pytest.mark.parametrize("position", ["start", "middle", "end"])
+def test_one_stored_tick_does_not_cost_a_statement_per_tick(db, position, compressed):
+    """Two statements, whatever the size of the batch: the insert, and the
+    question which ticks are missing. It used to be one more per tick (4 s for
+    a full batch of 2,000)."""
+    batch = ticks([asset(db, "BTC").id, asset(db, "ETH").id], 301)
+    repeated = {"start": 0, "middle": 150, "end": 300}[position]
+    assert insert_ticks(db, [dict(batch[repeated], price_usd=Decimal("99"))]) == 1
+    db.commit()
+    if compressed:
+        compress_stored_ticks(db)
+
+    with Statements(db) as statements:
+        new = insert_ticks(db, batch)
+    db.commit()
+
+    assert new == 300 and statements.sent == 2
+    batch[repeated] = dict(batch[repeated], price_usd=Decimal("99"))  # the tick that was there first stays
+    assert stored_ticks(db) == as_stored(batch)
+
+
+@pytest.mark.parametrize("compressed", [False, True], ids=["recent", "compressed"])
+def test_a_batch_that_is_stored_already_changes_nothing(db, compressed):
+    batch = ticks([asset(db, "BTC").id], 120)
+    with Statements(db) as statements:
+        assert insert_ticks(db, batch) == 120
+    assert statements.sent == 1  # nothing to look into when every tick was new
+    db.commit()
+    if compressed:
+        compress_stored_ticks(db)
+
+    with Statements(db) as statements:
+        assert insert_ticks(db, [dict(tick, price_usd=Decimal("1")) for tick in batch]) == 0
+    db.commit()
+
+    assert statements.sent == 2
+    assert stored_ticks(db) == as_stored(batch)
+
+
+def test_a_batch_across_a_compressed_and_an_open_chunk(db):
+    """Ticks a writer picks up after a long outage: old ones and new ones in
+    one statement, with ticks stored before in both chunks."""
+    btc, eth = asset(db, "BTC").id, asset(db, "ETH").id
+    old, new = ticks([btc, eth], 40), ticks([btc, eth], 40, start=T0 + timedelta(days=30))
+    insert_ticks(db, old[5:8])
+    db.commit()
+    compress_stored_ticks(db)
+    insert_ticks(db, new[20:22])  # creates the second chunk, which stays as it is
+    db.commit()
+    chunks = db.execute(text(
+        "SELECT is_compressed FROM timescaledb_information.chunks WHERE hypertable_name = 'price_history' ORDER BY range_start"
+    )).scalars().all()
+    assert chunks == [True, False]
+    batch = [tick for pair in zip(old, new) for tick in pair]
+
+    assert insert_ticks(db, batch) == 75
+    db.commit()
+
+    assert stored_ticks(db) == as_stored(batch)
+
+
+def test_ticks_that_keep_coming_back_missing_are_stored_one_by_one(db, monkeypatch):
+    """The last resort, for whatever the question about missing ticks gets
+    wrong (another writer storing the same ones at that moment): one statement
+    per tick cannot lose any, and counts only what it stored."""
+    batch = ticks([asset(db, "BTC").id], 6)
+    insert_ticks(db, batch[2:3])
+    monkeypatch.setattr(tick_store, "_not_stored", lambda db, rows: rows)
+
+    with Statements(db) as statements:
+        assert insert_ticks(db, batch) == 5
+    db.commit()
+
+    assert statements.sent == tick_store._BATCH_ROUNDS + 6
+    assert stored_ticks(db) == as_stored(batch)
 
 
 # ── The producer's watch list: a renamed pair is priced from its new market ──
