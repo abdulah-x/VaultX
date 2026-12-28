@@ -86,10 +86,12 @@ from typing import Any, Dict, List, Optional, Set, Tuple
 
 import numpy as np
 
-from core.cache import cache_get, cache_set
+from core.cache import cache_get, cache_set, single_flight
 from core.decimal_utils import ZERO, PERCENT_QUANTUM
 from services.analytics.symbols import USD_QUOTE_ASSETS
-from services.analytics.valuation import TRANSFER_DEPOSIT, merged_events, transfer_quantity
+from services.analytics.valuation import (
+    TRANSFER_DEPOSIT, UNSETTLED_TTL_SECONDS, merged_events, transfer_quantity,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -222,8 +224,9 @@ def _empty_result(note: Optional[str]) -> Dict[str, Any]:
 
 
 # The trade-derived half of `portfolio_growth` (cash flows, ledger, oversold
-# assets) is cached per user for this long; see `_trade_flows`.
-TRADE_FLOWS_TTL_SECONDS = 30
+# assets) is cached per user for this long, or for `UNSETTLED_TTL_SECONDS` when
+# a price in it can still change by itself; see `_trade_flows`.
+TRADE_FLOWS_TTL_SECONDS = 300
 
 
 # Named in the note when a fee was recorded with an amount but no asset.
@@ -379,7 +382,10 @@ def _trade_flows(trades, converter, transfers=None) -> TradeFlows:
     (`valuation.TradeHistory.cache_key`: whose trades these are and the data
     version they were read under), and only when no fee had to be priced at a
     *current* price, so the cached part depends on trades and stored historical
-    prices alone. Decimals and datetimes are stored as their exact strings.
+    prices alone. It is kept for `TRADE_FLOWS_TTL_SECONDS` when all of those
+    prices are settled, briefly otherwise (the rule is at
+    `valuation.UNSETTLED_TTL_SECONDS`). Concurrent requests compute it once.
+    Decimals and datetimes are stored as their exact strings.
     Transfers are part of the cached result: a write to them bumps the same
     data version the key carries.
 
@@ -394,39 +400,51 @@ def _trade_flows(trades, converter, transfers=None) -> TradeFlows:
     """
     cache_key = getattr(trades, "cache_key", None)
     key = cache_key("irr_flows3") if callable(cache_key) else None
-    if key is None or not hasattr(converter, "current_price_fallbacks"):
+    if key is None or not hasattr(converter, "unsettled_prices"):
         return _compute_trade_flows(trades, converter, transfers)
 
-    cached = cache_get(key)
-    if isinstance(cached, dict):
-        try:
-            return TradeFlows(
-                flows=[(datetime.fromisoformat(moment), Decimal(amount)) for moment, amount in cached["flows"]],
-                ledger={int(asset): Decimal(quantity) for asset, quantity in cached["ledger"]},
-                oversold={int(asset) for asset in cached["oversold"]},
-                unvalued={int(asset) for asset in cached["unvalued"]},
-                unpriced_fees={str(symbol) for symbol in cached["unpriced_fees"]},
-                fee_spent={int(asset): Decimal(quantity) for asset, quantity in cached["fee_spent"]},
+    result = _restore_trade_flows(cache_get(key))
+    if result is not None:
+        return result
+    with single_flight(key):
+        result = _restore_trade_flows(cache_get(key))
+        if result is not None:
+            return result
+        fallbacks, unsettled = converter.current_price_fallbacks, converter.unsettled_prices
+        result = _compute_trade_flows(trades, converter, transfers)
+        if converter.current_price_fallbacks == fallbacks:
+            settled = converter.unsettled_prices == unsettled
+            cache_set(
+                key,
+                {
+                    "flows": [[moment.isoformat(), str(amount)] for moment, amount in result.flows],
+                    "ledger": [[asset, str(quantity)] for asset, quantity in result.ledger.items()],
+                    "oversold": sorted(result.oversold),
+                    "unvalued": sorted(result.unvalued),
+                    "unpriced_fees": sorted(result.unpriced_fees),
+                    "fee_spent": [[asset, str(quantity)] for asset, quantity in result.fee_spent.items()],
+                },
+                TRADE_FLOWS_TTL_SECONDS if settled else UNSETTLED_TTL_SECONDS,
             )
-        except (KeyError, TypeError, ValueError, ArithmeticError) as e:
-            logger.warning("ignoring malformed cached cash flows: %s", e)
+        return result
 
-    fallbacks_before = converter.current_price_fallbacks
-    result = _compute_trade_flows(trades, converter, transfers)
-    if converter.current_price_fallbacks == fallbacks_before:
-        cache_set(
-            key,
-            {
-                "flows": [[moment.isoformat(), str(amount)] for moment, amount in result.flows],
-                "ledger": [[asset, str(quantity)] for asset, quantity in result.ledger.items()],
-                "oversold": sorted(result.oversold),
-                "unvalued": sorted(result.unvalued),
-                "unpriced_fees": sorted(result.unpriced_fees),
-                "fee_spent": [[asset, str(quantity)] for asset, quantity in result.fee_spent.items()],
-            },
-            TRADE_FLOWS_TTL_SECONDS,
+
+def _restore_trade_flows(cached: Any) -> Optional[TradeFlows]:
+    """The cached flows, or None when they are missing or malformed."""
+    if not isinstance(cached, dict):
+        return None
+    try:
+        return TradeFlows(
+            flows=[(datetime.fromisoformat(moment), Decimal(amount)) for moment, amount in cached["flows"]],
+            ledger={int(asset): Decimal(quantity) for asset, quantity in cached["ledger"]},
+            oversold={int(asset) for asset in cached["oversold"]},
+            unvalued={int(asset) for asset in cached["unvalued"]},
+            unpriced_fees={str(symbol) for symbol in cached["unpriced_fees"]},
+            fee_spent={int(asset): Decimal(quantity) for asset, quantity in cached["fee_spent"]},
         )
-    return result
+    except (KeyError, TypeError, ValueError, ArithmeticError) as e:
+        logger.warning("ignoring malformed cached cash flows: %s", e)
+        return None
 
 
 def portfolio_growth(trades, positions, converter, now: Optional[datetime] = None,

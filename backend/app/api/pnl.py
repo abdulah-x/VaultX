@@ -33,6 +33,7 @@ from services.analytics.valuation import (
 )
 from api.portfolio import (
     CACHED_DAY_WINDOWS,
+    JsonPayload,
     json_response,
     reject_static_route_name,
     user_payload,
@@ -163,7 +164,7 @@ def _build_pnl_details(db, user_id: int, include_zero: bool) -> Dict[str, Any]:
     }
 
 
-def _pnl_details_payload(db, user_id: int, include_zero: bool) -> Dict[str, Any]:
+def _pnl_details_payload(db, user_id: int, include_zero: bool) -> JsonPayload:
     """The serialized /pnl/details body, cached briefly per user.
 
     /pnl and /pnl/summary are subsets of it, so the dashboard's three calls
@@ -198,7 +199,7 @@ def get_portfolio_pnl(
     `summary.total_invested` is the remaining cost basis of priced holdings;
     `total_pnl_percentage` is measured against `total_invested_capital`.
     """
-    details = _pnl_details_payload(db, current_user.id, include_zero)
+    details = _pnl_details_payload(db, current_user.id, include_zero).data
     return json_response({key: value for key, value in details.items() if key != "breakdown"})
 
 
@@ -210,7 +211,7 @@ def get_pnl_summary(
     """
     Get P&L summary overview (simplified version of main P&L endpoint)
     """
-    full_pnl = _pnl_details_payload(db, current_user.id, include_zero=False)
+    full_pnl = _pnl_details_payload(db, current_user.id, include_zero=False).data
 
     def brief(asset: Optional[Dict[str, Any]]) -> Optional[Dict[str, Any]]:
         if asset is None:
@@ -344,7 +345,7 @@ def _realized_report(
     })
 
 
-def _realized_payload(db, user_id: int, days: int, symbol: Optional[str]) -> Dict[str, Any]:
+def _realized_payload(db, user_id: int, days: int, symbol: Optional[str]) -> JsonPayload:
     # Cached for the unfiltered report over a common window only: a key per
     # (days, symbol) would be thousands of entries, each a list of trades.
     return user_payload(

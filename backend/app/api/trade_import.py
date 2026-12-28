@@ -9,7 +9,9 @@ from sqlalchemy.dialects.postgresql import insert as pg_insert
 from sqlalchemy.orm import Session
 from typing import Dict, Any, Callable, Iterable, List, Optional, Tuple
 from decimal import Decimal, InvalidOperation, ROUND_HALF_UP
+from bisect import bisect_left, bisect_right
 from datetime import datetime, timedelta, timezone
+from operator import attrgetter
 import logging
 import os
 
@@ -43,6 +45,7 @@ from services.binance.account import get_balances
 from services.binance.trading import fetch_my_trades, format_trade
 from services.ledger.import_runs import KIND_TRADES, last_import_run, record_import_run
 from services.scheduler.locks import UserSyncBusyError, user_sync_guard
+from api.portfolio import CACHED_DAY_WINDOWS, json_response, user_payload
 from api.portfolio_sync import get_or_create_asset
 
 router = APIRouter()
@@ -450,48 +453,81 @@ def history_usd_rate(db: Session, max_gap: timedelta = PRICE_MAX_GAP) -> Callabl
     return lookup
 
 
-def load_replay_rows(db: Session, user_id: int) -> Tuple[list, List[Dict[str, Any]]]:
+def _merge_transfers(rows: List[Dict[str, Any]], transfers: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
+    """Trade rows (already in time order) and transfer rows as one stream in
+    `_replay_order`. Each transfer goes to its place among the trades' times,
+    a deposit before the trades of the same instant and a withdrawal after
+    them, so the many trades need no sort key of their own."""
+    moments = [row['executed_at'] for row in rows]
+    merged: List[Dict[str, Any]] = []
+    done = 0
+    for transfer in sorted(transfers, key=_replay_order):
+        place = bisect_left if transfer['side'] == SIDE_DEPOSIT else bisect_right
+        at = place(moments, transfer['executed_at'])
+        merged.extend(rows[done:at])
+        merged.append(transfer)
+        done = at
+    merged.extend(rows[done:])
+    return merged
+
+
+# What `load_replay_rows` takes from a trade row, in the order it unpacks them.
+_REPLAY_TRADE_FIELDS = (
+    'id', 'side', 'base_asset_id', 'quote_asset_id', 'quantity', 'quote_quantity',
+    'commission', 'commission_asset', 'executed_at',
+)
+
+
+def load_replay_rows(db: Session, user_id: int,
+                     loaded: Optional[Tuple[list, list, Dict[int, str]]] = None) -> Tuple[list, List[Dict[str, Any]]]:
     """(trade rows, replay_realized_pnl input), both in replay order.
 
     The replay input is the trades plus the user's completed transfers, merged
     into one time-ordered stream; without transfers it is the trades alone.
+
+    `loaded` is (`valuation.load_trades` rows, `load_transfer_events` rows,
+    {asset id: symbol} covering both) when the caller has already read the
+    user's whole history: nothing is queried then.
     """
-    trades = (
-        db.query(
-            Trade.id, Trade.side, Trade.base_asset_id, Trade.quote_asset_id,
-            Trade.quantity, Trade.quote_quantity, Trade.commission,
-            Trade.commission_asset, Trade.executed_at, Trade.realized_pnl_usd,
+    if loaded is not None:
+        trades, transfers, symbol_by_id = loaded
+    else:
+        trades = (
+            db.query(*(getattr(Trade, name) for name in _REPLAY_TRADE_FIELDS), Trade.realized_pnl_usd)
+            .filter(Trade.user_id == user_id)
+            .order_by(Trade.executed_at.asc(), Trade.id.asc())
+            .all()
         )
-        .filter(Trade.user_id == user_id)
-        .order_by(Trade.executed_at.asc(), Trade.id.asc())
-        .all()
-    )
-    transfers = load_transfer_events(db, user_id)
+        transfers = load_transfer_events(db, user_id)
     if not trades and not transfers:
         return [], []
-    asset_ids = (
-        {t.base_asset_id for t in trades} | {t.quote_asset_id for t in trades}
-        | {x.asset_id for x in transfers}
-    )
-    symbol_by_id = dict(db.query(Asset.id, Asset.symbol).filter(Asset.id.in_(asset_ids)).all())
+    if loaded is None:
+        fields = [trade[:-1] for trade in trades]
+        asset_ids = {row[2] for row in fields} | {row[3] for row in fields} | {x.asset_id for x in transfers}
+        symbol_by_id = dict(db.query(Asset.id, Asset.symbol).filter(Asset.id.in_(asset_ids)).all())
+    else:
+        fields = map(attrgetter(*_REPLAY_TRADE_FIELDS), trades)
 
+    symbol_of = symbol_by_id.get
+    # Unpacked rather than read by name: this runs once per trade of the whole
+    # history on every ledger write.
     rows = [
         {
-            'key': t.id,
-            'side': t.side,
-            'base': symbol_by_id.get(t.base_asset_id),
-            'quote': symbol_by_id.get(t.quote_asset_id),
-            'quantity': t.quantity,
-            'quote_quantity': t.quote_quantity,
-            'commission': t.commission,
-            'commission_asset': t.commission_asset,
-            'executed_at': t.executed_at,
+            'key': trade_id,
+            'side': side,
+            'base': symbol_of(base_id),
+            'quote': symbol_of(quote_id),
+            'quantity': quantity,
+            'quote_quantity': quote_quantity,
+            'commission': commission,
+            'commission_asset': commission_asset,
+            'executed_at': executed_at,
         }
-        for t in trades
+        for (trade_id, side, base_id, quote_id, quantity, quote_quantity,
+             commission, commission_asset, executed_at) in fields
     ]
     if transfers:
-        rows.extend(transfer_replay_row(x, symbol_by_id.get(x.asset_id)) for x in transfers)
-        rows.sort(key=_replay_order)
+        rows = _merge_transfers(rows, [transfer_replay_row(x, symbol_of(x.asset_id)) for x in transfers])
     return trades, rows
 
 
@@ -1063,20 +1099,25 @@ def trading_frequency(trades, period_days: int) -> Dict[str, Any]:
     }
 
 
-@router.get("/trades/analysis", response_model=Dict[str, Any])
-def get_trade_analysis(
-    symbol: Optional[str] = Query(None, description="Filter by symbol"),
-    days: int = Query(30, ge=1, le=365, description="Analysis period in days"),
-    current_user: User = Depends(get_current_active_user),
-    db: Session = Depends(get_db)
-):
-    """
-    Get comprehensive trade analysis and statistics
-    """
+# What the two reports below read of a trade, as plain rows: they can cover
+# thousands of trades and never need them as ORM entities.
+_ANALYSIS_COLUMNS = (
+    Trade.id, Trade.symbol, Trade.side, Trade.base_asset_id, Trade.quote_asset_id,
+    Trade.quantity, Trade.quote_quantity, Trade.commission, Trade.commission_asset,
+    Trade.is_maker, Trade.executed_at, Trade.realized_pnl_usd,
+)
+_FEE_COLUMNS = (Trade.commission, Trade.commission_asset, Trade.is_maker)
+# No figure depends on it; the order in which symbols, days and fee assets are
+# listed does, and must not vary with the plan the database picks.
+_REPORT_ORDER = (Trade.executed_at.asc(), Trade.id.asc())
+
+
+def _trade_analysis(db: Session, user_id: int, symbol: Optional[str], days: int) -> Dict[str, Any]:
+    """The /trades/analysis body."""
     try:
         start_date = datetime.utcnow() - timedelta(days=days)
-        query = db.query(Trade).filter(
-            Trade.user_id == current_user.id,
+        query = db.query(*_ANALYSIS_COLUMNS).filter(
+            Trade.user_id == user_id,
             Trade.executed_at >= start_date,
         )
 
@@ -1091,7 +1132,7 @@ def get_trade_analysis(
             else:
                 query = query.filter(Trade.base_asset_id == resolved.asset.id)
 
-        trades = query.all()
+        trades = query.order_by(*_REPORT_ORDER).all()
 
         if not trades:
             return {
@@ -1174,6 +1215,48 @@ def get_trade_analysis(
         raise HTTPException(status_code=500, detail=f"Analysis failed: {str(e)}")
 
 
+@router.get("/trades/analysis", response_model=Dict[str, Any])
+def get_trade_analysis(
+    symbol: Optional[str] = Query(None, description="Filter by symbol"),
+    days: int = Query(30, ge=1, le=365, description="Analysis period in days"),
+    current_user: User = Depends(get_current_active_user),
+    db: Session = Depends(get_db)
+):
+    """
+    Get comprehensive trade analysis and statistics
+    """
+    user_id = current_user.id
+    # Cached for the unfiltered report over a common window only: `symbol` is
+    # free text and `days` runs to 365, a key per combination would be unbounded.
+    return json_response(user_payload(
+        db, user_id, "trade_analysis", (days,), lambda: _trade_analysis(db, user_id, symbol, days),
+        cacheable=not symbol and days in CACHED_DAY_WINDOWS,
+    ))
+
+
+def _fee_report(db: Session, user_id: int, days: int) -> Dict[str, Any]:
+    """The /trades/fees body."""
+    try:
+        start_date = datetime.utcnow() - timedelta(days=days)
+        trades = (
+            db.query(*_FEE_COLUMNS)
+            .filter(Trade.user_id == user_id, Trade.executed_at >= start_date)
+            .order_by(*_REPORT_ORDER)
+            .all()
+        )
+        if not trades:
+            return {"success": True, "message": "No trades in range", "fees": {}}
+
+        return stringify_decimals({
+            "success": True,
+            "period": {"days": days, "start_date": start_date.isoformat()},
+            "fees": fee_breakdown(trades, _commission_prices(db, trades)),
+        })
+
+    except Exception as e:
+        raise HTTPException(status_code=500, detail=f"Fee breakdown failed: {str(e)}")
+
+
 @router.get("/trades/fees", response_model=Dict[str, Any])
 def get_fee_breakdown(
     days: int = Query(365, ge=1, le=3650, description="Look-back window in days"),
@@ -1188,24 +1271,12 @@ def get_fee_breakdown(
     only want fees over a longer window than the analysis default. Both share
     `services.analytics.trade_stats.fee_breakdown`, so the numbers can't drift.
     """
-    try:
-        start_date = datetime.utcnow() - timedelta(days=days)
-        trades = (
-            db.query(Trade)
-            .filter(Trade.user_id == current_user.id, Trade.executed_at >= start_date)
-            .all()
-        )
-        if not trades:
-            return {"success": True, "message": "No trades in range", "fees": {}}
+    user_id = current_user.id
+    return json_response(user_payload(
+        db, user_id, "trade_fees", (days,), lambda: _fee_report(db, user_id, days),
+        cacheable=days in CACHED_DAY_WINDOWS,
+    ))
 
-        return stringify_decimals({
-            "success": True,
-            "period": {"days": days, "start_date": start_date.isoformat()},
-            "fees": fee_breakdown(trades, _commission_prices(db, trades)),
-        })
-
-    except Exception as e:
-        raise HTTPException(status_code=500, detail=f"Fee breakdown failed: {str(e)}")
 
 @router.get("/trades/import/status", response_model=Dict[str, Any])
 def get_import_status(

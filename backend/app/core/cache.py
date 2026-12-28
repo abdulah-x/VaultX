@@ -27,8 +27,9 @@ import logging
 import re
 import threading
 import time
+from contextlib import contextmanager
 from decimal import Decimal
-from typing import Any, Callable, Dict, Optional
+from typing import Any, Callable, Dict, Optional, Union
 
 from core.config import settings
 from core.redis_client import redis_client, _RedisUnavailable
@@ -121,14 +122,20 @@ def cache_writable() -> bool:
 # Get / set
 # ---------------------------------------------------------------------------
 
-def cache_get(key: str) -> Optional[Any]:
-    """Return the cached value, or None on a miss or when Redis is unavailable."""
+def cache_get_text(key: str) -> Optional[str]:
+    """The cached value as the JSON text it was stored as, not decoded; None on
+    a miss or when Redis is unavailable."""
     if _is_bypass(key):
         return None
     try:
-        raw = redis_client._run(lambda r: r.get(_redis_key(key)))
+        return redis_client._run(lambda r: r.get(_redis_key(key)))
     except _RedisUnavailable:
         return None
+
+
+def cache_get(key: str) -> Optional[Any]:
+    """Return the cached value, or None on a miss or when Redis is unavailable."""
+    raw = cache_get_text(key)
     if raw is None:
         return None
     try:
@@ -147,8 +154,20 @@ def cache_set(key: str, value: Any, ttl_seconds: int) -> bool:
     if _is_bypass(key):
         return False
     try:
-        ttl = min(max(1, int(ttl_seconds)), max(1, int(settings.cache_max_ttl_seconds)))
         payload = json.dumps(value, default=_default, separators=(",", ":"))
+    except (TypeError, ValueError, OverflowError) as e:
+        logger.warning("cache_set skipped for %s: %s", key[:120], e)
+        return False
+    return cache_set_text(key, payload, ttl_seconds)
+
+
+def cache_set_text(key: str, payload: Union[str, bytes], ttl_seconds: int) -> bool:
+    """`cache_set` for a value the caller has already encoded as JSON (text or
+    UTF-8 bytes), so that it is encoded once. Same rules, same result."""
+    if _is_bypass(key):
+        return False
+    try:
+        ttl = min(max(1, int(ttl_seconds)), max(1, int(settings.cache_max_ttl_seconds)))
     except (TypeError, ValueError, OverflowError) as e:
         logger.warning("cache_set skipped for %s: %s", key[:120], e)
         return False
@@ -187,6 +206,58 @@ def cached(key: str, ttl_seconds: int, compute: Callable[[], Any]) -> Any:
     if value is not None:
         cache_set(key, value, ttl_seconds)
     return value
+
+
+# ---------------------------------------------------------------------------
+# Single flight
+# ---------------------------------------------------------------------------
+
+# How long a request waits for an identical computation before doing its own.
+SINGLE_FLIGHT_WAIT_SECONDS = 5.0
+
+_flights: Dict[str, threading.Event] = {}
+_flights_guard = threading.Lock()
+
+
+@contextmanager
+def single_flight(key: str, wait_seconds: float = SINGLE_FLIGHT_WAIT_SECONDS):
+    """Let concurrent computations of one cache entry happen once. Per process.
+
+        value = cache_get(key)
+        if value is None:
+            with single_flight(key):
+                value = cache_get(key)      # somebody else may have stored it
+                if value is None:
+                    value = compute()
+                    cache_set(key, value, ttl)
+
+    The first thread in runs at once; one that arrives while it is inside
+    first waits until it has left, or `wait_seconds` at most, and then runs
+    too. Results travel through the cache only, never from thread to thread:
+    when nothing was stored (Redis down or full, a result that may not be
+    cached, a computation that failed) each waiter misses and computes its
+    own, so it can never be handed data older than the cache would have given
+    it. A bypass key is different on every call and so never waits.
+
+    Yields True to the thread that did not wait. Nothing else is held while
+    waiting, and the wait is bounded, so this cannot deadlock. Do not nest it
+    for one key in one thread (that thread would wait for itself).
+    """
+    with _flights_guard:
+        done = _flights.get(key)
+        first = done is None
+        if first:
+            done = _flights[key] = threading.Event()
+    if not first:
+        done.wait(wait_seconds)
+        yield False
+        return
+    try:
+        yield True
+    finally:
+        with _flights_guard:
+            _flights.pop(key, None)
+        done.set()
 
 
 def clear_all_caches() -> Optional[int]:

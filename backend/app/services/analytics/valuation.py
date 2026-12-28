@@ -99,7 +99,7 @@ from typing import Any, Callable, Dict, Iterable, List, Optional, Tuple
 from sqlalchemy import bindparam, text
 from sqlalchemy.orm import Session
 
-from core.cache import cache_get, cache_set, user_key
+from core.cache import cache_get, cache_set, single_flight, user_key
 from core.decimal_utils import ZERO, percent
 from database.models import Asset, CurrentPrice, Holding, PriceHistory, Trade, Transfer
 from services.analytics.fiat_prices import fill_fiat_prices
@@ -115,7 +115,24 @@ QUOTE_PRICE_MAX_AGE = PRICE_MAX_GAP
 # Trade-derived totals (realized P&L, invested capital) are cached per user for
 # this long. They hold no current price, and the key carries the user's data
 # version, so `core.cache.bump_user_version` drops them at once after a write.
-TRADE_TOTALS_TTL_SECONDS = 30
+TRADE_TOTALS_TTL_SECONDS = 300
+
+# The same for a result that used an UNSETTLED price (`QuoteConverter`): one
+# that can still change although the account's data does not, so nothing bumps
+# the version when it does. That is
+#   * the price of a moment in the last 48 hours: the rule takes the nearest
+#     stored price within 48 hours on EITHER side, and ticks keep arriving on
+#     the later side until 48 hours after the moment;
+#   * no price at all: a daily close stored for another account's history fills
+#     it, and this account is only repriced (and bumped) a while later.
+# A price found for an older moment is settled: every tick still to come is
+# outside its window, and a daily close stored later for a day in the past is
+# followed by a repricing, which bumps the version. (Two maintenance jobs do
+# rewrite old ticks without a bump: the 365-day retention and a manual
+# `backfill_price_history.py` run. Their effect shows when the entry expires.)
+# Dollar-quoted amounts use no stored price, and a value taken from the CURRENT
+# price is not cached at all.
+UNSETTLED_TTL_SECONDS = 30
 
 
 # Stands in for the entry name in a key template (see `trade_key_template`).
@@ -209,9 +226,14 @@ def load_positions(
 
 
 def _load_positions(
-    db: Session, user_id: int, include_zero: bool, asset_id: Optional[int]
+    db: Session, user_id: int, include_zero: bool, asset_id: Optional[int],
+    history: Optional["AccountHistory"] = None,
 ) -> Tuple[List[Position], Dict[int, Optional[Decimal]]]:
-    """Positions plus each listed asset's live price (None when it has none)."""
+    """Positions plus each listed asset's live price (None when it has none).
+
+    `history` is the account's history when the caller reads it too: the
+    replay behind the estimated-basis flag then uses the same rows, and its
+    converter learns the symbols and live prices read here."""
     query = (
         db.query(Holding, Asset, CurrentPrice.price_usd)
         .join(Asset, Holding.asset_id == Asset.id)
@@ -225,12 +247,17 @@ def _load_positions(
 
     positions = []
     live: Dict[int, Optional[Decimal]] = {}
-    rows = query.all()
+    # Stated, or the list order follows whatever plan the database picks and
+    # changes from one request to the next.
+    rows = query.order_by(Holding.id).all()
+    for _holding, asset, live_price in rows:
+        live[asset.id] = live_price if live_price is not None and live_price > 0 else None
+    if history is not None:
+        history.converter.seed({asset.id: asset.symbol for _holding, asset, _price in rows}, live)
     estimated = estimated_basis_symbols(
-        db, user_id, {asset.symbol: holding.total_quantity or ZERO for holding, asset, _price in rows}
+        db, user_id, {asset.symbol: holding.total_quantity or ZERO for holding, asset, _price in rows}, history
     )
     for holding, asset, live_price in rows:
-        live[asset.id] = live_price if live_price is not None and live_price > 0 else None
         quantity = holding.total_quantity or ZERO
         average_cost = holding.average_cost_usd or ZERO
         cost_basis = (
@@ -261,31 +288,54 @@ _COSTED_QUANTITIES = "costed_quantities1"
 COSTED_QUANTITIES_TTL_SECONDS = 300
 
 
-def replayed_costed_quantities(db: Session, user_id: int) -> Dict[str, Decimal]:
+def _restore_costed_quantities(cached: Any) -> Optional[Dict[str, Decimal]]:
+    """The cached quantities, or None when they are missing or malformed."""
+    if not isinstance(cached, list):
+        return None
+    try:
+        return {str(symbol): Decimal(quantity) for symbol, quantity in cached}
+    except (TypeError, ValueError, ArithmeticError) as e:
+        logger.warning("ignoring malformed cached costed quantities: %s", e)
+        return None
+
+
+def replayed_costed_quantities(
+    db: Session, user_id: int, history: Optional["AccountHistory"] = None
+) -> Dict[str, Decimal]:
     """{asset symbol: quantity the user's trades and completed transfers leave
-    at a known cost} (the shared replay's end positions; positive only)."""
+    at a known cost} (the shared replay's end positions; positive only).
+
+    `history` lets a request that reads the account's history anyway replay
+    the rows and prices it already has; the result is the same."""
     # The key is taken before the rows are read (see `trade_key_template`).
-    key = named_key(trade_key_template(user_id, None), _COSTED_QUANTITIES)
-    cached = cache_get(key)
-    if isinstance(cached, list):
-        try:
-            return {str(symbol): Decimal(quantity) for symbol, quantity in cached}
-        except (TypeError, ValueError, ArithmeticError) as e:
-            logger.warning("ignoring malformed cached costed quantities: %s", e)
+    template = history.full_template if history is not None else trade_key_template(user_id, None)
+    key = named_key(template, _COSTED_QUANTITIES)
+    costed = _restore_costed_quantities(cache_get(key))
+    if costed is not None:
+        return costed
     # Imported here: api.trade_import and services.ledger import this module.
     from api.trade_import import POSITION_QTY
     from services.ledger.holdings import replay_positions
 
-    costed = {
-        symbol: position[POSITION_QTY]
-        for symbol, position in replay_positions(db, user_id).items()
-        if symbol and position[POSITION_QTY] > 0
-    }
-    cache_set(key, [[symbol, str(quantity)] for symbol, quantity in costed.items()], COSTED_QUANTITIES_TTL_SECONDS)
-    return costed
+    with single_flight(key):
+        costed = _restore_costed_quantities(cache_get(key))
+        if costed is not None:
+            return costed
+        positions = history.replay() if history is not None else replay_positions(db, user_id)
+        costed = {
+            symbol: position[POSITION_QTY]
+            for symbol, position in positions.items()
+            if symbol and position[POSITION_QTY] > 0
+        }
+        cache_set(
+            key, [[symbol, str(quantity)] for symbol, quantity in costed.items()], COSTED_QUANTITIES_TTL_SECONDS
+        )
+        return costed
 
 
-def estimated_basis_symbols(db: Session, user_id: int, held: Dict[str, Decimal]) -> set:
+def estimated_basis_symbols(
+    db: Session, user_id: int, held: Dict[str, Decimal], history: Optional["AccountHistory"] = None
+) -> set:
     """Symbols among `held` ({symbol: quantity}) whose cost basis is partly or
     wholly an estimate: the history does not explain the held quantity at a
     known cost (`services/ledger/holdings.history_covers`). USD stablecoins
@@ -298,7 +348,7 @@ def estimated_basis_symbols(db: Session, user_id: int, held: Dict[str, Decimal])
         return set()
     from services.ledger.holdings import history_covers
 
-    costed = replayed_costed_quantities(db, user_id)
+    costed = replayed_costed_quantities(db, user_id, history)
     return {
         symbol for symbol, quantity in open_symbols.items()
         if not history_covers(quantity, costed.get(symbol, ZERO))
@@ -553,20 +603,12 @@ class TradeHistory(Sequence):
         self,
         loader: Callable[[], List[Trade]],
         cache_scope: Optional[Tuple[int, Optional[int]]] = None,
-        on_load: Optional[Callable[[List[Trade]], Any]] = None,
         key_template: Optional[str] = None,
     ):
         self._loader = loader
-        self._on_load = on_load
         self._rows: Optional[List[Trade]] = None
         self.cache_scope = cache_scope
         self._key_template = key_template if cache_scope is not None else None
-
-    @classmethod
-    def of(cls, rows: List[Trade], cache_scope=None, key_template: Optional[str] = None) -> "TradeHistory":
-        history = cls(lambda: rows, cache_scope, key_template=key_template)
-        history._rows = rows
-        return history
 
     def cache_key(self, name: str) -> Optional[str]:
         """Cache key for `name`, something derived from exactly these rows, at
@@ -579,10 +621,7 @@ class TradeHistory(Sequence):
 
     def rows(self) -> List[Trade]:
         if self._rows is None:
-            rows = self._loader()
-            if self._on_load is not None:
-                self._on_load(rows)
-            self._rows = rows
+            self._rows = self._loader()
         return self._rows
 
     def __len__(self) -> int:
@@ -609,6 +648,9 @@ class TransferHistory(TradeHistory):
     """`load_transfer_events` rows, read on first use (`AccountPnL.transfers`)."""
 
 
+_ONE = Decimal("1")
+
+
 class QuoteConverter:
     """USD value of amounts denominated in a trade's quote asset.
 
@@ -621,18 +663,32 @@ class QuoteConverter:
 
     `preload` / `preload_prices` resolve everything a batch of trades needs in a
     fixed number of statements; anything not preloaded is looked up on demand.
+    Every answer is remembered for the converter's lifetime (one request), so a
+    trade valued by several sections of one response is resolved once.
     """
 
     def __init__(self, db: Session):
         self.db = db
         self._symbols: Dict[int, str] = {}
         self._ids: Dict[str, Optional[int]] = {}
+        self._usd_ids: set = set()  # the ids among `_symbols` that are USD stablecoins
         self._current: Dict[int, Optional[Decimal]] = {}
         self._prices = HistoricPrices(db)
+        # (asset id, moment) -> (price, from the current price?, unsettled?)
+        self._answers: Dict[Tuple[int, datetime], Tuple[Optional[Decimal], bool, bool]] = {}
         # Times `asset_usd_price` had no stored price for a recent moment and
         # answered with the current one: a result that used it is not purely
         # historical (it moves with the market) and must not be cached.
         self.current_price_fallbacks = 0
+        # Times it answered with a price that may still change, or with none:
+        # a result that used it is cached briefly (`UNSETTLED_TTL_SECONDS`).
+        self.unsettled_prices = 0
+
+    def _register(self, asset_id: int, symbol: str) -> None:
+        self._symbols[asset_id] = symbol
+        self._ids[symbol] = asset_id
+        if symbol in USD_QUOTE_ASSETS:
+            self._usd_ids.add(asset_id)
 
     def seed(
         self,
@@ -642,8 +698,7 @@ class QuoteConverter:
         """Register already-known asset symbols / current prices (no query)."""
         for asset_id, symbol in (symbols or {}).items():
             if asset_id not in self._symbols:
-                self._symbols[asset_id] = symbol
-                self._ids[symbol] = asset_id
+                self._register(asset_id, symbol)
         for asset_id, price in (current or {}).items():
             self._current.setdefault(asset_id, price)
         return self
@@ -657,7 +712,7 @@ class QuoteConverter:
             ids.add(t.base_asset_id)
             ids.add(t.quote_asset_id)
         self._load_assets(ids)
-        usd_ids = {i for i in ids if self._symbols.get(i) in USD_QUOTE_ASSETS}
+        usd_ids = self._usd_ids
         self.preload_prices(
             (t.quote_asset_id, t.executed_at)
             for t in trades
@@ -682,8 +737,7 @@ class QuoteConverter:
         )
         for asset_id, symbol, price in rows:
             if asset_id not in self._symbols:
-                self._symbols[asset_id] = symbol
-                self._ids[symbol] = asset_id
+                self._register(asset_id, symbol)
             self._current.setdefault(asset_id, price if price is not None and price > 0 else None)
 
     def preload_transfers(self, transfers: Iterable[Any]) -> "QuoteConverter":
@@ -721,20 +775,38 @@ class QuoteConverter:
         )
         return self
 
+    def known_symbols(self) -> Dict[int, str]:
+        """{asset id: symbol} of every asset looked up so far."""
+        return self._symbols
+
+    def history_rate(self, symbol: str, at: datetime) -> Optional[Decimal]:
+        """`trade_import.history_usd_rate`'s answer from the prices already
+        loaded here, for a replay of the same rows. Not counted in
+        `current_price_fallbacks` / `unsettled_prices`: what the replay looks
+        up says nothing about the totals computed next to it."""
+        if symbol in USD_QUOTE_ASSETS:
+            return _ONE
+        if symbol is None or at is None:
+            return None
+        asset_id = self.asset_id(symbol)
+        return self._prices.price_at(asset_id, at, self.current_price)[0] if asset_id is not None else None
+
     def symbol(self, asset_id: int) -> str:
         if asset_id not in self._symbols:
             row = self.db.query(Asset.symbol).filter(Asset.id == asset_id).first()
-            self._symbols[asset_id] = row[0] if row else ""
             if row:
-                self._ids[row[0]] = asset_id
+                self._register(asset_id, row[0])
+            else:
+                self._symbols[asset_id] = ""
         return self._symbols[asset_id]
 
     def asset_id(self, symbol: str) -> Optional[int]:
         if symbol not in self._ids:
             row = self.db.query(Asset.id).filter(Asset.symbol == symbol).first()
-            self._ids[symbol] = row[0] if row else None
             if row:
-                self._symbols[row[0]] = symbol
+                self._register(row[0], symbol)
+            else:
+                self._ids[symbol] = None
         return self._ids[symbol]
 
     def current_price(self, asset_id: int) -> Optional[Decimal]:
@@ -746,11 +818,20 @@ class QuoteConverter:
 
     def asset_usd_price(self, asset_id: int, at: datetime) -> Optional[Decimal]:
         """USD price of an asset at `at` (see class docstring), None when unknown."""
-        if self.symbol(asset_id) in USD_QUOTE_ASSETS:
-            return Decimal("1")
-        price, from_current = self._prices.price_at(asset_id, at, self.current_price)
+        answer = self._answers.get((asset_id, at))
+        if answer is None:
+            if self.symbol(asset_id) in USD_QUOTE_ASSETS:
+                return _ONE
+            price, from_current = self._prices.price_at(asset_id, at, self.current_price)
+            answer = price, from_current, price is None or self._prices.is_recent(at)
+            self._answers[(asset_id, at)] = answer
+        # Counted on every use, remembered or not: a caller compares the
+        # counters before and after its own work.
+        price, from_current, unsettled = answer
         if from_current:
             self.current_price_fallbacks += 1
+        if unsettled:
+            self.unsettled_prices += 1
         return price
 
     def is_usd_quoted(self, trade: Trade) -> bool:
@@ -758,8 +839,10 @@ class QuoteConverter:
 
     def rate(self, trade: Trade) -> Optional[Decimal]:
         """USD per unit of this trade's quote asset, or None when unknown."""
+        if trade.quote_asset_id in self._usd_ids:
+            return _ONE  # callers still multiply by it, so exponents do not change
         if trade.executed_at is None:
-            return Decimal("1") if self.is_usd_quoted(trade) else None
+            return _ONE if self.is_usd_quoted(trade) else None
         return self.asset_usd_price(trade.quote_asset_id, trade.executed_at)
 
     def quote_usd(self, trade: Trade) -> Optional[Decimal]:
@@ -775,6 +858,70 @@ class QuoteConverter:
             return None
         rate = self.rate(trade)
         return trade.price * rate if rate is not None else None
+
+
+class AccountHistory:
+    """One request's read of an account's trades and completed transfers, with
+    the one `QuoteConverter` (and so the one `HistoricPrices`) that values them.
+
+    The estimated-basis replay, the trade totals, the growth rate and the
+    trade-based P&L section all need the same rows and the same rates. They
+    take them from here, so a request that finds nothing cached reads the
+    trades once and resolves each rate once. Everything is read on first use.
+
+    `asset_id` narrows `trades()` and `transfers()` to one asset; the replay
+    always covers the whole account. Both cache key templates are taken in the
+    constructor, before any row is read (see `trade_key_template`).
+    """
+
+    def __init__(self, db: Session, user_id: int, asset_id: Optional[int] = None):
+        self.db = db
+        self.user_id = user_id
+        self.asset_id = asset_id
+        self.template = trade_key_template(user_id, asset_id)
+        self.full_template = self.template if asset_id is None else trade_key_template(user_id, None)
+        self.converter = QuoteConverter(db)
+        self._full: Optional[Tuple[List[Trade], list]] = None
+        self._trades: Optional[List[Trade]] = None
+        self._transfers: Optional[list] = None
+
+    def trades(self) -> List[Trade]:
+        """`load_trades(db, user_id, asset_id)`, with its rates preloaded."""
+        if self._trades is None:
+            if self._full is not None:
+                self._trades = [t for t in self._full[0] if t.base_asset_id == self.asset_id]
+            else:
+                self._trades = load_trades(self.db, self.user_id, asset_id=self.asset_id)
+                self.converter.preload(self._trades)
+        return self._trades
+
+    def transfers(self) -> list:
+        """`load_transfer_events(db, user_id, asset_id)`, with its prices preloaded."""
+        if self._transfers is None:
+            if self._full is not None:
+                self._transfers = [x for x in self._full[1] if x.asset_id == self.asset_id]
+            else:
+                self._transfers = load_transfer_events(self.db, self.user_id, asset_id=self.asset_id)
+                self.converter.preload_transfers(self._transfers)
+        return self._transfers
+
+    def replay(self) -> Dict[str, List[Any]]:
+        """What `services.ledger.holdings.replay_positions` returns, from the
+        rows and prices held here: the same replay over the same input."""
+        from api.trade_import import load_replay_rows, replay_realized_pnl
+
+        if self.asset_id is None:
+            trades, transfers = self.trades(), self.transfers()
+        else:
+            trades, transfers = load_trades(self.db, self.user_id), load_transfer_events(self.db, self.user_id)
+            self.converter.preload(trades).preload_transfers(transfers)
+            self._full = trades, transfers
+        _trades, rows = load_replay_rows(
+            self.db, self.user_id, loaded=(trades, transfers, self.converter.known_symbols())
+        )
+        positions: Dict[str, List[Any]] = {}
+        replay_realized_pnl(rows, self.converter.history_rate, positions)
+        return positions
 
 
 @dataclass
@@ -1011,60 +1158,61 @@ def load_account_pnl(
     """Positions are always read fresh (they carry current prices). Realized
     totals and invested capital come from the per-user cache when it holds
     them, in which case `trades` and `transfers` are only read if the caller
-    uses them."""
-    positions, live = _load_positions(db, user_id, include_zero, asset_id)
-    converter = QuoteConverter(db).seed({p.asset_id: p.symbol for p in positions}, live)
-    scope = (user_id, asset_id)
-    totals = summarize_positions(positions)
-
-    # Taken once, before any trade row is read: everything derived from the
-    # rows below (these totals, and the cash flows `irr.py` caches) is keyed
-    # by it.
-    template = trade_key_template(user_id, asset_id)
-    key = named_key(template, _TRADE_TOTALS)
+    uses them. Concurrent requests that find nothing cached compute the totals
+    once (`core.cache.single_flight`)."""
+    # Takes the cache keys, before any trade row is read: everything derived
+    # from the rows below (these totals, the costed quantities, and the cash
+    # flows `irr.py` caches) is keyed by them.
+    history = AccountHistory(db, user_id, asset_id)
+    key = named_key(history.template, _TRADE_TOTALS)
     cached = _restore_trade_totals(cache_get(key))
-    if cached is not None:
-        realized, capital, symbols = cached
-        converter.seed(symbols)
-        trades = TradeHistory(
-            lambda: load_trades(db, user_id, asset_id=asset_id),
-            cache_scope=scope,
-            on_load=converter.preload,
-            key_template=template,
-        )
-        transfers = TransferHistory(
-            lambda: load_transfer_events(db, user_id, asset_id=asset_id),
-            on_load=converter.preload_transfers,
-        )
-        return AccountPnL(
-            positions=positions, totals=totals, trades=trades,
-            realized=realized, capital=capital, converter=converter, transfers=transfers,
-        )
-
-    rows = load_trades(db, user_id, asset_id=asset_id)
-    converter.preload(rows)
-    transfer_rows = load_transfer_events(db, user_id, asset_id=asset_id)
-    converter.preload_transfers(transfer_rows)
-    realized = realized_totals(rows)
-    capital = invested_capital(rows, converter, transfer_rows)
-    if converter.current_price_fallbacks == 0:
-        # A BUY or deposit valued at an asset's *current* price moves with the
-        # market, so such totals are recomputed on every request instead.
-        trade_assets = (
-            {t.base_asset_id for t in rows} | {t.quote_asset_id for t in rows}
-            | {x.asset_id for x in transfer_rows}
-        )
-        symbols = {a: converter.symbol(a) for a in sorted(a for a in trade_assets if a is not None)}
-        cache_set(key, _dump_trade_totals(realized, capital, symbols), TRADE_TOTALS_TTL_SECONDS)
+    positions = None
+    if cached is None:
+        with single_flight(key):
+            cached = _restore_trade_totals(cache_get(key))
+            if cached is None:
+                # The positions are read in here too: the replay behind them
+                # and these totals then share one read of the history.
+                positions, _live = _load_positions(db, user_id, include_zero, asset_id, history)
+                cached = _compute_trade_totals(history, key)
+    if positions is None:
+        positions, _live = _load_positions(db, user_id, include_zero, asset_id, history)
+    realized, capital, symbols = cached
+    history.converter.seed(symbols)
     return AccountPnL(
         positions=positions,
-        totals=totals,
-        trades=TradeHistory.of(rows, cache_scope=scope, key_template=template),
+        totals=summarize_positions(positions),
+        trades=TradeHistory(history.trades, cache_scope=(user_id, asset_id), key_template=history.template),
         realized=realized,
         capital=capital,
-        converter=converter,
-        transfers=TransferHistory.of(transfer_rows),
+        converter=history.converter,
+        transfers=TransferHistory(history.transfers),
     )
+
+
+def _compute_trade_totals(
+    history: AccountHistory, key: str
+) -> Tuple[RealizedTotals, InvestedCapital, Dict[int, str]]:
+    """The totals from the rows, stored under `key` for as long as they are good for."""
+    converter = history.converter
+    rows, transfer_rows = history.trades(), history.transfers()
+    realized = realized_totals(rows)
+    fallbacks, unsettled = converter.current_price_fallbacks, converter.unsettled_prices
+    capital = invested_capital(rows, converter, transfer_rows)
+    trade_assets = (
+        {t.base_asset_id for t in rows} | {t.quote_asset_id for t in rows}
+        | {x.asset_id for x in transfer_rows}
+    )
+    symbols = {a: converter.symbol(a) for a in sorted(a for a in trade_assets if a is not None)}
+    if converter.current_price_fallbacks == fallbacks:
+        # A BUY or deposit valued at an asset's *current* price moves with the
+        # market, so such totals are recomputed on every request instead.
+        settled = converter.unsettled_prices == unsettled
+        cache_set(
+            key, _dump_trade_totals(realized, capital, symbols),
+            TRADE_TOTALS_TTL_SECONDS if settled else UNSETTLED_TTL_SECONDS,
+        )
+    return realized, capital, symbols
 
 
 def load_realized_totals(db: Session, user_id: int) -> RealizedTotals:

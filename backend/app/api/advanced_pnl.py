@@ -31,7 +31,7 @@ from services.analytics.valuation import (
     unpriced_fields,
     usd_volume,
 )
-from api.portfolio import CACHED_DAY_WINDOWS, json_response, user_payload
+from api.portfolio import CACHED_DAY_WINDOWS, JsonPayload, json_response, user_payload
 
 router = APIRouter()
 logger = logging.getLogger(__name__)
@@ -514,7 +514,7 @@ class AdvancedPnLCalculator:
 pnl_calculator = AdvancedPnLCalculator()
 
 
-def _comprehensive_payload(db: Session, user_id: int, symbol: Optional[str], days: int) -> Dict[str, Any]:
+def _comprehensive_payload(db: Session, user_id: int, symbol: Optional[str], days: int) -> JsonPayload:
     """The serialized /pnl/comprehensive body, cached briefly per user.
 
     /pnl/advanced-summary and /pnl/performance are subsets of it, so a
@@ -553,7 +553,7 @@ def get_advanced_pnl_summary(
     """
     Get quick advanced P&L summary for dashboard
     """
-    result = _comprehensive_payload(db, current_user.id, None, 30)
+    result = _comprehensive_payload(db, current_user.id, None, 30).data
 
     return json_response({
         "success": True,
@@ -571,7 +571,7 @@ def get_performance_analytics(
     """
     Get detailed performance analytics and metrics
     """
-    result = _comprehensive_payload(db, current_user.id, None, days)
+    result = _comprehensive_payload(db, current_user.id, None, days).data
 
     return json_response({
         "success": True,

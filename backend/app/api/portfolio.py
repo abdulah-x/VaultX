@@ -9,13 +9,13 @@ out of every total (the totals list it under `unpriced_assets`).
 """
 
 from fastapi import APIRouter, Depends, Request
-from fastapi.encoders import jsonable_encoder
-from fastapi.responses import JSONResponse
+from fastapi.responses import JSONResponse, Response
 from typing import List, Dict, Any, Callable, Optional
 from contextlib import contextmanager
 from decimal import Decimal
 from datetime import datetime, timedelta, timezone
 import hashlib
+import json
 import re
 import sys
 import threading
@@ -26,7 +26,7 @@ from pathlib import Path
 sys.path.append(str(Path(__file__).parent.parent))
 
 from database import User
-from core.cache import cache_get, cache_set, user_key
+from core.cache import cache_get_text, cache_set_text, user_key
 from core.dependencies import get_db, get_current_active_user
 from core.decimal_utils import ZERO, percent, stringify_decimals
 from core.errors import APIError, RateLimitError
@@ -237,10 +237,51 @@ def key_part(value: Any) -> str:
     return "h" + hashlib.sha256(text.encode("utf-8", "replace")).hexdigest()[:24]
 
 
-def _compute(db, owner: Any, deadline: float, compute: Callable[[], Any]) -> Any:
+class JsonPayload:
+    """A response body that is encoded to JSON once: the same bytes are cached
+    and sent.
+
+    `json_response` sends `body` as it is, so a cache hit that is answered
+    whole is neither decoded nor encoded again. A handler that needs only part
+    of the payload reads `data`, which decodes a cached body on first use.
+    """
+
+    __slots__ = ("body", "_data")
+    _NOT_DECODED = object()
+
+    def __init__(self, body: bytes, data: Any = _NOT_DECODED):
+        self.body = body
+        self._data = data
+
+    @classmethod
+    def encode(cls, data: Any) -> "JsonPayload":
+        """Encode a finished payload, exactly as `JSONResponse` would.
+
+        Strict: `data` must already be JSON (what `stringify_decimals` returns
+        for dicts, lists, strings and numbers). A Decimal, datetime or any
+        other object left in it raises TypeError, and NaN or infinity
+        ValueError, instead of being converted on a guess: a Decimal that
+        reached the response as a float would have lost digits silently.
+        """
+        body = json.dumps(data, ensure_ascii=False, allow_nan=False, separators=(",", ":")).encode("utf-8")
+        return cls(body, data)
+
+    @property
+    def data(self) -> Any:
+        if self._data is self._NOT_DECODED:
+            self._data = json.loads(self.body)
+        return self._data
+
+
+def _cached_body(key: str) -> Optional[JsonPayload]:
+    text = cache_get_text(key)
+    return JsonPayload(text.encode("utf-8")) if text is not None else None
+
+
+def _compute(db, owner: Any, deadline: float, compute: Callable[[], Any]) -> JsonPayload:
     with _COMPUTE_GATE.slot(owner, deadline):
         try:
-            return jsonable_encoder(compute())
+            return JsonPayload.encode(compute())
         finally:
             db.close()
 
@@ -248,12 +289,13 @@ def _compute(db, owner: Any, deadline: float, compute: Callable[[], Any]) -> Any
 def cached_payload(
     db, key: str, ttl_seconds: int, compute: Callable[[], Any],
     owner: Any = None, cacheable: bool = True,
-) -> Any:
+) -> JsonPayload:
     """The JSON payload cached under `key`, computed (and stored) on a miss.
 
-    `compute` returns the response body; it is passed through
-    `jsonable_encoder`, so what is cached and returned is exactly what FastAPI
-    would have serialized. Blocking: call from a threadpool handler only.
+    `compute` returns the response body, already in its JSON shape: see
+    `JsonPayload.encode`, which refuses anything else. Pass the result to
+    `json_response`, or read its `data`. Blocking: call from a threadpool
+    handler only.
 
     `owner` is the user the work is done for (see `ConcurrencyGate`): each
     computation counts against that user's limits, a request that only waits
@@ -267,7 +309,7 @@ def cached_payload(
     request that is computing) exceeds COMPUTE_WAIT_SECONDS.
     """
     if cacheable:
-        hit = cache_get(key)
+        hit = _cached_body(key)
         if hit is not None:
             return hit
 
@@ -297,12 +339,12 @@ def cached_payload(
                     raise _COMPUTE_GATE.busy()
         try:
             if waited:
-                hit = cache_get(key)
+                hit = _cached_body(key)
                 if hit is not None:
                     return hit
             with _COMPUTE_GATE.admitted(owner):
                 payload = _compute(db, owner, deadline, compute)
-            cache_set(key, payload, ttl_seconds)
+            cache_set_text(key, payload.body, ttl_seconds)
             return payload
         finally:
             flight[0].release()
@@ -316,14 +358,17 @@ def cached_payload(
 def user_payload(
     db, user_id: int, name: str, parts: tuple, compute: Callable[[], Any],
     ttl_seconds: int = RESPONSE_TTL_SECONDS, cacheable: bool = True,
-) -> Any:
+) -> JsonPayload:
     """`cached_payload` under a per-user, per-data-version key."""
     key = user_key(user_id, name, *[key_part(p) for p in parts]) if cacheable else ""
     return cached_payload(db, key, ttl_seconds, compute, owner=user_id, cacheable=cacheable)
 
 
-def json_response(payload: Any) -> JSONResponse:
-    """Send an already-JSON payload as is, skipping a second encoding pass."""
+def json_response(payload: Any) -> Response:
+    """Send a payload without FastAPI's own encoding pass: a `JsonPayload` as
+    the bytes it already is, anything else (already JSON) encoded here."""
+    if isinstance(payload, JsonPayload):
+        return Response(content=payload.body, media_type="application/json")
     return JSONResponse(content=payload)
 
 
@@ -420,7 +465,7 @@ def _build_portfolio(db, user_id: int) -> Dict[str, Any]:
     }
 
 
-def _portfolio_payload(db, user_id: int) -> Dict[str, Any]:
+def _portfolio_payload(db, user_id: int) -> JsonPayload:
     """The cached /portfolio/summary body (shared with /portfolio and /portfolio/holdings)."""
     return user_payload(
         db, user_id, "portfolio", (), lambda: stringify_decimals(_build_portfolio(db, user_id))
@@ -497,7 +542,7 @@ def get_portfolio_holdings(
     Get just the holdings data from portfolio
     """
     # Derived from the cached /portfolio body, whose values are already serialized.
-    portfolio = _portfolio_payload(db, current_user.id)
+    portfolio = _portfolio_payload(db, current_user.id).data
     holdings = portfolio["portfolio_summary"]["holdings"]
 
     return json_response({
