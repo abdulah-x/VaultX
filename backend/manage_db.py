@@ -128,6 +128,8 @@ def optimize_database(args):
     print("⚡ Optimizing database...")
     # VACUUM cannot run inside a transaction block.
     with engine.connect().execution_options(isolation_level="AUTOCOMMIT") as connection:
+        # Not bound by the app's limit on a statement (database/connection.py).
+        connection.execute(text("SET statement_timeout = 0"))
         connection.execute(text("VACUUM (ANALYZE)"))
     print("✅ Database optimized successfully!")
     return 0

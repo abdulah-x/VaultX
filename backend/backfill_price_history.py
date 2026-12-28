@@ -171,6 +171,8 @@ def _refresh_daily_closes(first: datetime) -> None:
         return
     try:
         with engine.connect().execution_options(isolation_level="AUTOCOMMIT") as connection:
+            # A long history can take longer than the app's limit on a statement.
+            connection.execute(text("SET statement_timeout = 0"))
             connection.execute(
                 text("CALL refresh_continuous_aggregate('price_history_daily_close', :start, :end)"),
                 {"start": start, "end": end},

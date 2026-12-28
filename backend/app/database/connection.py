@@ -69,7 +69,7 @@ POOL_RECYCLE = _env_number("DB_POOL_RECYCLE", 1800)
 #      4         10 +  9            80
 #      6         10 +  2            78
 #
-# The remaining ~20 of 100 cover the two pipeline services (2 + 2 each, set in
+# The remaining ~20 of 100 cover the worker service (4 + 4, set in
 # docker-compose.yml), migrations, pg_dump and a psql session. Explicit values
 # are taken as given: check the sum yourself.
 #
@@ -82,8 +82,61 @@ POOL_RECYCLE = _env_number("DB_POOL_RECYCLE", 1800)
 # any idle timeout on a proxy or firewall between the API and Postgres.
 # pool_pre_ping still covers a database restart; LIFO reuse keeps the busiest
 # connections warm and lets the rest age out.
+
+# Server-side limits on every connection of the two engines below, so that a
+# process that hangs cannot hold locks for good. A transaction that is left
+# open keeps the user's ledger lock (services/ledger/holdings.py) and its row
+# locks, and everybody else who writes to that account waits behind it.
+#
+# DB_IDLE_IN_TRANSACTION_TIMEOUT_SECONDS  PostgreSQL ends a session that has
+#     had a transaction open for this long WITHOUT running a statement. Time
+#     spent computing between two statements counts: the longest known is a
+#     replay of 20,000 trades, about 1.5 s. Nothing here holds a transaction
+#     over a call to Binance, and an account export (one open cursor, read as
+#     fast as the client downloads) sends 1,000 rows between two reads.
+# DB_STATEMENT_TIMEOUT_SECONDS  a single statement is cancelled after this
+#     long, waiting for a lock included. Longer than the limit above on
+#     purpose: whoever waits for a lock gets it when the idle holder is ended.
+#
+# 0 switches a limit off. The next user of a connection that was ended this
+# way never sees it: pool_pre_ping replaces it at checkout.
+#
+# Not covered, on purpose: Alembic (alembic/env.py) and the backup service
+# (services/backup_service.py, pg_dump and pg_restore) open connections of
+# their own, and TimescaleDB's background jobs are not sessions of ours. The
+# maintenance commands that may legitimately run longer (the backfill's
+# refresh, `manage_db.py optimize`) lift the statement limit themselves.
+IDLE_IN_TRANSACTION_TIMEOUT = max(0.0, _env_number("DB_IDLE_IN_TRANSACTION_TIMEOUT_SECONDS", 300.0, float))
+STATEMENT_TIMEOUT = max(0.0, _env_number("DB_STATEMENT_TIMEOUT_SECONDS", 900.0, float))
+
+
+def session_options(idle_in_transaction: float, statement: float) -> dict:
+    """connect_args that make PostgreSQL apply the two limits (in seconds).
+
+    Sent with the connection's start-up packet, so they cost no round trip and
+    a ROLLBACK or the pool's reset does not undo them. Added to whatever
+    `options` DATABASE_URL carries, which connect_args would otherwise replace.
+    """
+    limits = [
+        f"-c {name}={int(seconds * 1000)}"
+        for name, seconds in (
+            ("idle_in_transaction_session_timeout", idle_in_transaction), ("statement_timeout", statement),
+        )
+        if seconds > 0
+    ]
+    if not limits:
+        return {}
+    from_url = make_url(DATABASE_URL).query.get("options") or ()
+    if isinstance(from_url, str):
+        from_url = (from_url,)
+    return {"options": " ".join([*limits, *from_url])}
+
+
+_session_options = session_options(IDLE_IN_TRANSACTION_TIMEOUT, STATEMENT_TIMEOUT)
+
 engine = create_engine(
     DATABASE_URL,
+    connect_args=_session_options,
     echo=False,
     pool_size=POOL_SIZE,
     max_overflow=MAX_OVERFLOW,
@@ -126,7 +179,7 @@ health_engine = create_engine(
     pool_timeout=2,
     pool_recycle=POOL_RECYCLE,
     pool_pre_ping=True,
-    connect_args={"connect_timeout": 3},
+    connect_args={"connect_timeout": 3, **_session_options},
 )
 
 # Create session factory.
