@@ -11,7 +11,10 @@ it, for exactly the assets and days one user's history needs:
 * the asset of every completed transfer stored without a USD value;
 
 each from the day before the user's earliest such need up to yesterday (UTC),
-and only the days that are not stored yet.
+and only the days that are not stored yet;
+
+* and yesterday's close of every fiat currency the user holds, because the
+  newest close is that holding's CURRENT price (see "Held fiat" below).
 
 Best effort, always. Candles are public market data: no API key is sent and no
 account can be reached. Binance being unreachable, a coin Binance never
@@ -32,6 +35,13 @@ NUMERIC(38, 18) and the inverse is rounded to 18 places, so a currency worth
 before that (revision d7e8f9a0b1c2) were rounded to 8 places; the migration
 marked their `source` with "@8dp", they go on pricing as before, and a forced
 refresh (the refresh route) fetches them again and replaces them.
+
+Held fiat. A fiat balance has no market the price stream could subscribe to,
+so its current price is the newest stored close, if that is at most 48 hours
+old (`services/analytics/fiat_prices.py`). Keeping yesterday's close stored is
+therefore a standing need of every account that holds such a currency: it is
+part of `user_needs`, and `refresh_held_fiat_closes` covers every holder from
+the worker, outside any request, at one candle request per currency per day.
 
 Closes are stored per asset, so a fetch made for one user also prices other
 users' history. Analytics read them at once; what is RECORDED per user
@@ -54,7 +64,7 @@ from sqlalchemy.orm import Session
 
 from core.redis_client import redis_client
 from database.connection import SessionLocal
-from database.models import Asset, HistoricDailyClose, Trade, Transfer
+from database.models import Asset, HistoricDailyClose, Holding, Trade, Transfer
 from services.analytics.historic_prices import PRICE_MAX_GAP
 from services.analytics.symbols import USD_QUOTE_ASSETS
 
@@ -111,6 +121,13 @@ _CLOSE_QUANTUM = Decimal("0.000000000000000001")
 # still had 8 places (set by revision d7e8f9a0b1c2, nowhere else). Such a row
 # is used as it is and replaced by a forced refresh (`low_precision_runs`).
 LOW_PRECISION_MARK = "@8dp"
+
+# The worker looks for held fiat currencies whose newest close is missing at
+# most this often (`refresh_held_fiat_closes`); a look is two short reads.
+HELD_FIAT_REFRESH_SECONDS = _env_int("HISTORIC_PRICE_HELD_FIAT_REFRESH_SECONDS", 300, 30)
+_HELD_FIAT_KEY = "histclose:heldfiat"
+# "Asked by" of closes the worker fetched for no account in particular.
+_NO_USER = 0
 
 # Other accounts repriced by one `reprice_pending` run; the rest stay queued.
 REPRICE_USERS_PER_RUN = _env_int("HISTORIC_PRICE_REPRICE_USERS_PER_RUN", 20, 1)
@@ -178,7 +195,27 @@ def trade_row_needs(rows: Iterable[Dict[str, Any]]) -> List[Need]:
     return needs
 
 
-def user_needs(db: Session, user_id: int, extra: Iterable[Need] = ()) -> Dict[str, date]:
+def held_fiat_needs(db: Session, user_id: Optional[int] = None, now: Optional[datetime] = None) -> Dict[str, date]:
+    """{fiat symbol: yesterday} for every fiat currency (`INVERSE_ASSETS`) that
+    this user, or with no user anybody, holds. Blocking.
+
+    Yesterday's close is the newest one there is, and it is the current price
+    of the holding for the next 48 hours; older days are not needed for that."""
+    if not INVERSE_ASSETS:
+        return {}
+    query = (
+        db.query(Asset.symbol)
+        .join(Holding, Holding.asset_id == Asset.id)
+        .filter(Holding.total_quantity > 0, Asset.symbol.in_(sorted(INVERSE_ASSETS)))
+    )
+    if user_id is not None:
+        query = query.filter(Holding.user_id == user_id)
+    day = yesterday(now)
+    return {symbol: day for (symbol,) in query.distinct().all() if symbol not in USD_QUOTE_ASSETS}
+
+
+def user_needs(db: Session, user_id: int, extra: Iterable[Need] = (),
+               now: Optional[datetime] = None) -> Dict[str, date]:
     """{asset symbol: first day a close is needed from} for one user. Blocking."""
     first: Dict[str, date] = {}
 
@@ -212,6 +249,10 @@ def user_needs(db: Session, user_id: int, extra: Iterable[Need] = ()) -> Dict[st
     )
     for symbol, moment in list(quotes) + list(fees) + list(transfers) + list(extra):
         want(symbol, moment)
+    # A fiat balance is priced NOW from the newest close.
+    for symbol, day in held_fiat_needs(db, user_id, now).items():
+        if symbol not in first or day < first[symbol]:
+            first[symbol] = day
     return first
 
 
@@ -522,8 +563,53 @@ def ensure_user_closes(
     and why.
     """
     return _ensure_closes(
-        lambda db: user_needs(db, user_id, extra), user_id, f"user {user_id}", charge, force, now
+        lambda db: user_needs(db, user_id, extra, now), user_id, f"user {user_id}", charge, force, now
     )
+
+
+def ensure_held_fiat_closes(
+    charge: Optional[Callable[[int], None]] = None, now: Optional[datetime] = None
+) -> Dict[str, Any]:
+    """Fetch and store yesterday's close of every fiat currency somebody
+    holds and that is not stored yet: the newest close is what prices such a
+    holding now (`services/analytics/fiat_prices.py`). Blocking (database and
+    network); for the worker, never for a request. Same report, same
+    cooldowns and the same request cap as `ensure_user_closes`; never raises.
+
+    When something was stored, the cached results of the accounts holding
+    those currencies are dropped, and the accounts whose history the new days
+    price are queued for `reprice_pending`."""
+    report = _ensure_closes(lambda db: held_fiat_needs(db, None, now), _NO_USER, "held fiat", charge, False, now)
+    if report.get("stored_days") and report.get("assets"):
+        try:
+            from core.cache import bump_user_version
+
+            db = SessionLocal()
+            try:
+                holders = (
+                    db.query(Holding.user_id)
+                    .join(Asset, Asset.id == Holding.asset_id)
+                    .filter(Holding.total_quantity > 0, Asset.symbol.in_(report["assets"]))
+                    .distinct()
+                    .all()
+                )
+            finally:
+                db.close()
+            for (holder_id,) in holders:
+                bump_user_version(holder_id)
+        except Exception as e:
+            logger.warning("Historic prices: could not drop cached results of fiat holders (%s)", type(e).__name__)
+    return report
+
+
+def refresh_held_fiat_closes(charge: Optional[Callable[[int], None]] = None) -> Optional[Dict[str, Any]]:
+    """`ensure_held_fiat_closes`, at most once per `HELD_FIAT_REFRESH_SECONDS`
+    across every process: what the worker calls on each pass of its loop.
+    Returns None when it was not due (or the fetch is switched off, or Redis
+    is down). Blocking; never raises."""
+    if not FETCH_ENABLED or not redis_client.acquire_cooldown(_HELD_FIAT_KEY, HELD_FIAT_REFRESH_SECONDS):
+        return None
+    return ensure_held_fiat_closes(charge)
 
 
 def _ensure_closes(
@@ -535,7 +621,7 @@ def _ensure_closes(
     now: Optional[datetime] = None,
 ) -> Dict[str, Any]:
     """Fetch and store the closes `needs_of(db)` asks for and that are not
-    stored. The body of `ensure_user_closes`."""
+    stored. The body of `ensure_user_closes` and `ensure_held_fiat_closes`."""
     report: Dict[str, Any] = {
         "status": "complete", "stored_days": 0, "requests": 0, "assets": [],
         "unavailable": [], "unavailable_truncated": False,

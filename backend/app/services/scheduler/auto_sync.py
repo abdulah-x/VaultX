@@ -621,6 +621,29 @@ class AutoSyncScheduler:
         except Exception as e:
             logger.warning("Historic prices: repricing pass failed (%s)", type(e).__name__)
 
+    async def _refresh_fiat_closes(self) -> None:
+        """Keep yesterday's close of every held fiat currency stored: it is
+        that holding's current price (services/analytics/fiat_prices.py).
+        Public candles, at most a request or two per currency per day, charged
+        to the same weight budget as everything else here; skipped while the
+        emergency or maintenance switch is on or Binance asked for a pause.
+        Runs whether or not anyone has auto-sync switched on."""
+        if self._stopping():
+            return
+        try:
+            if await self._idle_reason():
+                return
+            from services.binance import daily_closes
+
+            job = JobContext(0, self._thread_stop, self._mark_progress)
+            report = await asyncio.to_thread(
+                daily_closes.refresh_held_fiat_closes, lambda weight: self.budget.acquire(weight, job)
+            )
+            if report and report.get("stored_days"):
+                logger.info("Historic prices: stored closes for held fiat: %s", report.get("assets"))
+        except Exception as e:
+            logger.warning("Historic prices: held-fiat refresh failed (%s)", type(e).__name__)
+
     async def run_forever(self, install_signals: bool = True) -> bool:
         """Tick until asked to stop. Returns True when runs had to be abandoned
         mid-flight, in which case the caller must not wait for their threads.
@@ -661,6 +684,7 @@ class AutoSyncScheduler:
                 if tick.done() and not tick.cancelled() and tick.exception() is not None:
                     logger.error("Auto-sync tick failed: %r", tick.exception())
                 self._maybe_start_backup()
+                await self._refresh_fiat_closes()
                 await self._reprice_pending()
                 await self._sleep(config.TICK_SECONDS * random.uniform(0.85, 1.15))
         finally:

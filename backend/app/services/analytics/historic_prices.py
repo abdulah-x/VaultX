@@ -35,6 +35,10 @@ reaches the multiplication with the trade's quote amount with every stored
 digit, and the product is rounded only where it is stored or serialized as
 money (8 places). A close that fits in 8 places is handed out at 8 places
 (`trim_close`), so amounts priced from ordinary markets look as they always did.
+
+`latest_closes` is the same window applied to NOW: the newest stored close
+that is at most `PRICE_MAX_GAP` old. It is what gives a fiat holding a current
+price (`services/analytics/fiat_prices.py`); older than the window is unknown.
 """
 from bisect import bisect_right
 from datetime import date, datetime, time, timedelta, timezone
@@ -131,6 +135,42 @@ def trim_close(close: Optional[Decimal]) -> Optional[Decimal]:
     close = Decimal(close)
     eight = close.quantize(_EIGHT_PLACES)
     return eight if eight == close else close.normalize()
+
+
+def latest_closes(
+    db: Session,
+    asset_ids: Iterable[int],
+    now: Optional[datetime] = None,
+    max_gap: timedelta = PRICE_MAX_GAP,
+) -> Dict[int, Tuple[Decimal, date]]:
+    """{asset id: (close, its day)}: each asset's newest stored daily close
+    whose closing time is at or before `now` and at most `max_gap` before it.
+    An asset whose newest close is older has no entry: unknown, never stale.
+    One statement."""
+    ids = sorted({asset_id for asset_id in asset_ids if asset_id is not None})
+    if not ids:
+        return {}
+    now = as_utc(now) if now is not None else datetime.now(timezone.utc)
+    # close_time(day) is 00:00 of day + 1, so the days to read are one earlier.
+    first_day = (now - max_gap).date() - timedelta(days=1)
+    last_day = now.date() - timedelta(days=1)
+    rows = (
+        db.query(HistoricDailyClose.asset_id, HistoricDailyClose.day, HistoricDailyClose.close_usd)
+        .filter(
+            HistoricDailyClose.asset_id.in_(ids),
+            HistoricDailyClose.day >= first_day,
+            HistoricDailyClose.day <= last_day,
+            HistoricDailyClose.close_usd > 0,
+        )
+        .distinct(HistoricDailyClose.asset_id)
+        .order_by(HistoricDailyClose.asset_id, HistoricDailyClose.day.desc())
+        .all()
+    )
+    return {
+        asset_id: (trim_close(close), day)
+        for asset_id, day, close in rows
+        if now - max_gap <= close_time(day) <= now
+    }
 
 
 def _nearest(moment: datetime, before, after) -> Optional[Decimal]:

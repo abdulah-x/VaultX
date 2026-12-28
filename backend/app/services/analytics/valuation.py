@@ -7,7 +7,9 @@ about the same data.
 
 Holdings
     Price precedence: the live `current_prices` row, then the snapshot stored on
-    the holding, then $1 for a USD stablecoin; otherwise the holding is
+    the holding, then $1 for a USD stablecoin, then (a fiat balance only) the
+    newest stored daily close no more than 48 hours old, which the position
+    reports as `price_source` "daily_close"; otherwise the holding is
     *unpriced*. An unpriced holding has no value and no unrealized P&L (null),
     and is excluded from total value, from the cost basis behind unrealized P&L
     and its percentage, and from best/worst performer. Totals name the unpriced
@@ -100,6 +102,7 @@ from sqlalchemy.orm import Session
 from core.cache import cache_get, cache_set, user_key
 from core.decimal_utils import ZERO, percent
 from database.models import Asset, CurrentPrice, Holding, PriceHistory, Trade, Transfer
+from services.analytics.fiat_prices import fill_fiat_prices
 from services.analytics.historic_prices import PRICE_MAX_GAP, HistoricPrices
 from services.analytics.symbols import USD_QUOTE_ASSETS
 
@@ -149,7 +152,7 @@ class Position:
     average_cost: Decimal
     cost_basis: Decimal
     price: Optional[Decimal]
-    price_source: Optional[str]  # "live" | "snapshot" | "stablecoin" | None
+    price_source: Optional[str]  # "live" | "snapshot" | "stablecoin" | "daily_close" | None
     # The recorded trades and transfers do not explain the whole quantity at
     # a known cost, so (part of) the cost basis is an estimate.
     basis_estimated: bool = False
@@ -246,6 +249,9 @@ def _load_positions(
             price_source=source,
             basis_estimated=asset.symbol in estimated,
         ))
+    # Last step of the precedence, fiat balances only: the newest stored daily
+    # close within the 48 h window (services/analytics/fiat_prices.py).
+    fill_fiat_prices(db, positions)
     return positions, live
 
 
