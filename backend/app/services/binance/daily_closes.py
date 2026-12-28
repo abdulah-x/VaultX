@@ -26,7 +26,12 @@ short session stores them.
 
 A fiat currency (TRY, BRL, ...) has no XXXUSDT market; where Binance quotes the
 dollar IN it (USDTTRY) the close is read from that market and stored inverted
-(1 / close), with a `source` that says so ("binance:1/USDTTRY").
+(1 / close), with a `source` that says so ("binance:1/USDTTRY"). The column is
+NUMERIC(38, 18) and the inverse is rounded to 18 places, so a currency worth
+0.00006 USD (IDRT, BIDR) keeps 14 significant digits. Inverted closes stored
+before that (revision d7e8f9a0b1c2) were rounded to 8 places; the migration
+marked their `source` with "@8dp", they go on pricing as before, and a forced
+refresh (the refresh route) fetches them again and replaces them.
 
 Closes are stored per asset, so a fetch made for one user also prices other
 users' history. Analytics read them at once; what is RECORDED per user
@@ -96,10 +101,16 @@ INVERSE_ASSETS = frozenset(
     for part in (os.getenv("HISTORIC_PRICE_INVERSE_ASSETS") or _DEFAULT_INVERSE_ASSETS).split(",")
     if part.strip()
 )
-# historic_daily_closes.close_usd is DECIMAL(20, 8): an inverted close is
+# historic_daily_closes.close_usd is NUMERIC(38, 18): an inverted close is
 # rounded to that here, half up, so what is stored does not depend on the
-# database's rounding. (A currency worth under 0.000000005 USD has no close.)
-_CLOSE_QUANTUM = Decimal("0.00000001")
+# database's rounding. 18 places keep 14 significant digits of a currency worth
+# 0.00006 USD and 12 of one worth 0.000001 USD; 8 places kept 4 and 2. (The
+# division itself carries 28 significant digits, Decimal's default context.)
+_CLOSE_QUANTUM = Decimal("0.000000000000000001")
+# Appended to the `source` of an inverted close that was stored when the column
+# still had 8 places (set by revision d7e8f9a0b1c2, nowhere else). Such a row
+# is used as it is and replaced by a forced refresh (`low_precision_runs`).
+LOW_PRECISION_MARK = "@8dp"
 
 # Other accounts repriced by one `reprice_pending` run; the rest stay queued.
 REPRICE_USERS_PER_RUN = _env_int("HISTORIC_PRICE_REPRICE_USERS_PER_RUN", 20, 1)
@@ -121,11 +132,14 @@ Need = Tuple[str, datetime]
 
 @dataclass(frozen=True)
 class Run:
-    """A stretch of consecutive days with no stored close for one asset."""
+    """A stretch of consecutive days with no stored close for one asset, or
+    (`refetch`) with closes that are stored at the old precision: those are
+    fetched to be replaced, and are never reported as missing."""
     symbol: str
     asset_id: Optional[int]
     start: date
     end: date
+    refetch: bool = False
 
     @property
     def days(self) -> int:
@@ -242,6 +256,47 @@ def missing_runs(db: Session, needs: Dict[str, date], last_day: date) -> List[Ru
     return runs
 
 
+def low_precision_runs(db: Session, needs: Dict[str, date], last_day: date) -> List[Run]:
+    """The stretches of days in [first needed, last_day] whose stored close is
+    an inverted one from before the column was widened (`LOW_PRECISION_MARK`),
+    per asset, as `refetch` runs. Blocking."""
+    needs = {symbol: day for symbol, day in needs.items() if day <= last_day}
+    if not needs:
+        return []
+    asset_ids = dict(db.query(Asset.symbol, Asset.id).filter(Asset.symbol.in_(sorted(needs))).all())
+    if not asset_ids:
+        return []
+    symbols = {asset_id: symbol for symbol, asset_id in asset_ids.items()}
+    rows = (
+        db.query(HistoricDailyClose.asset_id, HistoricDailyClose.day)
+        .filter(
+            HistoricDailyClose.asset_id.in_(sorted(symbols)),
+            HistoricDailyClose.source.like(f"binance:%{LOW_PRECISION_MARK}"),
+            HistoricDailyClose.day >= min(needs.values()),
+            HistoricDailyClose.day <= last_day,
+        )
+        .order_by(HistoricDailyClose.asset_id, HistoricDailyClose.day)
+        .all()
+    )
+    runs: List[Run] = []
+    current: Optional[Tuple[int, date, date]] = None
+
+    def close_current() -> None:
+        if current is not None:
+            runs.append(Run(symbols[current[0]], current[0], current[1], current[2], refetch=True))
+
+    for asset_id, day in rows:
+        if day < needs[symbols[asset_id]]:
+            continue
+        if current is not None and current[0] == asset_id and day == current[2] + timedelta(days=1):
+            current = (asset_id, current[1], day)
+            continue
+        close_current()
+        current = (asset_id, day, day)
+    close_current()
+    return runs
+
+
 # ── Fetch ───────────────────────────────────────────────────────────────────
 
 def _ms(day: date) -> int:
@@ -257,7 +312,7 @@ class _Stop(Exception):
 # is 1 / close.
 Market = Tuple[str, bool]
 
-_SOURCE_RE = re.compile(r"^binance:(1/)?([A-Z0-9]+)$")
+_SOURCE_RE = re.compile(r"^binance:(1/)?([A-Z0-9]+)(?:" + re.escape(LOW_PRECISION_MARK) + r")?$")
 
 
 def markets_for(symbol: str) -> List[Market]:
@@ -381,8 +436,10 @@ def _fetch_run(client, run: Run, pairs: Dict[str, Optional[Market]], budget: Dic
 
 
 def _store(db: Session, fetched: List[Tuple[Run, Market, Dict[date, Decimal]]]) -> Dict[int, List[date]]:
-    """Insert fetched closes; rows already there are left alone. Commits.
-    Returns {asset id: the days that were actually inserted}."""
+    """Insert fetched closes. A row already there is left alone, unless it is
+    an inverted close stored at the old precision (`LOW_PRECISION_MARK`), which
+    is replaced. Commits. Returns {asset id: the days that were actually
+    inserted or replaced}."""
     from api.portfolio_sync import get_or_create_asset
 
     asset_ids: Dict[str, int] = {}
@@ -398,11 +455,14 @@ def _store(db: Session, fetched: List[Tuple[Run, Market, Dict[date, Decimal]]]) 
             for day, close in closes.items()
         )
     table = HistoricDailyClose.__table__
-    statement = (
-        pg_insert(table)
-        .on_conflict_do_nothing(index_elements=["asset_id", "day"])
-        .returning(table.c.asset_id, table.c.day)
-    )
+    statement = pg_insert(table)
+    # A conflicting row that the WHERE does not match is neither changed nor
+    # returned: for every other row this is ON CONFLICT DO NOTHING.
+    statement = statement.on_conflict_do_update(
+        index_elements=["asset_id", "day"],
+        set_={"close_usd": statement.excluded.close_usd, "source": statement.excluded.source},
+        where=table.c.source.like(f"binance:%{LOW_PRECISION_MARK}"),
+    ).returning(table.c.asset_id, table.c.day)
     inserted: Dict[int, List[date]] = {}
     for start in range(0, len(rows), _STORE_CHUNK):
         for asset_id, day in db.execute(statement, rows[start:start + _STORE_CHUNK]).all():
@@ -426,13 +486,13 @@ def _remaining(run: Run, closes: Dict[date, Decimal]) -> List[Run]:
     while day <= run.end:
         if day in closes:
             if start is not None:
-                parts.append(Run(run.symbol, run.asset_id, start, day - timedelta(days=1)))
+                parts.append(Run(run.symbol, run.asset_id, start, day - timedelta(days=1), run.refetch))
                 start = None
         elif start is None:
             start = day
         day += timedelta(days=1)
     if start is not None:
-        parts.append(Run(run.symbol, run.asset_id, start, run.end))
+        parts.append(Run(run.symbol, run.asset_id, start, run.end, run.refetch))
     return parts
 
 
@@ -451,20 +511,51 @@ def ensure_user_closes(
     budget). `force` asks again for stretches that were found empty, or failed,
     a moment ago.
 
+    `force` also fetches again the inverted closes that are still stored at
+    the old 8-place precision (`low_precision_runs`) and replaces them; those
+    are never reported as unavailable, since a price for them is stored.
+
     Never raises for a Binance or storage problem. The report:
     `status` ("complete": nothing is missing; "partial": something could not be
-    priced; "disabled"; "failed"), `stored_days`, `requests`, `assets`
-    (fetched), and `unavailable`: what is still missing and why.
+    priced; "disabled"; "failed"), `stored_days` (inserted or replaced),
+    `requests`, `assets` (fetched), and `unavailable`: what is still missing
+    and why.
     """
+    return _ensure_closes(
+        lambda db: user_needs(db, user_id, extra), user_id, f"user {user_id}", charge, force, now
+    )
+
+
+def _ensure_closes(
+    needs_of: Callable[[Session], Dict[str, date]],
+    asked_by: int,
+    label: str,
+    charge: Optional[Callable[[int], None]] = None,
+    force: bool = False,
+    now: Optional[datetime] = None,
+) -> Dict[str, Any]:
+    """Fetch and store the closes `needs_of(db)` asks for and that are not
+    stored. The body of `ensure_user_closes`."""
     report: Dict[str, Any] = {
         "status": "complete", "stored_days": 0, "requests": 0, "assets": [],
         "unavailable": [], "unavailable_truncated": False,
     }
     unavailable: List[Dict[str, Any]] = []
+
+    def miss(run: Run, reason: str) -> None:
+        # A close being replaced is stored, only less precisely: not missing.
+        if not run.refetch:
+            unavailable.append(_unavailable(run, reason))
+
     try:
         db = SessionLocal()
         try:
-            runs = missing_runs(db, user_needs(db, user_id, extra), yesterday(now))
+            last_day = yesterday(now)
+            needs = needs_of(db)
+            runs = missing_runs(db, needs, last_day)
+            if force and FETCH_ENABLED:
+                # After the missing days, so they get the request allowance first.
+                runs = runs + low_precision_runs(db, needs, last_day)
             by_id = _stored_markets(db, (run.asset_id for run in runs)) if runs and FETCH_ENABLED else {}
             hints = {run.symbol: by_id[run.asset_id] for run in runs if run.asset_id in by_id}
         finally:
@@ -475,13 +566,13 @@ def ensure_user_closes(
         todo: List[Run] = []
         for run in runs:
             if not FETCH_ENABLED:
-                unavailable.append(_unavailable(run, "fetch_disabled"))
-            elif force:
+                miss(run, "fetch_disabled")
+            elif force and not run.refetch:
                 todo.append(run)
             elif redis_client.cooldown_remaining(f"histclose:fail:{run.symbol}") > 0:
-                unavailable.append(_unavailable(run, "binance_unavailable"))
+                miss(run, "binance_unavailable")
             elif redis_client.cooldown_remaining(run.key) > 0:
-                unavailable.append(_unavailable(run, "no_data_on_binance"))
+                miss(run, "no_data_on_binance")
             else:
                 todo.append(run)
 
@@ -498,7 +589,8 @@ def ensure_user_closes(
                 logger.warning("Historic prices: Binance is not reachable (%s)", type(e).__name__)
                 for symbol in sorted({run.symbol for run in todo}):
                     redis_client.acquire_cooldown(f"histclose:fail:{symbol}", FAILURE_COOLDOWN_SECONDS)
-                unavailable.extend(_unavailable(run, "binance_unavailable") for run in todo)
+                for run in todo:
+                    miss(run, "binance_unavailable")
 
             if client is not None:
                 pairs: Dict[str, Optional[Market]] = {}
@@ -507,32 +599,32 @@ def ensure_user_closes(
                 stopped = False
                 for run in todo:
                     if stopped:
-                        unavailable.append(_unavailable(run, "rate_limited"))
+                        miss(run, "rate_limited")
                         continue
                     if run.symbol in failed:
-                        unavailable.append(_unavailable(run, "binance_unavailable"))
+                        miss(run, "binance_unavailable")
                         continue
                     try:
                         closes, market, reason = _fetch_run(client, run, pairs, budget, charge, hints)
                     except _Stop:
                         stopped = True
-                        unavailable.append(_unavailable(run, "rate_limited"))
+                        miss(run, "rate_limited")
                         continue
                     except Exception as e:
                         logger.warning("Historic prices: %s candles failed (%s)", run.symbol, type(e).__name__)
                         failed.add(run.symbol)
                         redis_client.acquire_cooldown(f"histclose:fail:{run.symbol}", FAILURE_COOLDOWN_SECONDS)
-                        unavailable.append(_unavailable(run, "binance_unavailable"))
+                        miss(run, "binance_unavailable")
                         continue
                     if closes:
                         fetched.append((run, market, closes))
                     for part in _remaining(run, closes):
                         if reason == "call_limit_reached":
-                            unavailable.append(_unavailable(part, reason))
+                            miss(part, reason)
                             continue
                         # Asked and answered: Binance has no candle for these days.
                         redis_client.acquire_cooldown(part.key, RECHECK_SECONDS)
-                        unavailable.append(_unavailable(part, reason or "no_data_on_binance"))
+                        miss(part, reason or "no_data_on_binance")
                 report["requests"] = budget["calls"]
 
         if fetched:
@@ -548,9 +640,9 @@ def ensure_user_closes(
             report["assets"] = sorted({run.symbol for run, _market, _closes in fetched})
             # Other accounts whose history these days price are found and
             # repriced later (`reprice_pending`), not here: this may be a request.
-            _queue_fanout(inserted, user_id)
+            _queue_fanout(inserted, asked_by)
     except Exception as e:
-        logger.warning("Historic prices: refresh for user %s failed (%s)", user_id, type(e).__name__)
+        logger.warning("Historic prices: refresh for %s failed (%s)", label, type(e).__name__)
         report["status"] = "failed"
         report["error"] = type(e).__name__
         return report

@@ -27,6 +27,14 @@ The rule, in order:
    totals and counted, never a profit against a zero cost.
 
 USD stablecoins are not handled here; callers answer 1 for them before asking.
+
+Precision. `historic_daily_closes.close_usd` is NUMERIC(38, 18) (revision
+d7e8f9a0b1c2), so the inverted close of a currency worth 0.00006 USD (IDRT,
+BIDR) keeps 14 significant digits instead of 4. Nothing here rounds: a close
+reaches the multiplication with the trade's quote amount with every stored
+digit, and the product is rounded only where it is stored or serialized as
+money (8 places). A close that fits in 8 places is handed out at 8 places
+(`trim_close`), so amounts priced from ordinary markets look as they always did.
 """
 from bisect import bisect_right
 from datetime import date, datetime, time, timedelta, timezone
@@ -105,6 +113,24 @@ def close_time(day: date) -> datetime:
 
 def _valid(price: Optional[Decimal]) -> Optional[Decimal]:
     return Decimal(price) if price is not None and price > 0 else None
+
+
+_EIGHT_PLACES = Decimal("0.00000001")
+
+
+def trim_close(close: Optional[Decimal]) -> Optional[Decimal]:
+    """A stored close without the zeros NUMERIC(38, 18) pads it with.
+
+    The column hands every value back with 18 decimals. One that is exact at 8
+    (every close read from a direct market) is returned at 8, the scale the
+    rest of the money columns have; one that needs more (an inverted close)
+    keeps exactly the digits it needs. The value never changes.
+    """
+    if close is None:
+        return None
+    close = Decimal(close)
+    eight = close.quantize(_EIGHT_PLACES)
+    return eight if eight == close else close.normalize()
 
 
 def _nearest(moment: datetime, before, after) -> Optional[Decimal]:
@@ -229,7 +255,7 @@ class HistoricPrices:
         )
         by_asset: Dict[int, List[Tuple[datetime, Decimal]]] = {}
         for asset_id, day, close in rows:
-            by_asset.setdefault(asset_id, []).append((close_time(day), close))
+            by_asset.setdefault(asset_id, []).append((close_time(day), trim_close(close)))
         stamps_by_asset: Dict[int, List[datetime]] = {}
         for asset_id, closes in by_asset.items():
             closes.sort(key=lambda row: row[0])

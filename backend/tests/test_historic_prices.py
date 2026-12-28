@@ -28,6 +28,7 @@ from services.binance import daily_closes
 from services.scheduler.throttle import MeteredClient
 
 from tests.fake_binance import FakeBinance, binance_error
+from tests.test_migrations import scratch_database  # noqa: F401  (a fixture, for the slow migration test)
 from tests.support import (
     asset, assert_error, assert_money, days_ago, exchange_trade, exchange_transfer, post_trade, post_transfer,
     price_point, set_price, utc_now,
@@ -817,9 +818,10 @@ def test_a_try_quoted_round_trip_is_priced_from_the_inverse_usdttry_candles(clie
 
 def test_inverted_closes_are_stored_once_rounded_and_reused(client, db, user, other_user, candles):
     # A TRY-quoted trade four days ago needs TRY for the five days before today.
-    # USDTTRY closed at 30, 32, 40, 3 and 7:
-    #   1/30 = 0.0333333333... -> 0.03333333     1/32 = 0.03125     1/40 = 0.025
-    #   1/3  = 0.3333333333... -> 0.33333333     1/7  = 0.142857142857... -> 0.14285714
+    # USDTTRY closed at 30, 32, 40, 3 and 7. The inverse is stored to 18 places:
+    #   1/30 = 0.0333...   -> 0.033333333333333333     1/32 = 0.03125     1/40 = 0.025
+    #   1/3  = 0.3333...   -> 0.333333333333333333
+    #   1/7  = 0.142857 142857 142857 142... -> 0.142857142857142857
     exchange_trade(db, user, "BTCTRY", "BTC", "TRY", "BUY", "1", "500000", days_ago(4))
     candles.add("USDTTRY", day_of(5), ["30", "32", "40", "3", "7"])
     charged = []
@@ -832,8 +834,8 @@ def test_inverted_closes_are_stored_once_rounded_and_reused(client, db, user, ot
     }
     assert charged == [2, 2, 2, 2]   # three direct markets that do not exist, then USDTTRY
     assert closes(db, "TRY") == {
-        day_of(5): Decimal("0.03333333"), day_of(4): Decimal("0.03125"), day_of(3): Decimal("0.025"),
-        day_of(2): Decimal("0.33333333"), day_of(1): Decimal("0.14285714"),
+        day_of(5): Decimal("0.033333333333333333"), day_of(4): Decimal("0.03125"), day_of(3): Decimal("0.025"),
+        day_of(2): Decimal("0.333333333333333333"), day_of(1): Decimal("0.142857142857142857"),
     }
     assert sources(db, "TRY") == {"binance:1/USDTTRY"}
 
@@ -853,7 +855,7 @@ def test_inverted_closes_are_stored_once_rounded_and_reused(client, db, user, ot
     repaired = daily_closes.ensure_user_closes(user.id)
     assert repaired["stored_days"] == 1 and repaired["requests"] == 1
     assert candles.calls[-1]["symbol"] == "USDTTRY"
-    assert closes(db, "TRY")[day_of(2)] == Decimal("0.33333333")
+    assert closes(db, "TRY")[day_of(2)] == Decimal("0.333333333333333333")
 
     # 800,000 TRY at 13:00 three days ago is nearest the close of that day (0.025): 20,000 dollars.
     assert history_usd_rate(db)("TRY", at(day_of(3), 13)) * Decimal("800000") == Decimal("20000")
@@ -930,3 +932,220 @@ def test_a_stablecoin_bought_and_sold_for_lira_follows_the_same_replay(client, d
 
     assert realized_of(db, sale) == Decimal("20")
     assert_money(trade_based(client, user)["realized_pnl"], "20")   # recorded == replayed
+
+
+# ── Precision of small-value currencies ─────────────────────────────────────
+#
+# historic_daily_closes.close_usd is NUMERIC(38, 18) (revision d7e8f9a0b1c2).
+# At 8 places the inverse of USDTIDRT was four significant digits.
+
+def test_an_idrt_quoted_round_trip_keeps_the_digits_of_the_inverted_close(client, db, user, candles):
+    # USDTIDRT closed at 15,000 on the day of the buy and at 16,000 on the day
+    # of the sale. One rupiah was worth
+    #   1/15000 = 0.0000666666... -> 0.000066666666666667   (18 places, half up: 14 significant digits)
+    #   1/16000 = 0.0000625        (exact)
+    #   buy  1 BTC for 450,000,000 IDRT -> cost     450000000 x 0.000066666666666667 = 30000.00000000015
+    #   sell 1 BTC for 512,000,000 IDRT -> proceeds 512000000 x 0.0000625            = 32000
+    #   realized 32000 - 30000.00000000015 = 1999.99999999985 -> 2000.00000000 at the 8 places money is stored in
+    # At the old 8 places the first rate was 0.00006667: cost 30001.50, realized 1998.50, a dollar and a half out.
+    candles.add("USDTIDRT", day_of(400), ["15000"])
+    candles.add("USDTIDRT", day_of(390), ["16000"])
+
+    post_trade(client, user, "BTCIDRT", "BUY", "1", "450000000", at(day_of(400), 15))
+    sale = post_trade(client, user, "BTCIDRT", "SELL", "1", "512000000", at(day_of(390), 15))["trade"]["id"]
+
+    assert closes(db, "IDRT") == {
+        day_of(400): Decimal("0.000066666666666667"), day_of(390): Decimal("0.0000625"),
+    }
+    assert sources(db, "IDRT") == {"binance:1/USDTIDRT"}
+    # Both readers of the rule hand the close on with every stored digit.
+    idrt = asset(db, "IDRT").id
+    rate = history_usd_rate(db)("IDRT", at(day_of(400), 15))
+    assert rate == Decimal("0.000066666666666667")
+    assert rate.as_tuple().exponent == -18
+    assert QuoteConverter(db).asset_usd_price(idrt, at(day_of(400), 15)) == rate
+    assert rate * Decimal("450000000") == Decimal("30000.00000000015")
+    assert realized_of(db, sale) == Decimal("2000")
+    replayed = trade_based(client, user)
+    assert_money(replayed["realized_pnl"], "2000")           # recorded == replayed
+    assert replayed["non_usd_trades_excluded"] == 0
+
+
+def test_a_close_from_a_direct_market_is_read_back_at_eight_places(db):
+    # The wider column pads every value to 18 places; one that is exact at 8
+    # is handed out at 8, as it always was, so amounts priced from an ordinary
+    # market do not grow ten zeros.  0.5 BNB x 300.12345678 = 150.06172839
+    day = day_of(400)
+    close(db, "BNB", day, "300.12345678")
+    close(db, "TRY", day, "0.033333333333333333")
+    prices = HistoricPrices(db)
+
+    bnb = prices.stored_price(asset(db, "BNB").id, at(day, 15))
+    lira = prices.stored_price(asset(db, "TRY").id, at(day, 15))
+
+    assert bnb == Decimal("300.12345678") and bnb.as_tuple().exponent == -8
+    assert str(Decimal("0.5") * bnb) == "150.061728390"
+    assert lira == Decimal("0.033333333333333333") and lira.as_tuple().exponent == -18
+
+
+def test_the_usd_close_of_an_inverse_market_is_rounded_half_up_at_18_places():
+    #   1/15000 = 0.0000666...6|6...  -> ...667 (up)      1/30 = 0.0333...3|3... -> ...333 (down)
+    #   1/8     = 0.125 (exact)       a direct close is not touched; zero and negative are not prices
+    assert daily_closes._usd_close(Decimal("15000"), True) == Decimal("0.000066666666666667")
+    assert daily_closes._usd_close(Decimal("30"), True) == Decimal("0.033333333333333333")
+    assert daily_closes._usd_close(Decimal("8"), True) == Decimal("0.125")
+    assert daily_closes._usd_close(Decimal("300.12345678"), False) == Decimal("300.12345678")
+    assert daily_closes._usd_close(Decimal("0"), True) is None
+    assert daily_closes._usd_close(Decimal("-1"), False) is None
+
+
+def low_precision_close(db, symbol: str, day, price: str, pair: str) -> None:
+    """An inverted close as it was stored before the column was widened, and
+    as revision d7e8f9a0b1c2 marked it."""
+    db.add(HistoricDailyClose(asset_id=asset(db, symbol).id, day=day, close_usd=Decimal(price),
+                              source=f"binance:1/{pair}@8dp"))
+    db.commit()
+
+
+def test_a_forced_refresh_replaces_inverted_closes_stored_at_the_old_precision(client, db, user, candles):
+    # USDTTRY closed at 30 on each of the five days a TRY-quoted trade four
+    # days ago needs. They were stored when the column had 8 places:
+    #   1/30 -> 0.03333333 then, 0.033333333333333333 now.
+    exchange_trade(db, user, "BTCTRY", "BTC", "TRY", "BUY", "1", "600000", days_ago(4, hour=15))
+    for back in range(5, 0, -1):
+        low_precision_close(db, "TRY", day_of(back), "0.03333333", "USDTTRY")
+    candles.add("USDTTRY", day_of(5), ["30"] * 5)
+    complete = {
+        "status": "complete", "stored_days": 0, "requests": 0, "assets": [],
+        "unavailable": [], "unavailable_truncated": False,
+    }
+
+    # They are prices: nothing is missing, an ordinary refresh asks nothing
+    # and values the trade with them.  600000 x 0.03333333 = 19999.998
+    assert daily_closes.ensure_user_closes(user.id) == complete
+    assert candles.calls == []
+    assert history_usd_rate(db)("TRY", days_ago(4, hour=15)) * Decimal("600000") == Decimal("19999.998")
+
+    # The refresh route forces: one request (the market is known from the
+    # stored source), all five days replaced, the mark gone.
+    report = refresh(client, user)["historic_prices"]
+
+    assert report == {**complete, "stored_days": 5, "requests": 1, "assets": ["TRY"]}
+    assert [call["symbol"] for call in candles.calls] == ["USDTTRY"]
+    assert closes(db, "TRY") == {day_of(back): Decimal("0.033333333333333333") for back in range(1, 6)}
+    assert sources(db, "TRY") == {"binance:1/USDTTRY"}
+    #   600000 x 0.033333333333333333 = 19999.9999999999998
+    assert history_usd_rate(db)("TRY", days_ago(4, hour=15)) * Decimal("600000") == Decimal("19999.9999999999998")
+
+    # Replaced once: forcing again asks nothing.
+    assert refresh(client, user)["historic_prices"] == complete
+    assert len(candles.calls) == 1
+
+
+def test_a_low_precision_close_that_cannot_be_fetched_again_stays_and_is_not_reported(client, db, user, candles):
+    # Binance has the candle of two days ago but no longer that of three days
+    # ago: the first is replaced, the second keeps its rounded value, still
+    # prices, and is not listed as unavailable (a price for it IS stored).
+    exchange_trade(db, user, "BTCTRY", "BTC", "TRY", "BUY", "1", "600000", days_ago(2, hour=15))
+    for back in (3, 2, 1):
+        low_precision_close(db, "TRY", day_of(back), "0.03333333", "USDTTRY")
+    candles.add("USDTTRY", day_of(2), ["30"])
+
+    report = refresh(client, user)["historic_prices"]
+
+    assert report["status"] == "complete" and report["unavailable"] == []
+    assert report["stored_days"] == 1 and report["requests"] == 1
+    assert closes(db, "TRY") == {
+        day_of(3): Decimal("0.03333333"), day_of(2): Decimal("0.033333333333333333"),
+        day_of(1): Decimal("0.03333333"),
+    }
+    rows = db.query(HistoricDailyClose.day, HistoricDailyClose.source).filter(
+        HistoricDailyClose.asset_id == asset(db, "TRY").id).all()
+    assert dict(rows) == {
+        day_of(3): "binance:1/USDTTRY@8dp", day_of(2): "binance:1/USDTTRY", day_of(1): "binance:1/USDTTRY@8dp",
+    }
+    # Asked and answered: the days Binance has nothing for are not asked for
+    # again for a day, even by a forced refresh.
+    assert refresh(client, user)["historic_prices"]["requests"] == 0
+    assert len(candles.calls) == 1
+
+
+@pytest.mark.slow
+def test_the_precision_migration_widens_marks_and_reverts(scratch_database):
+    """Revision d7e8f9a0b1c2 on a database that already holds closes."""
+    from sqlalchemy import text
+
+    from tests.test_migrations import succeeded
+
+    def stored(connection):
+        return {
+            (symbol, source): close for symbol, source, close in connection.execute(text(
+                "SELECT a.symbol, c.source, c.close_usd FROM historic_daily_closes c "
+                "JOIN assets a ON a.id = c.asset_id ORDER BY 1, 2"
+            ))
+        }
+
+    def column_type(connection):
+        return tuple(connection.execute(text(
+            "SELECT numeric_precision, numeric_scale FROM information_schema.columns "
+            "WHERE table_name = 'historic_daily_closes' AND column_name = 'close_usd'"
+        )).one())
+
+    succeeded(scratch_database.alembic("upgrade", "c6d7e8f9a0b1"))
+    with scratch_database.engine.begin() as connection:
+        assert column_type(connection) == (20, 8)
+        connection.execute(text("INSERT INTO assets (symbol, name) VALUES ('BNB', 'BNB'), ('TRY', 'TRY'), ('IDRT', 'IDRT')"))
+        connection.execute(text(
+            "INSERT INTO historic_daily_closes (asset_id, day, close_usd, source) "
+            "SELECT id, DATE '2024-03-01', "
+            "       CASE symbol WHEN 'BNB' THEN 300.12345678 WHEN 'TRY' THEN 0.03333333 ELSE 0.00006667 END, "
+            "       CASE symbol WHEN 'BNB' THEN 'binance:BNBUSDT' ELSE 'binance:1/USDT' || symbol END "
+            "FROM assets"
+        ))
+
+    succeeded(scratch_database.alembic("upgrade", "d7e8f9a0b1c2"))
+
+    with scratch_database.engine.begin() as connection:
+        assert column_type(connection) == (38, 18)
+        # No value changed; the inverted closes, and only those, are marked.
+        assert stored(connection) == {
+            ("BNB", "binance:BNBUSDT"): Decimal("300.12345678"),
+            ("TRY", "binance:1/USDTTRY@8dp"): Decimal("0.03333333"),
+            ("IDRT", "binance:1/USDTIDRT@8dp"): Decimal("0.00006667"),
+        }
+        # What the new code stores: 18 places, and one close too small for 8.
+        connection.execute(text(
+            "INSERT INTO historic_daily_closes (asset_id, day, close_usd, source) "
+            "SELECT id, DATE '2024-03-02', "
+            "       CASE symbol WHEN 'TRY' THEN 0.033333333333333333 ELSE 0.000000001234567891 END, "
+            "       'binance:1/USDT' || symbol FROM assets WHERE symbol <> 'BNB'"
+        ))
+        assert connection.execute(text(
+            "SELECT close_usd FROM historic_daily_closes WHERE day = DATE '2024-03-02' ORDER BY close_usd"
+        )).scalars().all() == [Decimal("0.000000001234567891"), Decimal("0.033333333333333333")]
+    succeeded(scratch_database.alembic("check"))
+
+    succeeded(scratch_database.alembic("downgrade", "c6d7e8f9a0b1"))
+
+    with scratch_database.engine.begin() as connection:
+        assert column_type(connection) == (20, 8)
+        rows = sorted(tuple(row) for row in connection.execute(text(
+            "SELECT a.symbol, c.day::text, c.source, c.close_usd FROM historic_daily_closes c "
+            "JOIN assets a ON a.id = c.asset_id"
+        )))
+    # Marks gone, values at 8 places (0.0333...33 -> 0.03333333), and the close
+    # that is zero at 8 places (0.0000000012... -> 0.00000000) deleted.
+    assert rows == [
+        ("BNB", "2024-03-01", "binance:BNBUSDT", Decimal("300.12345678")),
+        ("IDRT", "2024-03-01", "binance:1/USDTIDRT", Decimal("0.00006667")),
+        ("TRY", "2024-03-01", "binance:1/USDTTRY", Decimal("0.03333333")),
+        ("TRY", "2024-03-02", "binance:1/USDTTRY", Decimal("0.03333333")),
+    ]
+
+    succeeded(scratch_database.alembic("upgrade", "head"))
+    with scratch_database.engine.connect() as connection:
+        # Rounded by the downgrade, so every inverted close is marked again.
+        assert {source for (_symbol, source) in stored(connection)} == {
+            "binance:BNBUSDT", "binance:1/USDTTRY@8dp", "binance:1/USDTIDRT@8dp",
+        }
+    succeeded(scratch_database.alembic("check"))

@@ -194,8 +194,13 @@ class HistoricDailyClose(Base):
     # The UTC day the candle covers; `close_usd` is the price at its end
     # (00:00 UTC of the next day).
     day = Column(Date, primary_key=True)
-    close_usd = Column(DECIMAL(20, 8), nullable=False)
-    # Where the price came from, e.g. "binance:BNBUSDT".
+    # 18 places, not the 8 of the other money columns: the close of a fiat
+    # currency is stored as 1 / (its USDTxxx close), and for one worth 0.00006
+    # USD (IDRT, BIDR) 8 places are 4 significant digits (revision d7e8f9a0b1c2).
+    close_usd = Column(DECIMAL(38, 18), nullable=False)
+    # Where the price came from, e.g. "binance:BNBUSDT"; "binance:1/USDTTRY"
+    # for an inverted close, with "@8dp" appended while it is still the value
+    # that was rounded to 8 places before the column was widened.
     source = Column(String(50), nullable=False)
     created_at = Column(DateTime, default=func.now())
 
