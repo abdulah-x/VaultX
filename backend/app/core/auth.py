@@ -15,6 +15,7 @@ import hmac
 import logging
 import os
 import secrets
+import threading
 import time
 
 from core.config import settings
@@ -29,10 +30,25 @@ logger = logging.getLogger(__name__)
 # Password hashing context - simplified for compatibility
 pwd_context = CryptContext(schemes=["bcrypt"], deprecated="auto")
 
-# Hashed once at import so a failed lookup in authenticate_user costs the same
-# bcrypt work as a real password check. The plaintext is irrelevant — nothing
-# ever verifies against it successfully.
-_DUMMY_PASSWORD_HASH = pwd_context.hash("vaultx-constant-time-placeholder")
+# A failed lookup in authenticate_user verifies the password against this hash,
+# so that it costs the same bcrypt work as a real password check. The plaintext
+# is irrelevant: nothing ever verifies against it successfully.
+#
+# Made on first use rather than at import (it is a quarter of a second of
+# bcrypt), once per process. The API asks for it in the background right after
+# start-up (main.py), so that no login has to pay for making it as well, which
+# would set the first unknown username of a process apart by its timing.
+_dummy_password_hash: Optional[str] = None
+_dummy_password_lock = threading.Lock()
+
+
+def dummy_password_hash() -> str:
+    global _dummy_password_hash
+    if _dummy_password_hash is None:
+        with _dummy_password_lock:
+            if _dummy_password_hash is None:
+                _dummy_password_hash = pwd_context.hash("vaultx-constant-time-placeholder")
+    return _dummy_password_hash
 
 # Claims every token minted here carries; verify_token refuses a token without them.
 _REQUIRED_CLAIMS = ("exp", "iat", "sub")
@@ -239,7 +255,7 @@ class AuthManager:
     def check_password(self, user: Optional[User], password: str) -> bool:
         """Constant-work password check; `user` may be None (see authenticate_user)."""
         if not user:
-            self.verify_password(password, _DUMMY_PASSWORD_HASH)
+            self.verify_password(password, dummy_password_hash())
             return False
         return self.verify_password(password, user.hashed_password)
 

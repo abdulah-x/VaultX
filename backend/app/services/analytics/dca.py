@@ -14,13 +14,16 @@ Honesty note: this is a *backtest*, not a forecast. The lump-sum baseline is
 reported even when it wins, which in a rising window it usually does. DCA's real
 selling point is a lower variance of outcomes, not a higher expected return.
 """
+from __future__ import annotations
+
 import logging
 from decimal import Decimal
-from typing import Any, Dict, List, Optional, Tuple
-
-import pandas as pd
+from typing import TYPE_CHECKING, Any, Dict, List, Optional, Tuple
 
 from core.decimal_utils import percent
+
+if TYPE_CHECKING:  # only named in annotations; `mpt.py` loads pandas when it builds a series
+    import pandas as pd
 
 logger = logging.getLogger(__name__)
 

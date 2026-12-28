@@ -19,6 +19,7 @@ import time
 import uvicorn
 import sys
 import os
+import threading
 import uuid
 
 logger = logging.getLogger(__name__)
@@ -43,6 +44,8 @@ async def lifespan(app: FastAPI):
     is fine because the body only executes once the module has fully imported.
     """
     task = None
+
+    threading.Thread(target=_finish_startup, name="finish-startup", daemon=True).start()
 
     # Threads for blocking handlers and dependencies (anyio's default is 40).
     # Has to be set from inside the event loop, hence here.
@@ -432,7 +435,9 @@ app.add_middleware(RequestIDMiddleware)
 
 
 # Import and include API routers
+from core.auth import dummy_password_hash
 from core.dependencies import rate_limited
+from core.optional_deps import ADVISOR_MODULES, ANALYTICS_MODULES, find_broken
 
 from api.auth import router as auth_router
 from api.portfolio import router as portfolio_router
@@ -685,6 +690,37 @@ _register("transfers", _optional_router("api.transfers", "Transfers routes"), ta
 # static advanced routes above.
 _register("trades", trades_router, tags=["Trades"], core=True)
 _register("pnl", pnl_router, tags=["P&L"], limit="analytics", core=True)
+
+# Features whose heavy libraries are imported on first use (core/optional_deps.py)
+# and the modules each needs. A library that is not INSTALLED already fails the
+# router's import above, like any other; one that is installed but does not
+# load is found by the check below.
+_LAZY_FEATURES: Dict[str, Tuple[str, Tuple[str, ...]]] = {
+    "advisor": ("Portfolio Advisor routes", ADVISOR_MODULES + ANALYTICS_MODULES),
+    "portfolio_analytics": ("Portfolio Analytics routes", ANALYTICS_MODULES),
+    "strategy": ("Strategy routes", ANALYTICS_MODULES),
+}
+
+
+def _check_lazy_features() -> None:
+    """Report a feature as unavailable when a library it loads on first use is
+    broken: logged like a failed router import, and /health turns "degraded".
+
+    Its routes are registered by now and stay; they answer with an error."""
+    stacks = {name: modules for name, (_label, modules) in _LAZY_FEATURES.items() if _FEATURES.get(name)}
+    for name, error in find_broken(stacks).items():
+        _FEATURES[name] = False
+        _import_failed(_LAZY_FEATURES[name][0], ImportError(error))
+
+
+def _finish_startup() -> None:
+    """Start-up work no request has to wait for. Runs once per process on a thread of its own."""
+    try:
+        dummy_password_hash()
+        _check_lazy_features()
+    except Exception:
+        logger.exception("Background start-up work failed")
+
 
 # Start the live price ingestion pipeline (Phase 6) alongside the API. This
 # replaces the old REST-polling simulation in realtime_prices.py — real

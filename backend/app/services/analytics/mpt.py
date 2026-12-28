@@ -6,19 +6,31 @@ Everything here is derived from the `price_history` hypertable (Phase 6): we
 turn stored daily closes into a per-asset daily-return series, then compute
 volatility, Sharpe ratio, and the risk/reward-optimal weight mix. Built once
 and reused so the two callers can't drift apart.
+
+pandas and scipy are imported inside the functions that use them: about a second
+and tens of MB that a process which never serves one of these endpoints does
+not need. The first call in a process pays for it, so call these functions from
+a worker thread (every route here is a plain `def`), never on the event loop.
+See core/optional_deps.py for how a missing or broken library is still reported.
 """
+from __future__ import annotations
+
 import hashlib
 import logging
 from datetime import date, datetime, timedelta, timezone
-from typing import Dict, List, Optional, Tuple
+from typing import TYPE_CHECKING, Dict, List, Optional, Tuple
 
 import numpy as np
-import pandas as pd
-from scipy.optimize import minimize
 from sqlalchemy import bindparam, text
 from sqlalchemy.orm import Session
 
 from core.cache import cached
+from core.optional_deps import require_installed
+
+if TYPE_CHECKING:
+    import pandas as pd
+
+require_installed("pandas", "scipy")
 
 logger = logging.getLogger(__name__)
 
@@ -98,6 +110,8 @@ def get_daily_prices(db: Session, asset_ids: List[int], lookback_days: int = 90)
     the window has no column. Shared by the returns/covariance math below and by
     the DCA backtester in `dca.py`, which needs price levels rather than returns.
     """
+    import pandas as pd
+
     if not asset_ids:
         return pd.DataFrame()
 
@@ -143,6 +157,8 @@ def prepare_returns(prices: pd.DataFrame) -> Tuple[pd.DataFrame, Dict[str, str]]
     it was left out. Assets with too little history are dropped rather than
     allowed to shrink the common window for everyone else.
     """
+    import pandas as pd
+
     excluded: Dict[str, str] = {}
     if prices.empty:
         return pd.DataFrame(), excluded
@@ -272,6 +288,8 @@ def optimize_weights(returns_df: pd.DataFrame) -> Optional[Dict[str, float]]:
     cov_daily = _covariance(returns_df)
     if cov_daily is None or not np.all(np.isfinite(mean_daily)):
         return None
+
+    from scipy.optimize import minimize
 
     def negative_sharpe(w: np.ndarray) -> float:
         exp_return = np.dot(w, mean_daily) * PERIODS_PER_YEAR
