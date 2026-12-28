@@ -58,13 +58,13 @@ from decimal import ROUND_HALF_UP, Decimal, InvalidOperation
 from typing import Any, Callable, Dict, Iterable, List, Optional, Tuple
 
 from binance.exceptions import BinanceAPIException
-from sqlalchemy import func, text
+from sqlalchemy import exists, func, text
 from sqlalchemy.dialects.postgresql import insert as pg_insert
 from sqlalchemy.orm import Session
 
 from core.redis_client import redis_client
 from database.connection import SessionLocal
-from database.models import Asset, HistoricDailyClose, Holding, Trade, Transfer
+from database.models import Asset, HistoricDailyClose, Holding, Trade, Transfer, User
 from services.analytics.historic_prices import PRICE_MAX_GAP
 from services.analytics.symbols import USD_QUOTE_ASSETS
 
@@ -751,18 +751,25 @@ async def ensure_user_closes_async(user_id: int, extra: Iterable[Need] = (), cli
 
 # ── After the closes changed ────────────────────────────────────────────────
 
-def reprice_user(user_id: int, wait: bool = True) -> bool:
+def reprice_user(user_id: int, wait: bool = True, new_closes: bool = True) -> bool:
     """Replay one user's ledger with the prices now stored: realized P&L is
     rewritten and, for a ledger-mode account, the holdings rebuilt. Blocking;
     uses its own session and takes the ledger lock.
 
     `wait=False` does not queue behind a ledger write of that user that is in
-    progress: it returns False, having done nothing. True otherwise."""
-    from core.cache import bump_user_version
+    progress: it returns False, having done nothing. True otherwise.
+
+    The user's cached results are dropped when a trade or holding changed.
+    With `new_closes` (closes that price this history have just been stored)
+    they are dropped in any case: invested capital, fees and the growth rate
+    are valued with those closes when they are read, so they can change while
+    every stored row stays as it is."""
     from services.ledger.holdings import (
-        _LEDGER_LOCK_NAMESPACE, apply_trade_list_change, holdings_mode, take_ledger_lock,
+        _LEDGER_LOCK_NAMESPACE, LedgerReplay, apply_trade_list_change, holdings_mode, publish_change,
+        take_ledger_lock,
     )
 
+    replay = LedgerReplay()
     db = SessionLocal()
     try:
         if wait:
@@ -773,14 +780,15 @@ def reprice_user(user_id: int, wait: bool = True) -> bool:
         ).scalar():
             db.rollback()
             return False
-        apply_trade_list_change(db, user_id, holdings_mode(db, user_id))
+        apply_trade_list_change(db, user_id, holdings_mode(db, user_id), replay)
         db.commit()
     except Exception:
         db.rollback()
         raise
     finally:
         db.close()
-    bump_user_version(user_id)
+    if replay.wrote or new_closes:
+        publish_change(user_id, replay)
     return True
 
 
@@ -843,20 +851,24 @@ def affected_users(db: Session, asset_id: int, first_day: date, last_day: date,
     start = datetime.combine(first_day, time.min) + timedelta(days=1) - PRICE_MAX_GAP
     end = datetime.combine(last_day, time.min) + timedelta(days=1) + PRICE_MAX_GAP
     symbol = db.query(Asset.symbol).filter(Asset.id == asset_id).scalar()
-    found = set()
-    queries = [
-        db.query(Trade.user_id).filter(
-            Trade.quote_asset_id == asset_id, Trade.executed_at >= start, Trade.executed_at <= end),
-        db.query(Transfer.user_id).filter(
-            Transfer.asset_id == asset_id, Transfer.status == "completed", Transfer.usd_value.is_(None),
-            Transfer.occurred_at >= start, Transfer.occurred_at <= end),
+    # Asked per user (EXISTS), not as DISTINCT user_id over the matching rows:
+    # for that the planner walks the (user_id, executed_at) index of every
+    # chunk, whatever the window.
+    conditions = [
+        exists().where(
+            Trade.user_id == User.id, Trade.quote_asset_id == asset_id,
+            Trade.executed_at >= start, Trade.executed_at <= end),
+        exists().where(
+            Transfer.user_id == User.id, Transfer.asset_id == asset_id, Transfer.status == "completed",
+            Transfer.usd_value.is_(None), Transfer.occurred_at >= start, Transfer.occurred_at <= end),
     ]
     if symbol:
-        queries.append(db.query(Trade.user_id).filter(
-            Trade.commission_asset == symbol, Trade.commission > 0,
+        conditions.append(exists().where(
+            Trade.user_id == User.id, Trade.commission_asset == symbol, Trade.commission > 0,
             Trade.executed_at >= start, Trade.executed_at <= end))
-    for query in queries:
-        found.update(user_id for (user_id,) in query.distinct().all())
+    found = set()
+    for condition in conditions:
+        found.update(user_id for (user_id,) in db.query(User.id).filter(condition).all())
     found.discard(except_user)
     return sorted(found)
 

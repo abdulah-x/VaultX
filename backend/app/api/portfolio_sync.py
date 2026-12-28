@@ -4,6 +4,7 @@ Automatically sync Binance portfolio data with local database
 """
 from fastapi import APIRouter, Depends
 from fastapi.concurrency import run_in_threadpool
+from sqlalchemy import func
 from sqlalchemy.orm import Session
 from sqlalchemy.exc import IntegrityError
 from typing import Dict, Any, List, Optional
@@ -16,12 +17,15 @@ from binance.exceptions import BinanceAPIException
 from core.dependencies import get_db, get_current_active_user, require_not_guest
 from core.errors import APIError, DatabaseError, ExternalAPIError
 from core.audit import log_audit_event
-from core.cache import bump_user_version
 from core.decimal_utils import stringify_decimals
-from database.models import User, Holding, Asset
+from database.models import User, Holding, Asset, Trade
 from services.binance.client import get_user_connection, raw_redis, release_db, run_sync, utcnow_naive
 from services.binance.account import get_balances
 from services.analytics.valuation import load_positions, summarize_positions, unpriced_fields
+from services.ledger.holdings import (
+    LedgerReplay, as_stored, history_basis, publish_change, replay_positions, set_figures, take_ledger_lock,
+    unrealized_percentage,
+)
 from services.ledger.transfers import import_binance_transfers
 from services.scheduler.locks import UserSyncBusyError, user_sync_guard
 
@@ -118,16 +122,17 @@ def usd_price(asset: str, tickers: Dict[str, Decimal]) -> Optional[Decimal]:
     return None
 
 
-def apply_balance_to_holding(holding, total_qty: Decimal, free_qty: Decimal,
-                             locked_qty: Decimal, price: Optional[Decimal]) -> None:
-    """Set a holding to the balance Binance reports, keeping its cost basis coherent.
+def balance_figures(old_qty: Decimal, old_cost: Decimal, total_qty: Decimal, free_qty: Decimal,
+                    locked_qty: Decimal, price: Optional[Decimal]) -> Dict[str, Optional[Decimal]]:
+    """The columns of a holding of `old_qty` at a cost of `old_cost` once it is
+    set to the balance Binance reports, keeping its cost basis coherent.
+    Exact values: `holdings.set_figures` rounds them to what is stored.
 
     A balance sync sees quantities, not the trades or transfers behind them, so
     the cost basis first follows this rule. It is the final basis only for an
-    asset the account's history says nothing about: straight after the
-    balances are applied, `services/ledger/holdings.apply_history_cost_basis`
-    replaces it with the basis the recorded trades and transfers give (see
-    that module's docstring), wherever they give one.
+    asset the account's history says nothing about: for any other the sync
+    replaces it with the basis the recorded trades and transfers give
+    (`services/ledger/holdings.history_basis`; see that module's docstring).
 
     - quantity fell: cost falls in proportion (average cost unchanged). Whatever
       left the account took its share of the cost with it.
@@ -142,11 +147,8 @@ def apply_balance_to_holding(holding, total_qty: Decimal, free_qty: Decimal,
     price is unknown rather than computed against a missing number.
     """
     zero = Decimal('0')
-    old_qty = holding.total_quantity or zero
-    old_cost = holding.total_cost_usd or zero
-
     if total_qty <= 0:
-        total_qty = zero
+        total_qty = free_qty = locked_qty = zero
         new_cost = zero
     elif old_qty > 0 and old_cost <= 0 and price is not None:
         new_cost = total_qty * price
@@ -161,31 +163,25 @@ def apply_balance_to_holding(holding, total_qty: Decimal, free_qty: Decimal,
     else:
         new_cost = old_cost
 
-    holding.total_quantity = total_qty
-    holding.available_quantity = free_qty if total_qty > 0 else zero
-    holding.locked_quantity = locked_qty if total_qty > 0 else zero
-    holding.total_cost_usd = new_cost
-    holding.average_cost_usd = (new_cost / total_qty) if total_qty > 0 else zero
-    holding.current_price_usd = price
-
     if total_qty == 0:
-        holding.current_value_usd = zero
-        holding.unrealized_pnl_usd = zero
-        holding.unrealized_pnl_percentage = None
+        value, unrealized, percentage = zero, zero, None
     elif price is None:
-        holding.current_value_usd = None
-        holding.unrealized_pnl_usd = None
-        holding.unrealized_pnl_percentage = None
+        value = unrealized = percentage = None
     else:
         value = total_qty * price
         unrealized = value - new_cost
-        holding.current_value_usd = value
-        holding.unrealized_pnl_usd = unrealized
-        percentage = (unrealized / new_cost * 100) if new_cost > 0 else None
-        # DECIMAL(10,4) column: a percentage it cannot hold is stored as unknown.
-        if percentage is not None and abs(percentage) >= Decimal('1000000'):
-            percentage = None
-        holding.unrealized_pnl_percentage = percentage
+        percentage = unrealized_percentage(unrealized, new_cost)
+    return {
+        "total_quantity": total_qty,
+        "available_quantity": free_qty,
+        "locked_quantity": locked_qty,
+        "total_cost_usd": new_cost,
+        "average_cost_usd": (new_cost / total_qty) if total_qty > 0 else zero,
+        "current_price_usd": price,
+        "current_value_usd": value,
+        "unrealized_pnl_usd": unrealized,
+        "unrealized_pnl_percentage": percentage,
+    }
 
 
 def set_sync_status(db: Session, user_id: int, **fields) -> None:
@@ -273,8 +269,10 @@ class AdvancedPortfolioSync:
 
             processed_assets = self._process_assets(binance_balances, prices)
 
+            replay = LedgerReplay()
+
             def write_results():
-                results = self._update_portfolio_database(user_id, processed_assets, db)
+                results = self._update_portfolio_database(user_id, processed_assets, db, replay)
                 finished_at = utcnow_naive()
                 set_sync_status(
                     db, user_id, last_sync_at=finished_at, last_sync_status="success",
@@ -287,7 +285,9 @@ class AdvancedPortfolioSync:
                 sync_results, sync_end_time = await run_in_threadpool(write_results)
             finally:
                 # Holdings may have been committed even if the status update failed.
-                await run_in_threadpool(bump_user_version, user_id)
+                # The replay is of trades and transfers, which a sync does not
+                # change, so what it found holds whatever happened here.
+                await run_in_threadpool(publish_change, user_id, replay)
             sync_duration = (sync_end_time - sync_start_time).total_seconds()
 
             logger.info(f"✅ Portfolio sync completed for user {user_id} in {sync_duration:.2f}s")
@@ -382,19 +382,33 @@ class AdvancedPortfolioSync:
 
         return processed
 
-    def _update_portfolio_database(self, user_id: int, assets: List[Dict], db: Session) -> Dict[str, Any]:
-        """Apply the synced balances to the user's holdings (see apply_balance_to_holding)."""
+    def _update_portfolio_database(self, user_id: int, assets: List[Dict], db: Session,
+                                   replay: Optional[LedgerReplay] = None) -> Dict[str, Any]:
+        """Set the user's holdings to the synced balances, each with its final
+        cost basis: the history's where it gives one, else the rule of
+        `balance_figures`. A holding is written at most once, and not at all
+        when nothing about it changed.
+
+        The history is replayed BEFORE the holdings are locked, because the
+        replay takes most of the time and an order fill waits on those locks.
+        What it reads cannot change in between unnoticed: manual and CSV
+        writes and repricing wait on the ledger lock taken here, imports and
+        other syncs on the caller's `user_sync_guard`, and a fill, which only
+        ever adds trades, is seen by counting them once the holdings are
+        locked (then the history is replayed again).
+        """
+        replay = replay if replay is not None else LedgerReplay()
         try:
-            updated_count = 0
-            created_count = 0
-            zeroed_count = 0
+            take_ledger_lock(db, user_id)
 
             symbols = [asset_data['asset'] for asset_data in assets]
             existing_assets = db.query(Asset).filter(Asset.symbol.in_(symbols)).all() if symbols else []
-            asset_by_symbol = {a.symbol: a for a in existing_assets}
+            asset_id_by_symbol = {a.symbol: a.id for a in existing_assets}
             for symbol in symbols:
-                if symbol not in asset_by_symbol:
-                    asset_by_symbol[symbol] = get_or_create_asset(db, symbol)
+                if symbol not in asset_id_by_symbol:
+                    asset_id_by_symbol[symbol] = get_or_create_asset(db, symbol).id
+
+            replayed_trades = self._replay_history(user_id, db, replay)
 
             # Every holding of the user, not only the synced assets: one that is
             # no longer in the account has to be zeroed. with_for_update() makes
@@ -403,67 +417,32 @@ class AdvancedPortfolioSync:
             existing_holdings = db.query(Holding).filter(
                 Holding.user_id == user_id
             ).with_for_update().all()
-            holding_by_asset_id = {h.asset_id: h for h in existing_holdings}
-            synced_asset_ids = set()
+            if replayed_trades is not None and replayed_trades != self._trade_count(user_id, db):
+                self._replay_history(user_id, db, replay)
 
-            for asset_data in assets:
-                asset = asset_by_symbol[asset_data['asset']]
-                synced_asset_ids.add(asset.id)
-                balance = (
-                    asset_data['total_amount'], asset_data['free_amount'],
-                    asset_data['locked_amount'], asset_data['price_usd'],
-                )
-
-                existing = holding_by_asset_id.get(asset.id)
-                if existing:
-                    apply_balance_to_holding(existing, *balance)
-                    updated_count += 1
-                    continue
-
-                # with_for_update() only locks rows that exist, so this sync and
-                # a concurrent order fill can both try to insert the first
-                # holding for an asset. UNIQUE(user_id, asset_id) turns the
-                # loser into an IntegrityError; the SAVEPOINT confines it to
-                # this insert and the winner's row is updated instead.
-                new_holding = Holding(
-                    user_id=user_id,
-                    asset_id=asset.id,
-                    total_quantity=Decimal('0'),
-                    available_quantity=Decimal('0'),
-                    locked_quantity=Decimal('0'),
-                    average_cost_usd=Decimal('0'),
-                    total_cost_usd=Decimal('0'),
-                )
-                apply_balance_to_holding(new_holding, *balance)
-                try:
-                    with db.begin_nested():
-                        db.add(new_holding)
-                        db.flush()
-                except IntegrityError:
-                    winner = (
-                        db.query(Holding)
-                        .filter(Holding.user_id == user_id, Holding.asset_id == asset.id)
-                        .with_for_update()
-                        .first()
+            def write(positions):
+                # Inside a SAVEPOINT: the balances are what the sync is for, so
+                # if a cost basis from the history cannot be stored they are
+                # still committed with the basis `balance_figures` gives them.
+                with db.begin_nested():
+                    result = self._write_balances(
+                        user_id, assets, asset_id_by_symbol, existing_holdings, positions, db
                     )
-                    apply_balance_to_holding(winner, *balance)
-                created_count += 1
+                    db.flush()
+                return result
 
-            for holding in existing_holdings:
-                if holding.asset_id in synced_asset_ids:
-                    continue
-                if (holding.total_quantity or Decimal('0')) != 0:
-                    apply_balance_to_holding(holding, Decimal('0'), Decimal('0'), Decimal('0'), None)
-                    zeroed_count += 1
-
-            cost_basis = self._apply_history_cost_basis(user_id, db)
+            if replay.positions is None:
+                results = write(None)
+            else:
+                try:
+                    results = write(replay.positions)
+                except Exception as e:
+                    self._basis_not_applied(user_id, e)
+                    results = write(None)
             db.commit()
 
             return {
-                "updated_assets": updated_count,
-                "created_assets": created_count,
-                "zeroed_assets": zeroed_count,
-                "cost_basis": cost_basis,
+                **results,
                 "total_processed": len(assets),
                 "total_value_usd": str(sum((a['value_usd'] for a in assets if a['value_usd'] is not None), Decimal('0')))
             }
@@ -473,25 +452,112 @@ class AdvancedPortfolioSync:
             raise e
 
     @staticmethod
-    def _apply_history_cost_basis(user_id: int, db: Session) -> Dict[str, Any]:
-        """Cost basis from the recorded trades and transfers, for the balances
-        just applied (`services/ledger/holdings.apply_history_cost_basis`).
+    def _basis_not_applied(user_id: int, error: Exception) -> None:
+        logger.warning("Cost basis from history not applied for user %s: %s", user_id, type(error).__name__)
 
-        Inside a SAVEPOINT: the balances are what the sync is for, so if this
-        step fails they are still committed, with the basis
-        `apply_balance_to_holding` gave them, and the result says so.
-        """
-        from services.ledger.holdings import apply_history_cost_basis, replay_positions
+    @staticmethod
+    def _trade_count(user_id: int, db: Session) -> int:
+        return db.query(func.count()).select_from(Trade).filter(Trade.user_id == user_id).scalar()
 
+    def _replay_history(self, user_id: int, db: Session, replay: LedgerReplay) -> Optional[int]:
+        """Replay the recorded trades and transfers into `replay.positions`.
+        Returns how many trades were replayed. When it fails, returns None and
+        leaves no positions (the sync goes on without them)."""
+        from api.trade_import import load_replay_rows
+
+        replay.begin(user_id)
         try:
             with db.begin_nested():
-                db.flush()
-                return {"applied": True, **apply_history_cost_basis(db, user_id, replay_positions(db, user_id))}
+                trades, rows = load_replay_rows(db, user_id)
+                replay.positions = replay_positions(db, user_id, rows)
+            return len(trades)
         except Exception as e:
-            logger.warning(
-                "Cost basis from history not applied for user %s: %s", user_id, type(e).__name__
+            self._basis_not_applied(user_id, e)
+            return None
+
+    @staticmethod
+    def _write_balances(user_id: int, assets: List[Dict], asset_id_by_symbol: Dict[str, int],
+                        existing_holdings: List[Holding], positions: Optional[Dict[str, List[Any]]],
+                        db: Session) -> Dict[str, Any]:
+        """Assign every balance to its holding. `positions` is the end state of
+        the history's replay, or None to go by the balances alone."""
+        zero = Decimal('0')
+        updated_count = created_count = zeroed_count = 0
+        from_history: List[str] = []
+        estimated: List[str] = []
+
+        def set_balance(holding: Holding, asset_data: Dict[str, Any]) -> None:
+            symbol, total, price = asset_data['asset'], asset_data['total_amount'], asset_data['price_usd']
+            figures = balance_figures(
+                holding.total_quantity or zero, holding.total_cost_usd or zero,
+                total, asset_data['free_amount'], asset_data['locked_amount'], price,
             )
-            return {"applied": False, "from_history": [], "estimated": []}
+            if positions is not None and as_stored(total) > 0:
+                basis = history_basis(
+                    symbol, positions, total, figures["total_cost_usd"], price,
+                    figures["current_value_usd"] is not None,
+                )
+                figures.update(basis.figures)
+                if basis.from_history:
+                    from_history.append(symbol)
+                if basis.estimated:
+                    estimated.append(symbol)
+            set_figures(holding, figures)
+
+        holding_by_asset_id = {h.asset_id: h for h in existing_holdings}
+        synced_asset_ids = set()
+        for asset_data in assets:
+            asset_id = asset_id_by_symbol[asset_data['asset']]
+            synced_asset_ids.add(asset_id)
+
+            existing = holding_by_asset_id.get(asset_id)
+            if existing:
+                set_balance(existing, asset_data)
+                updated_count += 1
+                continue
+
+            # with_for_update() only locks rows that exist, so this sync and
+            # a concurrent order fill can both try to insert the first
+            # holding for an asset. UNIQUE(user_id, asset_id) turns the
+            # loser into an IntegrityError; the SAVEPOINT confines it to
+            # this insert and the winner's row is updated instead.
+            named = len(from_history), len(estimated)
+            new_holding = Holding(user_id=user_id, asset_id=asset_id)
+            set_balance(new_holding, asset_data)
+            try:
+                with db.begin_nested():
+                    db.add(new_holding)
+                    db.flush()
+            except IntegrityError:
+                winner = (
+                    db.query(Holding)
+                    .filter(Holding.user_id == user_id, Holding.asset_id == asset_id)
+                    .with_for_update()
+                    .first()
+                )
+                del from_history[named[0]:], estimated[named[1]:]
+                set_balance(winner, asset_data)
+            created_count += 1
+
+        for holding in existing_holdings:
+            if holding.asset_id in synced_asset_ids:
+                continue
+            if (holding.total_quantity or zero) != 0:
+                set_figures(holding, balance_figures(
+                    holding.total_quantity, holding.total_cost_usd or zero, zero, zero, zero, None,
+                ))
+                zeroed_count += 1
+
+        return {
+            "updated_assets": updated_count,
+            "created_assets": created_count,
+            "zeroed_assets": zeroed_count,
+            "cost_basis": {
+                "applied": positions is not None,
+                "from_history": sorted(from_history),
+                "estimated": sorted(estimated),
+            },
+        }
 
 
 # Global sync service instance (stateless: the client is resolved per call)

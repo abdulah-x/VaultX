@@ -21,7 +21,6 @@ from pydantic import BaseModel, Field
 from sqlalchemy.orm import Session
 
 from core.audit import log_audit_event
-from core.cache import bump_user_version
 from core.decimal_utils import stringify_decimals
 from core.dependencies import enforce_rate_limit, get_current_active_user, get_db, require_not_guest
 from core.errors import APIError, ExternalAPIError, ValidationError
@@ -84,14 +83,6 @@ def _audit(db: Session, user_id: int, action: str, description: str, transfer_id
 
 def _describe(transfer: Dict[str, Any]) -> str:
     return f"{transfer['direction']} {transfer['amount']} {transfer['asset']}"
-
-
-def _changed(user_id: int) -> None:
-    """A transfer moves cost basis, realized P&L and the growth rate: drop the user's cached results."""
-    try:
-        bump_user_version(user_id)
-    except Exception as e:
-        logger.warning("Could not invalidate cached results for user %s: %s", user_id, type(e).__name__)
 
 
 @router.get("/transfers", response_model=Dict[str, Any])
@@ -178,8 +169,6 @@ async def import_transfers(
             entity_type="user", entity_id=user_id, success=result["status"] in ("success", "partial"),
             error_message=", ".join(result["unavailable"]) or None,
         )
-        if result["imported"] or result["updated"]:
-            _changed(user_id)
 
     await run_in_threadpool(record)
     if result["status"] == "unavailable":
@@ -214,7 +203,6 @@ def create_manual_transfer(
     transfer, holdings = ledger.create_manual_transfer(
         db, user_id, ledger.normalize_transfer(payload.model_dump()), allow_duplicate=payload.allow_duplicate
     )
-    _changed(user_id)
     _audit(db, user_id, "manual_transfer_create", f"Manual transfer: {_describe(transfer)}", transfer["id"])
     # After the response: fetch the asset's daily closes when the transfer has
     # no USD value yet, and value the history again if any arrived.
@@ -237,7 +225,6 @@ def update_manual_transfer(
         db, user_id, transfer_id, ledger.normalize_transfer(payload.model_dump()),
         allow_duplicate=payload.allow_duplicate,
     )
-    _changed(user_id)
     _audit(db, user_id, "manual_transfer_update", f"Manual transfer {transfer_id} changed: {_describe(transfer)}", transfer_id)
     background_tasks.add_task(refresh_after_write, user_id)
     return stringify_decimals({"success": True, "transfer": transfer, "holdings": holdings})
@@ -253,6 +240,5 @@ def delete_manual_transfer(
     user_id = current_user.id
     enforce_rate_limit("ledger_transfer_write", user_id, TRANSFER_WRITES_PER_MINUTE, 60)
     transfer, holdings = ledger.delete_manual_transfer(db, user_id, transfer_id)
-    _changed(user_id)
     _audit(db, user_id, "manual_transfer_delete", f"Manual transfer {transfer_id} deleted: {_describe(transfer)}", transfer_id)
     return stringify_decimals({"success": True, "deleted": transfer, "holdings": holdings})

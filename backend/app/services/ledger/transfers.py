@@ -21,7 +21,7 @@ The replayed P&L (`api/advanced_pnl.py`), invested capital and the growth rate
 (`services/analytics/irr.py`) read the same transfers. For an exchange-mode
 account the holdings stay what the balance sync wrote: a sync prices a balance
 increase at the market price of the moment it runs
-(`portfolio_sync.apply_balance_to_holding`), not at the deposit's value.
+(`portfolio_sync.balance_figures`), not at the deposit's value.
 The tax export (`api/exports.py`) still reads transfers live from Binance.
 
 Binance. `GET /sapi/v1/capital/deposit/hisrec` and
@@ -47,7 +47,7 @@ import re
 import uuid
 from datetime import datetime, timedelta, timezone
 from decimal import Decimal, InvalidOperation
-from typing import Any, Callable, Dict, List, Optional, Tuple
+from typing import TYPE_CHECKING, Any, Callable, Dict, List, Optional, Tuple
 
 from sqlalchemy import func
 from sqlalchemy.dialects.postgresql import insert as pg_insert
@@ -56,6 +56,9 @@ from sqlalchemy.orm import Session
 from core.errors import APIError, NotFoundError, ValidationError
 from database.models import Asset, Transfer
 from services.ledger.import_runs import KIND_TRANSFERS, last_import_run, record_import_run
+
+if TYPE_CHECKING:
+    from services.ledger.holdings import LedgerReplay
 
 logger = logging.getLogger(__name__)
 
@@ -244,7 +247,8 @@ def _usd_values(db: Session, records: List[Dict[str, Any]]) -> None:
         record["usd_value"] = value.quantize(QUANTUM) if value is not None and value <= MAX_AMOUNT else None
 
 
-def store_binance_transfers(db: Session, user_id: int, records: List[Dict[str, Any]]) -> Dict[str, int]:
+def store_binance_transfers(db: Session, user_id: int, records: List[Dict[str, Any]],
+                            replay: Optional["LedgerReplay"] = None) -> Dict[str, int]:
     """Upsert records built by `deposit_record` / `withdrawal_record`. Blocking; commits.
 
     Returns {"imported", "updated", "unchanged"}. A stored row is updated only
@@ -252,7 +256,9 @@ def store_binance_transfers(db: Session, user_id: int, records: List[Dict[str, A
     changed, the realized P&L of the user's trades is recomputed in the same
     transaction. Holdings are never rebuilt here: an account that imports from
     an exchange follows its balances in quantity; their cost basis follows the
-    history (`holdings.apply_history_cost_basis`).
+    history (`holdings.apply_history_cost_basis`). `replay`, when given, is
+    filled in for `holdings.publish_change`, which the caller owes the user
+    when anything was stored or changed.
     """
     from api.portfolio_sync import get_or_create_asset
     from api.trade_import import recompute_realized_pnl
@@ -324,8 +330,12 @@ def store_binance_transfers(db: Session, user_id: int, records: List[Dict[str, A
         if counts["imported"] or counts["updated"]:
             db.flush()
             positions: Dict[str, List[Any]] = {}
+            if replay is not None:
+                replay.begin(user_id)
             recompute_realized_pnl(db, user_id, positions=positions)
             apply_history_cost_basis(db, user_id, positions)
+            if replay is not None:
+                replay.positions = positions
         db.commit()
         return counts
     except Exception:
@@ -370,8 +380,8 @@ async def import_binance_transfers(db: Session, user_id: int, connection,
     cached results when anything was stored or changed (it moves cost basis).
     """
     from fastapi.concurrency import run_in_threadpool
-    from core.cache import bump_user_version
     from services.binance.client import release_db, run_sync
+    from services.ledger.holdings import LedgerReplay, publish_change
 
     started_at = utcnow_naive()
     end = _naive_utc(end) or started_at
@@ -425,17 +435,15 @@ async def import_binance_transfers(db: Session, user_id: int, connection,
                 user_id, [(r["asset"], r["occurred_at"]) for r in records], client
             )
             result["historic_prices"] = price_report
-            result.update(await run_in_threadpool(store_binance_transfers, db, user_id, records))
+            replay = LedgerReplay()
+            result.update(await run_in_threadpool(store_binance_transfers, db, user_id, records, replay))
             if result["unavailable"]:
                 result["status"] = "partial"
             if price_report.get("stored_days") and not (result["imported"] or result["updated"]):
                 # Nothing new, but prices that were missing have arrived.
                 await run_in_threadpool(daily_closes.reprice_user, user_id)
             if result["imported"] or result["updated"]:
-                try:
-                    await run_in_threadpool(bump_user_version, user_id)
-                except Exception as e:
-                    logger.warning("Could not invalidate cached results for user %s: %s", user_id, type(e).__name__)
+                await run_in_threadpool(publish_change, user_id, replay)
     except Exception as e:
         logger.error("Transfer import failed for user %s: %s: %s", user_id, type(e).__name__, e)
         result["status"] = "failed"
@@ -715,10 +723,14 @@ def create_manual_transfer(db: Session, user_id: int, data: Dict[str, Any],
                            allow_duplicate: bool = False) -> Tuple[Dict[str, Any], Dict[str, Any]]:
     """Store one hand-entered transfer and replay the ledger. Blocking; commits.
 
-    Returns (the transfer, what happened to the holdings: `HoldingsMode.describe`).
+    Drops the user's cached results. Returns (the transfer, what happened to
+    the holdings: `HoldingsMode.describe`).
     """
-    from services.ledger.holdings import apply_trade_list_change, holdings_mode, take_ledger_lock
+    from services.ledger.holdings import (
+        LedgerReplay, apply_trade_list_change, holdings_mode, publish_change, take_ledger_lock,
+    )
 
+    replay = LedgerReplay()
     try:
         take_ledger_lock(db, user_id)
         mode = holdings_mode(db, user_id)
@@ -735,19 +747,23 @@ def create_manual_transfer(db: Session, user_id: int, data: Dict[str, Any],
         db.add(transfer)
         db.flush()
         payload = _payload(transfer, symbol)
-        holdings = _holdings_note(apply_trade_list_change(db, user_id, mode))
+        holdings = _holdings_note(apply_trade_list_change(db, user_id, mode, replay))
         db.commit()
-        return payload, holdings
     except Exception:
         db.rollback()
         raise
+    publish_change(user_id, replay)
+    return payload, holdings
 
 
 def update_manual_transfer(db: Session, user_id: int, transfer_id: int, data: Dict[str, Any],
                            allow_duplicate: bool = False) -> Tuple[Dict[str, Any], Dict[str, Any]]:
     """Replace every field of a manual transfer and replay the ledger. Blocking; commits."""
-    from services.ledger.holdings import apply_trade_list_change, holdings_mode, take_ledger_lock
+    from services.ledger.holdings import (
+        LedgerReplay, apply_trade_list_change, holdings_mode, publish_change, take_ledger_lock,
+    )
 
+    replay = LedgerReplay()
     try:
         take_ledger_lock(db, user_id)
         mode = holdings_mode(db, user_id)
@@ -758,18 +774,22 @@ def update_manual_transfer(db: Session, user_id: int, transfer_id: int, data: Di
                 _refuse_duplicate(db, user_id, transfer)
         db.flush()
         payload = _payload(transfer, symbol)
-        holdings = _holdings_note(apply_trade_list_change(db, user_id, mode))
+        holdings = _holdings_note(apply_trade_list_change(db, user_id, mode, replay))
         db.commit()
-        return payload, holdings
     except Exception:
         db.rollback()
         raise
+    publish_change(user_id, replay)
+    return payload, holdings
 
 
 def delete_manual_transfer(db: Session, user_id: int, transfer_id: int) -> Tuple[Dict[str, Any], Dict[str, Any]]:
     """Delete a manual transfer and replay the ledger. Blocking; commits."""
-    from services.ledger.holdings import apply_trade_list_change, holdings_mode, take_ledger_lock
+    from services.ledger.holdings import (
+        LedgerReplay, apply_trade_list_change, holdings_mode, publish_change, take_ledger_lock,
+    )
 
+    replay = LedgerReplay()
     try:
         take_ledger_lock(db, user_id)
         mode = holdings_mode(db, user_id)
@@ -778,9 +798,10 @@ def delete_manual_transfer(db: Session, user_id: int, transfer_id: int) -> Tuple
         payload = _payload(transfer, symbol)
         db.delete(transfer)
         db.flush()
-        holdings = _holdings_note(apply_trade_list_change(db, user_id, mode))
+        holdings = _holdings_note(apply_trade_list_change(db, user_id, mode, replay))
         db.commit()
-        return payload, holdings
     except Exception:
         db.rollback()
         raise
+    publish_change(user_id, replay)
+    return payload, holdings

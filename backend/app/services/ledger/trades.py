@@ -43,11 +43,10 @@ from sqlalchemy.orm import Session, aliased
 
 from api.portfolio_sync import get_or_create_asset
 from api.trade_import import SymbolSplitError, UNKNOWN_ORDER_TYPE, split_symbol
-from core.cache import bump_user_version
 from core.errors import APIError, NotFoundError, ValidationError
 from database.models import Asset, Trade
 from services.ledger.holdings import (
-    MANUAL_SOURCES, apply_trade_list_change, holdings_mode, take_ledger_lock,
+    MANUAL_SOURCES, LedgerReplay, apply_trade_list_change, holdings_mode, publish_change, take_ledger_lock,
 )
 
 logger = logging.getLogger(__name__)
@@ -634,13 +633,6 @@ def _trade_columns(trade: TradeInput, stored_key: str, source: str, asset_ids: D
     }
 
 
-def _bump(user_id: int) -> None:
-    try:
-        bump_user_version(user_id)
-    except Exception as e:  # the write is committed; a stale cache must not undo that
-        logger.warning("Could not invalidate cached results for user %s: %s", user_id, type(e).__name__)
-
-
 def _uncovered_sell_warnings(payloads: List[Dict[str, Any]]) -> List[str]:
     if any(p["side"] == "SELL" and p["realized_pnl_usd"] is None for p in payloads):
         return [
@@ -658,6 +650,7 @@ def import_trades(db: Session, user_id: int, trades: List[TradeInput], source: s
     result says what would be. Blocking: call from a worker thread.
     """
     wrote = False
+    replay = LedgerReplay()
     try:
         take_ledger_lock(db, user_id)
         mode = holdings_mode(db, user_id)
@@ -700,7 +693,7 @@ def import_trades(db: Session, user_id: int, trades: List[TradeInput], source: s
         for chunk in _chunks(rows, _INSERT_CHUNK):
             trade_ids.extend(row[0] for row in db.execute(statement, chunk).all())
 
-        result["holdings"] = apply_trade_list_change(db, user_id, mode)
+        result["holdings"] = apply_trade_list_change(db, user_id, mode, replay)
         result["trade_ids"] = trade_ids
         result["trades"] = load_trade_payloads(db, user_id, trade_ids[:50])
         db.commit()
@@ -716,7 +709,7 @@ def import_trades(db: Session, user_id: int, trades: List[TradeInput], source: s
         raise
     finally:
         if wrote:
-            _bump(user_id)
+            publish_change(user_id, replay)
 
 
 def create_manual_trade(db: Session, user_id: int, trade: TradeInput, allow_duplicate: bool = False) -> Dict[str, Any]:
@@ -751,6 +744,7 @@ def update_manual_trade(db: Session, user_id: int, trade_id: int, trade: TradeIn
                         allow_duplicate: bool = False) -> Dict[str, Any]:
     """Replace every field of a manual/CSV trade. Blocking."""
     wrote = False
+    replay = LedgerReplay()
     try:
         take_ledger_lock(db, user_id)
         mode = holdings_mode(db, user_id)
@@ -769,7 +763,7 @@ def update_manual_trade(db: Session, user_id: int, trade_id: int, trade: TradeIn
             setattr(stored, name, value)
         db.flush()
 
-        holdings = apply_trade_list_change(db, user_id, mode)
+        holdings = apply_trade_list_change(db, user_id, mode, replay)
         payloads = load_trade_payloads(db, user_id, [trade_id])
         db.commit()
         wrote = True
@@ -787,12 +781,13 @@ def update_manual_trade(db: Session, user_id: int, trade_id: int, trade: TradeIn
         raise
     finally:
         if wrote:
-            _bump(user_id)
+            publish_change(user_id, replay)
 
 
 def delete_manual_trade(db: Session, user_id: int, trade_id: int) -> Dict[str, Any]:
     """Delete a manual/CSV trade and re-derive everything that depended on it. Blocking."""
     wrote = False
+    replay = LedgerReplay()
     try:
         take_ledger_lock(db, user_id)
         mode = holdings_mode(db, user_id)
@@ -800,7 +795,7 @@ def delete_manual_trade(db: Session, user_id: int, trade_id: int) -> Dict[str, A
         deleted = load_trade_payloads(db, user_id, [trade_id])
         db.delete(stored)
         db.flush()
-        holdings = apply_trade_list_change(db, user_id, mode)
+        holdings = apply_trade_list_change(db, user_id, mode, replay)
         db.commit()
         wrote = True
         return {"deleted": deleted[0] if deleted else {"id": trade_id}, "holdings": holdings}
@@ -809,7 +804,7 @@ def delete_manual_trade(db: Session, user_id: int, trade_id: int) -> Dict[str, A
         raise
     finally:
         if wrote:
-            _bump(user_id)
+            publish_change(user_id, replay)
 
 
 def update_trade_notes(db: Session, user_id: int, trade_id: int, notes: Optional[str]) -> Dict[str, Any]:
@@ -828,5 +823,5 @@ def update_trade_notes(db: Session, user_id: int, trade_id: int, notes: Optional
     except Exception:
         db.rollback()
         raise
-    _bump(user_id)
+    publish_change(user_id)
     return {"trade": payloads[0] if payloads else None}

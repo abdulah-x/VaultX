@@ -333,6 +333,30 @@ def replayed_costed_quantities(
         return costed
 
 
+def seed_costed_quantities(user_id: int, version: int, positions: Dict[str, List[Any]]) -> bool:
+    """Store what `replayed_costed_quantities` would compute, from the end
+    `positions` of a replay a write has just made, under the data version that
+    write's `bump_user_version` produced. Call it after that bump. `version`
+    is `user_version` as it was BEFORE the write read the history.
+
+    Stored only when exactly one bump has happened since then, the write's
+    own. Any other change to the user's data that the replay may have missed
+    either was bumped in between (then the count is off and nothing is stored)
+    or will be bumped later (then what is stored here becomes unreachable, as
+    every cached result does)."""
+    from api.trade_import import POSITION_QTY
+
+    key = named_key(trade_key_template(user_id, None), _COSTED_QUANTITIES)
+    if version < 0 or not key.startswith(f"u:{int(user_id)}:v{version + 1}:"):
+        return False
+    return cache_set(
+        key,
+        [[symbol, str(position[POSITION_QTY])] for symbol, position in positions.items()
+         if symbol and position[POSITION_QTY] > 0],
+        COSTED_QUANTITIES_TTL_SECONDS,
+    )
+
+
 def estimated_basis_symbols(
     db: Session, user_id: int, held: Dict[str, Decimal], history: Optional["AccountHistory"] = None
 ) -> set:

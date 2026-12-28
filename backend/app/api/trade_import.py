@@ -20,7 +20,6 @@ from binance.exceptions import BinanceAPIException
 from core.dependencies import enforce_rate_limit, get_db, get_current_active_user, rate_limited, require_not_guest
 from core.errors import APIError, DatabaseError, ExternalAPIError, ValidationError
 from core.audit import log_audit_event
-from core.cache import bump_user_version
 from core.decimal_utils import stringify_decimals
 from services.analytics.trade_stats import average_holding_times, fee_breakdown, win_rate
 from services.analytics.historic_prices import PRICE_MAX_GAP, HistoricPrices
@@ -533,7 +532,7 @@ def load_replay_rows(db: Session, user_id: int,
 
 def recompute_realized_pnl(db: Session, user_id: int, symbols: Optional[set] = None,
                            usd_rate: Optional[Callable[[str, datetime], Optional[Decimal]]] = None,
-                           positions: Optional[Dict[str, List[Any]]] = None) -> None:
+                           positions: Optional[Dict[str, List[Any]]] = None) -> bool:
     """Set Trade.realized_pnl_usd on the user's trades by replaying all of them,
     together with the user's completed deposits and withdrawals.
 
@@ -547,11 +546,12 @@ def recompute_realized_pnl(db: Session, user_id: int, symbols: Optional[set] = N
 
     Does not touch the Holding table. `positions`, when given, receives the
     replay's end positions (see replay_realized_pnl); it is left empty when the
-    user has neither trades nor transfers.
+    user has neither trades nor transfers. Returns whether any trade row was
+    written: only those whose stored value differs are.
     """
     trades, rows = load_replay_rows(db, user_id)
     if not rows:
-        return
+        return False
     if usd_rate is None:
         usd_rate = history_usd_rate(db)
         # The replay asks for the quote asset's rate once per non-USD trade,
@@ -595,6 +595,7 @@ def recompute_realized_pnl(db: Session, user_id: int, symbols: Optional[set] = N
         for obj in list(db.identity_map.values()):
             if isinstance(obj, Trade):
                 db.expire(obj, ['realized_pnl_usd'])
+    return bool(ids)
 
 
 def candidate_symbols(exchange_symbols: Dict[str, Dict[str, Any]], assets: Iterable[str],
@@ -808,7 +809,10 @@ class TradeHistoryImporter:
         price differs. What ends up stored and the counts returned are those of
         handling the trades one at a time, in order.
         """
+        from services.ledger.holdings import LedgerReplay, apply_history_cost_basis, publish_change
+
         wrote = False
+        replay = LedgerReplay()
         try:
             imported_count = 0
             updated_count = 0
@@ -910,11 +914,12 @@ class TradeHistoryImporter:
             if imported_count or updated_count:
                 # An account that imports from an exchange follows its
                 # balances in quantity; its cost basis follows the history.
-                from services.ledger.holdings import apply_history_cost_basis
+                replay.begin(user_id)
                 positions: Dict[str, List[Any]] = {}
                 recompute_realized_pnl(db, user_id, positions=positions)
                 apply_history_cost_basis(db, user_id, positions)
                 db.commit()
+                replay.positions = positions  # only once they are what is stored
 
             return {
                 "imported_new": imported_count,
@@ -928,7 +933,7 @@ class TradeHistoryImporter:
             raise e
         finally:
             if wrote:
-                bump_user_version(user_id)
+                publish_change(user_id, replay)
 
 # Global trade importer instance (stateless: the client is resolved per call)
 trade_importer = TradeHistoryImporter()
@@ -1022,7 +1027,9 @@ async def refresh_historic_prices(
     )
     report = await run_sync(daily_closes.ensure_user_closes, user_id, (), None, True)
     # Always: closes another account's refresh stored count for this one too.
-    await run_in_threadpool(daily_closes.reprice_user, user_id)
+    await run_in_threadpool(
+        daily_closes.reprice_user, user_id, new_closes=bool(report.get("stored_days"))
+    )
     background_tasks.add_task(daily_closes.reprice_pending)
     return {"success": True, "historic_prices": report, "recomputed": True}
 
