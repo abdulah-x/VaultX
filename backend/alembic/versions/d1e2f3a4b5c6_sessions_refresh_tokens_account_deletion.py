@@ -140,8 +140,10 @@ def upgrade() -> None:
                 f'NOT creating the unique index {unique_name}: users.{column} has '
                 f'{len(duplicates)} value(s) that differ only by letter case: {listing}. '
                 f'The non-unique {plain_name} stays in place and case-insensitive uniqueness '
-                f'of users.{column} is still enforced by the application only. Merge or rename '
-                f'those accounts, then run: '
+                f'of users.{column} is still enforced by the application only. '
+                f'`python -m core.case_duplicates` reports those accounts and, with --apply, '
+                f'renames all but one of each group and creates the index. Or merge or rename '
+                f'them by hand, then run: '
                 f'CREATE UNIQUE INDEX {unique_name} ON users (lower({column})); '
                 f'DROP INDEX {plain_name};'
             )
