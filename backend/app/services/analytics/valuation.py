@@ -13,6 +13,15 @@ Holdings
     and its percentage, and from best/worst performer. Totals name the unpriced
     symbols and their cost basis instead of reporting them as a 100% loss.
 
+    Cost basis: a ledger-mode holding is the end position of the shared replay
+    (`api/trade_import.replay_realized_pnl`); an exchange-mode holding keeps
+    the synced quantity and takes its cost basis from that same replay
+    (`services/ledger/holdings.apply_history_cost_basis`). A holding whose
+    quantity the replay does not explain at a known cost (unrecorded deposits,
+    a partial import, a buy on a pair with no USD rate) carries an estimated
+    basis for that part. It stays in the totals, and the totals name it in
+    `cost_basis_estimated_assets` (`estimated_basis_symbols`).
+
 Trades
     `Trade.quote_quantity` and `Trade.price` are denominated in the pair's QUOTE
     asset. They are USD only for USD-stablecoin quotes; `QuoteConverter` turns
@@ -141,6 +150,9 @@ class Position:
     cost_basis: Decimal
     price: Optional[Decimal]
     price_source: Optional[str]  # "live" | "snapshot" | "stablecoin" | None
+    # The recorded trades and transfers do not explain the whole quantity at
+    # a known cost, so (part of) the cost basis is an estimate.
+    basis_estimated: bool = False
 
     @property
     def price_available(self) -> bool:
@@ -210,7 +222,11 @@ def _load_positions(
 
     positions = []
     live: Dict[int, Optional[Decimal]] = {}
-    for holding, asset, live_price in query.all():
+    rows = query.all()
+    estimated = estimated_basis_symbols(
+        db, user_id, {asset.symbol: holding.total_quantity or ZERO for holding, asset, _price in rows}
+    )
+    for holding, asset, live_price in rows:
         live[asset.id] = live_price if live_price is not None and live_price > 0 else None
         quantity = holding.total_quantity or ZERO
         average_cost = holding.average_cost_usd or ZERO
@@ -228,8 +244,59 @@ def _load_positions(
             cost_basis=cost_basis,
             price=price,
             price_source=source,
+            basis_estimated=asset.symbol in estimated,
         ))
     return positions, live
+
+
+# Quantity each asset's replay ends with at a known cost, cached per user and
+# data version (it depends on the history alone, not on current prices).
+_COSTED_QUANTITIES = "costed_quantities1"
+COSTED_QUANTITIES_TTL_SECONDS = 300
+
+
+def replayed_costed_quantities(db: Session, user_id: int) -> Dict[str, Decimal]:
+    """{asset symbol: quantity the user's trades and completed transfers leave
+    at a known cost} (the shared replay's end positions; positive only)."""
+    # The key is taken before the rows are read (see `trade_key_template`).
+    key = named_key(trade_key_template(user_id, None), _COSTED_QUANTITIES)
+    cached = cache_get(key)
+    if isinstance(cached, list):
+        try:
+            return {str(symbol): Decimal(quantity) for symbol, quantity in cached}
+        except (TypeError, ValueError, ArithmeticError) as e:
+            logger.warning("ignoring malformed cached costed quantities: %s", e)
+    # Imported here: api.trade_import and services.ledger import this module.
+    from api.trade_import import POSITION_QTY
+    from services.ledger.holdings import replay_positions
+
+    costed = {
+        symbol: position[POSITION_QTY]
+        for symbol, position in replay_positions(db, user_id).items()
+        if symbol and position[POSITION_QTY] > 0
+    }
+    cache_set(key, [[symbol, str(quantity)] for symbol, quantity in costed.items()], COSTED_QUANTITIES_TTL_SECONDS)
+    return costed
+
+
+def estimated_basis_symbols(db: Session, user_id: int, held: Dict[str, Decimal]) -> set:
+    """Symbols among `held` ({symbol: quantity}) whose cost basis is partly or
+    wholly an estimate: the history does not explain the held quantity at a
+    known cost (`services/ledger/holdings.history_covers`). USD stablecoins
+    never are: their cost is 1 USD a unit by definition."""
+    open_symbols = {
+        symbol: quantity for symbol, quantity in held.items()
+        if quantity is not None and quantity > 0 and symbol not in USD_QUOTE_ASSETS
+    }
+    if not open_symbols:
+        return set()
+    from services.ledger.holdings import history_covers
+
+    costed = replayed_costed_quantities(db, user_id)
+    return {
+        symbol for symbol, quantity in open_symbols.items()
+        if not history_covers(quantity, costed.get(symbol, ZERO))
+    }
 
 
 @dataclass
@@ -241,6 +308,8 @@ class PortfolioTotals:
     unpriced_cost_basis: Decimal = ZERO
     # Part of `cost_basis` that is USD-stablecoin cash (1 USD a unit).
     cash_cost_basis: Decimal = ZERO
+    # Open holdings whose cost basis is (partly) an estimate; they ARE in the totals.
+    cost_basis_estimated_assets: List[str] = field(default_factory=list)
     asset_count: int = 0                 # open positions, priced or not
     profitable: int = 0
     losing: int = 0
@@ -256,6 +325,8 @@ def summarize_positions(positions: Iterable[Position]) -> PortfolioTotals:
         if not p.is_open:
             continue
         totals.asset_count += 1
+        if p.basis_estimated:
+            totals.cost_basis_estimated_assets.append(p.symbol)
         if not p.is_priced:
             totals.unpriced_assets.append(p.symbol)
             totals.unpriced_cost_basis += p.cost_basis
@@ -270,6 +341,7 @@ def summarize_positions(positions: Iterable[Position]) -> PortfolioTotals:
         elif p.unrealized < 0:
             totals.losing += 1
     totals.unpriced_assets.sort()
+    totals.cost_basis_estimated_assets.sort()
     return totals
 
 
@@ -278,6 +350,7 @@ def unpriced_fields(totals: PortfolioTotals) -> Dict:
     return {
         "unpriced_assets": totals.unpriced_assets,
         "unpriced_cost_basis": totals.unpriced_cost_basis,
+        "cost_basis_estimated_assets": totals.cost_basis_estimated_assets,
     }
 
 

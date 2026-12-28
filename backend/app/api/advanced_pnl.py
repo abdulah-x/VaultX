@@ -103,6 +103,7 @@ class AdvancedPnLCalculator:
                 "current_price": p.price,
                 "price_available": p.price_available,
                 "price_source": p.price_source,
+                "cost_basis_estimated": p.basis_estimated,
                 "invested_value": p.cost_basis,
                 "current_value": p.value,
                 "pnl": p.unrealized,

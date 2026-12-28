@@ -394,6 +394,7 @@ def _build_portfolio(db, user_id: int) -> Dict[str, Any]:
             "current_price_usd": p.price,
             "price_available": p.price_available,
             "price_source": p.price_source,
+            "cost_basis_estimated": p.basis_estimated,
             "current_value_usd": p.value,
             "unrealized_pnl_usd": p.unrealized,
             "unrealized_pnl_percentage": p.unrealized_pct,
@@ -542,6 +543,7 @@ def get_portfolio_performance(
                 "asset_count": summary["asset_count"],
                 "unpriced_assets": summary["unpriced_assets"],
                 "unpriced_cost_basis": summary["unpriced_cost_basis"],
+                "cost_basis_estimated_assets": summary["cost_basis_estimated_assets"],
                 "performance_summary": {
                     "is_profitable": unrealized_pnl > 0,
                     "performance_grade": grade,
@@ -595,6 +597,7 @@ def get_portfolio_kpis(
                 "current_price_usd": p.price,
                 "price_available": p.price_available,
                 "price_source": p.price_source,
+                "cost_basis_estimated": p.basis_estimated,
                 "cost_basis_usd": p.cost_basis,
                 "current_value_usd": p.value,
                 "unrealized_pnl_usd": p.unrealized,

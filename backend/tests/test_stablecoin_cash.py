@@ -250,7 +250,7 @@ def test_a_ledger_account_holds_its_cash_and_no_dollar_is_counted_twice(client, 
     assert_money(summary["total_unrealized_pnl"], "100")
     assert_money(summary["total_invested_capital"], "200")
     assert_money(summary["total_pnl_percentage"], "50")
-    assert summary["unpriced_assets"] == []
+    assert summary["unpriced_assets"] == [] and summary["cost_basis_estimated_assets"] == []
 
     cash = next(h for h in get(client, user, "/api/portfolio")["portfolio_summary"]["holdings"]
                 if h["asset_symbol"] == "USDT")

@@ -63,10 +63,28 @@ trade list cannot disagree:
   come before trades and withdrawals after them
   (`services/analytics/valuation.py`).
 
-In exchange mode the holdings' cost basis is NOT derived from this replay (a
-balance sync prices a balance increase at the market price of the moment it
-runs, `portfolio_sync.apply_balance_to_holding`); transfers there feed the
-recorded realized P&L of the trades, the replayed P&L and the growth rate.
+EXCHANGE MODE: quantity from the exchange, cost basis from the history
+
+In exchange mode the QUANTITY of a holding is whatever the balance sync or a
+live fill wrote, and nothing here changes it. Its COST BASIS comes from the
+same replay (`apply_history_cost_basis`), applied after every balance sync,
+trade import, transfer import and ledger write:
+
+- an asset the replay ends with costed quantity for is held at the replay's
+  average cost: `cost = held quantity x (replay cost / replay costed quantity)`;
+- a USD stablecoin is held at 1 USD a unit;
+- an asset the replay has no costed quantity for keeps the basis the balance
+  sync gave it (`portfolio_sync.apply_balance_to_holding`: an increase is
+  priced at the market price of the moment the sync saw it).
+
+When the replay explains less than the held quantity (beyond a 1% slack for
+fee dust, `history_covers`), the part it does not explain is carried at the
+same average as the part it does, or at the sync's basis when it explains
+none of it; either way that holding's cost basis is an estimate, and every
+totals object names it in `cost_basis_estimated_assets`
+(`valuation.estimated_basis_symbols`). The holdings table has no column for
+this, so the flag is derived from the history when holdings are read (cached
+per data version), not stored.
 """
 import logging
 from dataclasses import dataclass
@@ -78,6 +96,7 @@ from sqlalchemy.orm import Session
 
 from core.errors import ValidationError
 from database.models import Asset, CurrentPrice, Holding, Trade, Transfer, User
+from services.analytics.symbols import USD_QUOTE_ASSETS
 
 logger = logging.getLogger(__name__)
 
@@ -360,20 +379,112 @@ def rebuild_holdings(db: Session, user_id: int, positions: Dict[str, List[Any]])
     return {"open_positions": len(target_by_asset_id), "created": created, "updated": updated, "zeroed": zeroed}
 
 
+# How far the held quantity may exceed what the history explains before the
+# holding's cost basis counts as an estimate: fee dust and rounding, not real
+# transfers (the same slack `irr.py` allows between its ledger and a holding).
+BASIS_TOLERANCE = Decimal("0.01")
+BASIS_DUST = Decimal("0.00000001")
+
+
+def history_covers(held: Decimal, costed: Decimal) -> bool:
+    """Whether `costed` (quantity the replay ends with at a known cost)
+    explains a holding of `held`."""
+    return held <= costed + BASIS_DUST + held * BASIS_TOLERANCE
+
+
+def apply_history_cost_basis(db: Session, user_id: int, positions: Dict[str, List[Any]]) -> Dict[str, Any]:
+    """Give an exchange-mode account's holdings the cost basis its history
+    shows (the rule is in the module docstring). Quantities are not touched.
+
+    `positions` is the replay's end state (`recompute_realized_pnl(...,
+    positions=...)` or `replay_positions`). Runs inside the caller's
+    transaction and does not commit. Returns the symbols by where their basis
+    comes from: {"from_history": [...], "estimated": [...]}; `estimated` are
+    the open holdings whose quantity the history does not fully explain.
+    """
+    from api.trade_import import POSITION_COST, POSITION_QTY
+
+    rows = (
+        db.query(Holding, Asset.symbol)
+        .join(Asset, Holding.asset_id == Asset.id)
+        .filter(Holding.user_id == user_id, Holding.total_quantity > 0)
+        .with_for_update(of=Holding)
+        .all()
+    )
+    from_history: List[str] = []
+    estimated: List[str] = []
+    for holding, symbol in rows:
+        quantity = holding.total_quantity
+        if symbol in USD_QUOTE_ASSETS:
+            average = Decimal("1")
+        else:
+            position = positions.get(symbol)
+            costed = position[POSITION_QTY] if position else ZERO
+            if not history_covers(quantity, costed):
+                estimated.append(symbol)
+            if costed <= 0:
+                continue  # nothing known about its cost: the sync's basis stays
+            average = position[POSITION_COST] / costed
+        cost = quantity * average
+        if abs(cost) >= _COLUMN_LIMIT:
+            continue
+        from_history.append(symbol)
+        if cost == (holding.total_cost_usd or ZERO):
+            continue
+        holding.total_cost_usd = cost
+        holding.average_cost_usd = average
+        # The stored snapshot follows the stored cost (readers revalue live).
+        price = holding.current_price_usd
+        if price is not None and holding.current_value_usd is not None:
+            unrealized = quantity * price - cost
+            percentage = (unrealized / cost * 100) if cost > 0 else None
+            if percentage is not None and abs(percentage) >= _PERCENT_LIMIT:
+                percentage = None
+            if abs(unrealized) < _COLUMN_LIMIT:
+                holding.unrealized_pnl_usd = unrealized
+                holding.unrealized_pnl_percentage = percentage
+    db.flush()
+    return {"from_history": sorted(from_history), "estimated": sorted(estimated)}
+
+
+def replay_positions(db: Session, user_id: int) -> Dict[str, List[Any]]:
+    """End positions of the shared replay for this user, without writing the
+    trades' realized P&L (for a caller that changed holdings, not history)."""
+    from api.trade_import import (
+        SIDE_DEPOSIT, TRANSFER_SIDES, history_usd_rate, load_replay_rows, replay_realized_pnl,
+    )
+
+    positions: Dict[str, List[Any]] = {}
+    _trades, rows = load_replay_rows(db, user_id)
+    if not rows:
+        return positions
+    usd_rate = history_usd_rate(db)
+    usd_rate.preload(
+        (row['asset'], row['executed_at']) if row['side'] in TRANSFER_SIDES else (row['quote'], row['executed_at'])
+        for row in rows
+        if row['side'] not in TRANSFER_SIDES or (row['side'] == SIDE_DEPOSIT and row['usd_value'] is None)
+    )
+    replay_realized_pnl(rows, usd_rate, positions)
+    return positions
+
+
 def apply_trade_list_change(db: Session, user_id: int, mode: HoldingsMode) -> Dict[str, Any]:
     """Bring everything derived from the ledger up to date after a change to
     the trade list or to the transfers.
 
     Replays the whole ledger once: realized P&L is rewritten on the trades, and
-    for a ledger-mode account the holdings are rebuilt from the same replay.
-    Runs inside the caller's transaction (which must already hold the ledger
-    lock) and does not commit. `mode` is `holdings_mode()` taken before the change.
+    the holdings follow the same replay: rebuilt from it for a ledger-mode
+    account, and given its cost basis (quantities untouched) for an
+    exchange-mode one. Runs inside the caller's transaction (which must already
+    hold the ledger lock) and does not commit. `mode` is `holdings_mode()`
+    taken before the change.
     """
     from api.trade_import import recompute_realized_pnl
 
     positions: Dict[str, List[Any]] = {}
     recompute_realized_pnl(db, user_id, positions=positions)
     if not mode.ledger:
+        apply_history_cost_basis(db, user_id, positions)
         return mode.describe(False)
     rebuild_holdings(db, user_id, positions)
     return mode.describe(True)

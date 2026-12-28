@@ -872,7 +872,12 @@ class TradeHistoryImporter:
             wrote = bool(imported_count or updated_count)
 
             if imported_count or updated_count:
-                recompute_realized_pnl(db, user_id)
+                # An account that imports from an exchange follows its
+                # balances in quantity; its cost basis follows the history.
+                from services.ledger.holdings import apply_history_cost_basis
+                positions: Dict[str, List[Any]] = {}
+                recompute_realized_pnl(db, user_id, positions=positions)
+                apply_history_cost_basis(db, user_id, positions)
                 db.commit()
 
             return {

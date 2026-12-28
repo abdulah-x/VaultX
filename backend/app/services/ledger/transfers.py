@@ -251,11 +251,12 @@ def store_binance_transfers(db: Session, user_id: int, records: List[Dict[str, A
     when something Binance can change has changed. When anything was stored or
     changed, the realized P&L of the user's trades is recomputed in the same
     transaction. Holdings are never rebuilt here: an account that imports from
-    an exchange follows its balances.
+    an exchange follows its balances in quantity; their cost basis follows the
+    history (`holdings.apply_history_cost_basis`).
     """
     from api.portfolio_sync import get_or_create_asset
     from api.trade_import import recompute_realized_pnl
-    from services.ledger.holdings import take_ledger_lock
+    from services.ledger.holdings import apply_history_cost_basis, take_ledger_lock
 
     counts = {"imported": 0, "updated": 0, "unchanged": 0}
     # The same record twice in one batch (overlapping pages): the last wins.
@@ -322,7 +323,9 @@ def store_binance_transfers(db: Session, user_id: int, records: List[Dict[str, A
             counts["unchanged"] += len(new_rows) - inserted
         if counts["imported"] or counts["updated"]:
             db.flush()
-            recompute_realized_pnl(db, user_id)
+            positions: Dict[str, List[Any]] = {}
+            recompute_realized_pnl(db, user_id, positions=positions)
+            apply_history_cost_basis(db, user_id, positions)
         db.commit()
         return counts
     except Exception:

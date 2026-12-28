@@ -123,7 +123,11 @@ def apply_balance_to_holding(holding, total_qty: Decimal, free_qty: Decimal,
     """Set a holding to the balance Binance reports, keeping its cost basis coherent.
 
     A balance sync sees quantities, not the trades or transfers behind them, so
-    the cost basis follows this rule:
+    the cost basis first follows this rule. It is the final basis only for an
+    asset the account's history says nothing about: straight after the
+    balances are applied, `services/ledger/holdings.apply_history_cost_basis`
+    replaces it with the basis the recorded trades and transfers give (see
+    that module's docstring), wherever they give one.
 
     - quantity fell: cost falls in proportion (average cost unchanged). Whatever
       left the account took its share of the cost with it.
@@ -452,12 +456,14 @@ class AdvancedPortfolioSync:
                     apply_balance_to_holding(holding, Decimal('0'), Decimal('0'), Decimal('0'), None)
                     zeroed_count += 1
 
+            cost_basis = self._apply_history_cost_basis(user_id, db)
             db.commit()
 
             return {
                 "updated_assets": updated_count,
                 "created_assets": created_count,
                 "zeroed_assets": zeroed_count,
+                "cost_basis": cost_basis,
                 "total_processed": len(assets),
                 "total_value_usd": str(sum((a['value_usd'] for a in assets if a['value_usd'] is not None), Decimal('0')))
             }
@@ -465,6 +471,28 @@ class AdvancedPortfolioSync:
         except Exception as e:
             db.rollback()
             raise e
+
+    @staticmethod
+    def _apply_history_cost_basis(user_id: int, db: Session) -> Dict[str, Any]:
+        """Cost basis from the recorded trades and transfers, for the balances
+        just applied (`services/ledger/holdings.apply_history_cost_basis`).
+
+        Inside a SAVEPOINT: the balances are what the sync is for, so if this
+        step fails they are still committed, with the basis
+        `apply_balance_to_holding` gave them, and the result says so.
+        """
+        from services.ledger.holdings import apply_history_cost_basis, replay_positions
+
+        try:
+            with db.begin_nested():
+                db.flush()
+                return {"applied": True, **apply_history_cost_basis(db, user_id, replay_positions(db, user_id))}
+        except Exception as e:
+            logger.warning(
+                "Cost basis from history not applied for user %s: %s", user_id, type(e).__name__
+            )
+            return {"applied": False, "from_history": [], "estimated": []}
+
 
 # Global sync service instance (stateless: the client is resolved per call)
 portfolio_sync_service = AdvancedPortfolioSync()
@@ -551,6 +579,7 @@ def get_enhanced_portfolio(
                 "current_price": p.price,
                 "price_available": p.price_available,
                 "price_source": p.price_source,
+                "cost_basis_estimated": p.basis_estimated,
                 "current_value": p.value,
                 "category": category,
                 "last_updated": updated_at.isoformat() if updated_at else None

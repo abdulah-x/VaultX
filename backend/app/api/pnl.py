@@ -77,6 +77,7 @@ def _asset_row(account: AccountPnL, position: Position) -> Dict[str, Any]:
         "current_price": position.price,
         "price_available": position.price_available,
         "price_source": position.price_source,
+        "cost_basis_estimated": position.basis_estimated,
         "total_cost": position.cost_basis,
         "current_value": position.value,
         "unrealized_pnl": unrealized,
@@ -483,6 +484,7 @@ def _unrealized_report(db, user_id: int) -> Dict[str, Any]:
             "current_price_usd": p.price,
             "price_available": p.price_available,
             "price_source": p.price_source,
+            "cost_basis_estimated": p.basis_estimated,
             "current_value_usd": p.value,
             "unrealized_pnl_usd": p.unrealized,
             "unrealized_pnl_percentage": p.unrealized_pct,
@@ -508,6 +510,7 @@ def _unrealized_report(db, user_id: int) -> Dict[str, Any]:
             "win_rate": percent(Decimal(totals.profitable), Decimal(priced)),
             "unpriced_assets": totals.unpriced_assets,
             "unpriced_cost_basis": totals.unpriced_cost_basis,
+            "cost_basis_estimated_assets": totals.cost_basis_estimated_assets,
         },
         "holdings": holdings_list
     })
@@ -562,6 +565,7 @@ def _asset_report(db, user_id: int, base: str, asset_id: int) -> Dict[str, Any]:
             "current_price": position.price if position else None,
             "price_available": position.price_available if position else False,
             "price_source": position.price_source if position else None,
+            "cost_basis_estimated": position.basis_estimated if position else False,
             "total_cost": cost_basis,
             "current_value": position.value if position else ZERO,
         },
