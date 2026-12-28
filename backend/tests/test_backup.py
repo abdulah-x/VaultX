@@ -1398,6 +1398,9 @@ def test_two_restores_at_once_one_runs_and_the_other_is_told_to_wait(client, db,
     assert usernames(done[0]["restored_database"]) == ["admin", "alice", "bob"]
 
     # Once it has finished the next one runs; each restore is its own database.
+    # Restores are named by the second, and a fast machine is done within one.
+    while backup_module._utcnow().strftime("%Y%m%d_%H%M%S") == done[0]["restore_id"]:
+        time.sleep(0.05)
     second = restore(client, admin, backup["backup_file"])
     assert second["restore_id"] != done[0]["restore_id"]
     assert siblings() == sorted([done[0]["restored_database"], second["restored_database"]])
