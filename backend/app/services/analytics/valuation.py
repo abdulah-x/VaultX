@@ -44,14 +44,39 @@ Transfers (deposits and withdrawals, the `transfers` table)
     * a withdrawal removes `amount + fee` (the fee is charged on top of what
       was sent on) at the position's average cost. Nothing is realized, on the
       amount or on the fee;
-    * transfers of USD stablecoins are cash and move nothing, like the
-      stablecoin leg of a trade: cash balances are not tracked.
+    * USD stablecoins are cash: a position tracked in quantity whose cost is
+      fixed at 1 USD a unit. The stablecoin leg of a trade, a stablecoin fee
+      and a stablecoin deposit or withdrawal all move it; none of them
+      realizes anything or changes another asset's figures; the balance never
+      goes below zero (histories are incomplete); selling a stablecoin as the
+      BASE of a pair (USDTTRY) realizes proceeds minus 1 USD a unit. The full
+      rule is in `replay_realized_pnl`'s docstring.
+
+Cash in the totals (no money is counted twice)
+    * Value: a stablecoin balance is a holding worth its price (live, else
+      1 USD), in ledger mode from the replay and in exchange mode from the
+      sync. The coin it was spent on is no longer cash, so nothing overlaps.
+    * Invested capital is money put into COINS: the USD cost of every BUY of
+      a non-stablecoin plus the USD value of every non-stablecoin deposit.
+      Cash is outside it on every side, because the same dollars would
+      otherwise be counted twice: a stablecoin deposit is not added (the BUY
+      that spends it is), buying a stablecoin with fiat (USDTTRY) is not
+      added (the BUY that spends that stablecoin is), and the cost of the
+      cash still held is not part of the floor under the total-return base
+      (`return_base`): held cash is partly the proceeds of earlier sales,
+      profit included, not capital put in.
+    * The growth rate (`irr.py`) keeps cash outside its boundary: money goes
+      in when a stablecoin is spent on a coin and comes out when a coin is
+      sold for one, stablecoin transfers are not flows, and stablecoin
+      balances are not in its terminal value. It is the return on money while
+      it is in coins, not on idle cash.
 
 Percentages
     Unrealized % is unrealized P&L over the remaining (priced) cost basis.
     Total return % is (realized + unrealized) over total invested capital: the
-    USD cost of every BUY plus the USD value of every (non-stablecoin) deposit,
-    which does not shrink when a position is sold down or withdrawn.
+    USD cost of every BUY of a non-stablecoin plus the USD value of every
+    non-stablecoin deposit, which does not shrink when a position is sold
+    down or withdrawn.
 """
 import logging
 from collections.abc import Sequence
@@ -214,6 +239,8 @@ class PortfolioTotals:
     unrealized: Decimal = ZERO
     unpriced_assets: List[str] = field(default_factory=list)
     unpriced_cost_basis: Decimal = ZERO
+    # Part of `cost_basis` that is USD-stablecoin cash (1 USD a unit).
+    cash_cost_basis: Decimal = ZERO
     asset_count: int = 0                 # open positions, priced or not
     profitable: int = 0
     losing: int = 0
@@ -235,6 +262,8 @@ def summarize_positions(positions: Iterable[Position]) -> PortfolioTotals:
             continue
         totals.total_value += p.value
         totals.cost_basis += p.cost_basis
+        if p.symbol in USD_QUOTE_ASSETS:
+            totals.cash_cost_basis += p.cost_basis
         totals.unrealized += p.unrealized
         if p.unrealized > 0:
             totals.profitable += 1
@@ -726,16 +755,21 @@ class InvestedCapital:
 def invested_capital(
     trades: Iterable[Trade], converter: QuoteConverter, transfers: Optional[Iterable[Any]] = None
 ) -> InvestedCapital:
-    """USD cost of every BUY plus the USD value of every deposit, all-time.
+    """USD cost of every BUY of a non-stablecoin plus the USD value of every
+    non-stablecoin deposit, all-time.
 
-    A deposit is an acquisition at its USD value (module docstring). Deposits
-    of USD stablecoins are cash: the BUY that spends them is what counts.
-    Withdrawals, like sells, do not reduce it.
+    A deposit is an acquisition at its USD value (module docstring). USD
+    stablecoins are cash and stay out: a stablecoin deposit, or a stablecoin
+    bought with fiat, is counted when a BUY spends it, and counting it here
+    too would put the same dollars in twice ("Cash in the totals" in the
+    module docstring). Withdrawals, like sells, do not reduce it.
     """
     capital = InvestedCapital()
     for t in trades:
         if t.side != "BUY":
             continue
+        if converter.symbol(t.base_asset_id) in USD_QUOTE_ASSETS:
+            continue  # fiat turned into cash: the BUY that spends the cash counts
         usd = converter.quote_usd(t)
         if usd is None:
             capital.non_usd_trades_excluded += 1
@@ -760,6 +794,8 @@ def return_base(invested: Decimal, remaining_cost_basis: Decimal) -> Decimal:
     Invested capital from BUY trades and deposits, but never less than the
     cost basis still held: holdings that arrived without a recorded BUY or
     deposit (a balance sync) carry a cost basis that the history does not show.
+    Callers leave stablecoin cash out of `remaining_cost_basis`: it is not
+    capital put into coins (`AccountPnL.invested_capital`).
     """
     return max(invested, remaining_cost_basis)
 
@@ -783,7 +819,11 @@ class AccountPnL:
     @property
     def invested_capital(self) -> Decimal:
         # Capital behind unpriced holdings is left out together with their P&L.
-        base = return_base(self.capital.total, self.totals.cost_basis + self.totals.unpriced_cost_basis)
+        # Held cash is not capital put into coins (module docstring).
+        base = return_base(
+            self.capital.total,
+            self.totals.cost_basis - self.totals.cash_cost_basis + self.totals.unpriced_cost_basis,
+        )
         return max(base - self.totals.unpriced_cost_basis, ZERO)
 
     @property
@@ -791,6 +831,7 @@ class AccountPnL:
         return percent(self.total_pnl, self.invested_capital)
 
     def asset_invested(self, position: Position) -> Decimal:
+        # For a cash position this is simply the cash held (1 USD a unit).
         return return_base(self.capital.by_asset.get(position.asset_id, ZERO), position.cost_basis)
 
     def summary_fields(self) -> Dict:
@@ -828,7 +869,7 @@ def _pairs_in(pairs: List[List[Any]]) -> Dict[int, Decimal]:
     return {int(key): Decimal(value) for key, value in pairs}
 
 
-_TRADE_TOTALS = "trade_totals2"
+_TRADE_TOTALS = "trade_totals3"
 
 
 def _trade_totals_key(user_id: int, asset_id: Optional[int]) -> str:

@@ -51,10 +51,13 @@ def stored_holding(db, account, symbol):
 #
 #   BTC   value 500, unrealized +200 (200/300 = 66.6667%)
 #   ETH   value 400, unrealized -100 (-100/500 = -20%)
-#   total value 900, cost basis 800, unrealized +100 (100/800 = 12.5%)   XYZ left out
+#   USDT  cash, never below zero: buys 200, 400 -> 0; sells +300, +120 -> 420;
+#         ETH buy 500 -> 0 (only 420 there); SOL buy 40 -> 0; SOL sell +50 -> 50;
+#         XYZ buy 20 -> 30.  30 USDT at 1 USD: value 30, cost 30, unrealized 0
+#   total value 930, cost basis 830, unrealized +100 (100/830 = 12.0482%)   XYZ left out
 #   realized 150 - 30 + 10 = 130;  total P&L 230
 #   capital put in by BUYs = 600 + 500 + 40 + 20 = 1160, less the 20 behind the
-#   unpriced XYZ = 1140;  total return 230/1140 = 20.1754%
+#   unpriced XYZ = 1140;  total return 230/1140 = 20.1754%  (held cash is not capital)
 
 @pytest.fixture
 def ledger(client, db, user):
@@ -94,22 +97,25 @@ def test_holdings_carry_the_remaining_quantity_at_average_cost(client, db, user,
         Decimal("10"), Decimal("500"), Decimal("50"))
     sol = stored_holding(db, user, "SOL")
     assert (sol.total_quantity, sol.total_cost_usd) == (Decimal("0"), Decimal("0"))
-    # The USDT spent is cash: a trades-only ledger keeps no cash balance.
-    assert db.query(Holding).filter(Holding.user_id == user.id).count() == 4
+    # The USDT the sells brought in and the later buys did not spend is cash, at 1 USD a unit.
+    usdt = stored_holding(db, user, "USDT")
+    assert (usdt.total_quantity, usdt.total_cost_usd, usdt.average_cost_usd) == (
+        Decimal("30"), Decimal("30"), Decimal("1"))
+    assert db.query(Holding).filter(Holding.user_id == user.id).count() == 5
 
 
 def test_pnl_summary_totals(client, user, ledger):
     summary = get(client, user, "/api/pnl")["summary"]
 
-    assert_money(summary["total_portfolio_value"], "900")
-    assert_money(summary["total_invested"], "800")
+    assert_money(summary["total_portfolio_value"], "930")
+    assert_money(summary["total_invested"], "830")
     assert_money(summary["total_unrealized_pnl"], "100")
-    assert_money(summary["total_unrealized_pnl_percentage"], "12.5")
+    assert_money(summary["total_unrealized_pnl_percentage"], "12.0482")
     assert_money(summary["total_realized_pnl"], "130")
     assert_money(summary["total_pnl"], "230")
     assert_money(summary["total_invested_capital"], "1140")
     assert_money(summary["total_pnl_percentage"], "20.1754")
-    assert summary["asset_count"] == 3
+    assert summary["asset_count"] == 4  # BTC, ETH, XYZ and the USDT cash
     assert summary["profitable_assets"] == 1 and summary["losing_assets"] == 1
     assert summary["unknown_realized_trades"] == 0 and summary["non_usd_trades_excluded"] == 0
     assert summary["unpriced_assets"] == ["XYZ"]
@@ -139,7 +145,7 @@ def test_pnl_per_asset_rows(client, user, ledger):
     assert_money(eth["total_pnl"], "-100")
 
     # Largest value first; a holding without a value goes last.
-    assert [row["symbol"] for row in body["assets"]] == ["BTC", "ETH", "XYZ"]
+    assert [row["symbol"] for row in body["assets"]] == ["BTC", "ETH", "USDT", "XYZ"]
     assert body["performance"]["best_performer"]["symbol"] == "BTC"
     assert body["performance"]["worst_performer"]["symbol"] == "ETH"
     # Sold out completely, so it is not a position any more, but its gain still counts.
@@ -162,43 +168,44 @@ def test_an_unpriced_holding_is_flagged_not_valued(client, user, ledger):
     assert held["current_value_usd"] is None and held["unrealized_pnl_usd"] is None
     assert held["portfolio_percentage"] is None
     # Never reported as a 100% loss: the totals simply leave it out and say so.
-    assert_money(portfolio["total_portfolio_value_usd"], "900")
-    assert_money(portfolio["total_cost_usd"], "800")
+    assert_money(portfolio["total_portfolio_value_usd"], "930")
+    assert_money(portfolio["total_cost_usd"], "830")
     assert portfolio["unpriced_assets"] == ["XYZ"]
     assert_money(portfolio["unpriced_cost_basis"], "20")
 
     unrealized = get(client, user, "/api/pnl/unrealized")
     assert unrealized["summary"]["unpriced_assets"] == ["XYZ"]
-    assert_money(unrealized["summary"]["total_current_value_usd"], "900")
-    assert unrealized["summary"]["holdings_count"] == 3
-    assert_money(unrealized["summary"]["win_rate"], "50")  # 1 of the 2 priced holdings
+    assert_money(unrealized["summary"]["total_current_value_usd"], "930")
+    assert unrealized["summary"]["holdings_count"] == 4
+    assert_money(unrealized["summary"]["win_rate"], "33.3333")  # 1 of the 3 priced holdings (cash gains nothing)
 
 
 def test_portfolio_totals_and_allocation(client, user, ledger):
     portfolio = get(client, user, "/api/portfolio/summary")["portfolio_summary"]
 
-    assert_money(portfolio["total_portfolio_value_usd"], "900")
-    assert_money(portfolio["total_cost_usd"], "800")
+    assert_money(portfolio["total_portfolio_value_usd"], "930")
+    assert_money(portfolio["total_cost_usd"], "830")
     assert_money(portfolio["total_unrealized_pnl_usd"], "100")
-    assert_money(portfolio["total_unrealized_pnl_percentage"], "12.5")
-    assert portfolio["asset_count"] == 3
+    assert_money(portfolio["total_unrealized_pnl_percentage"], "12.0482")
+    assert portfolio["asset_count"] == 4
     held = {h["asset_symbol"]: h for h in portfolio["holdings"]}
-    assert set(held) == {"BTC", "ETH", "XYZ"}  # the closed SOL position is not a holding
+    assert set(held) == {"BTC", "ETH", "USDT", "XYZ"}  # the closed SOL position is not a holding
+    assert_money(held["USDT"]["current_value_usd"], "30")
     assert_money(held["BTC"]["total_quantity"], "2")
     assert_money(held["BTC"]["average_cost_usd"], "150")
     assert_money(held["BTC"]["cost_basis_usd"], "300")
     assert_money(held["BTC"]["current_value_usd"], "500")
-    assert_money(held["BTC"]["portfolio_percentage"], "55.5556")  # 500/900
-    assert_money(held["ETH"]["portfolio_percentage"], "44.4444")  # 400/900
+    assert_money(held["BTC"]["portfolio_percentage"], "53.7634")  # 500/930
+    assert_money(held["ETH"]["portfolio_percentage"], "43.0108")  # 400/930
 
     listed = get(client, user, "/api/portfolio/holdings")
-    assert listed["total_holdings"] == 3 and listed["holdings"] == portfolio["holdings"]
+    assert listed["total_holdings"] == 4 and listed["holdings"] == portfolio["holdings"]
 
     overview = get(client, user, "/api/overview")["summary"]
-    assert_money(overview["total_value_usd"], "900")
-    assert_money(overview["total_cost_usd"], "800")
+    assert_money(overview["total_value_usd"], "930")
+    assert_money(overview["total_cost_usd"], "830")
     assert_money(overview["total_pnl_usd"], "100")
-    assert_money(overview["total_pnl_percentage"], "12.5")
+    assert_money(overview["total_pnl_percentage"], "12.0482")
 
 
 def test_every_summary_endpoint_reports_the_same_totals(client, user, ledger):
@@ -208,8 +215,8 @@ def test_every_summary_endpoint_reports_the_same_totals(client, user, ledger):
     assert get(client, user, "/api/pnl/details")["summary"] == pnl
 
     kpis = get(client, user, "/api/portfolio/kpis")["kpis"]
-    assert_money(kpis["portfolio_value_usd"], "900")
-    assert_money(kpis["invested_usd"], "800")
+    assert_money(kpis["portfolio_value_usd"], "930")
+    assert_money(kpis["invested_usd"], "830")
     assert_money(kpis["invested_capital_usd"], "1140")
     assert_money(kpis["capital_gain"]["total_usd"], "230")
     assert_money(kpis["capital_gain"]["total_percent"], "20.1754")
@@ -218,7 +225,7 @@ def test_every_summary_endpoint_reports_the_same_totals(client, user, ledger):
     assert kpis["unpriced_assets"] == ["XYZ"]
 
     comprehensive = get(client, user, "/api/pnl/comprehensive?days=0")["pnl_summary"]
-    assert_money(comprehensive["total_portfolio_value"], "900")
+    assert_money(comprehensive["total_portfolio_value"], "930")
     assert_money(comprehensive["realized_pnl"], "130")
     assert_money(comprehensive["unrealized_pnl"], "100")
     assert_money(comprehensive["total_pnl"], "230")
@@ -312,7 +319,9 @@ def test_a_fee_paid_in_bnb_moves_no_position(client, db, user):
     assert_money(sale["trade"]["realized_pnl_usd"], "30")  # exactly 130 - 100
     held = {symbol for (symbol,) in db.query(Holding.asset_id).filter(
         Holding.user_id == user.id, Holding.total_quantity != 0).all()}
-    assert held == set()  # no ETH left, and no BNB position, positive or negative
+    # No ETH left, and no BNB position, positive or negative: only the 130 USDT the sale brought in.
+    assert held == {asset(db, "USDT").id}
+    assert stored_holding(db, user, "USDT").total_quantity == Decimal("130")
 
 
 def test_a_fee_paid_in_the_quote_stablecoin_does_not_change_cost(client, db, user):

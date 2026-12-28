@@ -286,8 +286,11 @@ def _record_fill(db: Session, user_id: int, order_result: Dict[str, Any],
     * a fee in a third coin (BNB on BTCUSDT) leaves that coin's holding at its
       average cost with nothing realized; a coin with no holding row has
       nothing to take it from and gets no row;
-    * USD stablecoin amounts (quote leg or fee) move nothing: cash is not
-      tracked;
+    * USD stablecoins are cash, a holding at 1 USD a unit: a BUY on a dollar
+      pair takes the quote amount out of the stablecoin's holding, a SELL
+      adds it (opening the row if there is none), and a fee charged in a
+      stablecoin comes out of that stablecoin's holding when it has one.
+      Nothing is realized on those legs;
     * taking more than is held leaves zero, never a negative quantity;
     * a fee never changes the realized P&L of its own trade.
 
@@ -323,7 +326,6 @@ def _record_fill(db: Session, user_id: int, order_result: Dict[str, Any],
         leg["commission_asset"] for leg in legs
         if leg["commission"] > 0 and leg["commission_asset"]
         and leg["commission_asset"] not in asset_ids
-        and leg["commission_asset"] not in USD_QUOTE_ASSETS
     }
     if fee_symbols:
         asset_ids.update(
@@ -334,9 +336,9 @@ def _record_fill(db: Session, user_id: int, order_result: Dict[str, Any],
     holdings = _locked_holdings(db, user_id)
 
     # Only the coin that arrives may need a new row: the base of a BUY, the
-    # quote coin of a SELL on a pair not quoted in dollars. A coin that only
+    # quote coin of a SELL (stablecoin cash included). A coin that only
     # leaves (a sold base, a spent quote coin, a fee) never gets one.
-    arriving = base_symbol if side == "BUY" else (None if quote_is_usd else quote_symbol)
+    arriving = base_symbol if side == "BUY" else quote_symbol
     if arriving is not None and asset_ids[arriving] not in holdings:
         holdings[asset_ids[arriving]] = _open_holding(db, user_id, asset_ids[arriving])
 

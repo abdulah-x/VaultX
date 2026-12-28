@@ -215,8 +215,10 @@ def test_editing_a_trade_rederives_pnl_and_holdings(client, db, user):
     assert edited["holdings"]["mode"] == "ledger" and edited["holdings"]["updated"] is True
     db.expire_all()
     assert db.query(Trade.realized_pnl_usd).filter(Trade.id == sell["id"]).scalar() == Decimal("30")  # 150 - 120
-    row = db.query(Holding).filter(Holding.user_id == user.id).one()
-    assert (row.total_quantity, row.total_cost_usd) == (Decimal("3"), Decimal("360"))
+    rows = {h.asset.symbol: (h.total_quantity, h.total_cost_usd)
+            for h in db.query(Holding).filter(Holding.user_id == user.id).all()}
+    # 3 BTC left at 120 each, and the 150 USDT the sale brought in (cash, 1 USD a unit).
+    assert rows == {"BTC": (Decimal("3"), Decimal("360")), "USDT": (Decimal("150"), Decimal("150"))}
     assert trade_count(db, user) == 2
 
 
@@ -257,7 +259,8 @@ def test_deleting_a_trade_rederives_what_depended_on_it(client, db, user):
     db.expire_all()
     # The sale now sells something the ledger never bought: unknown, not a gain.
     assert db.query(Trade.realized_pnl_usd).filter(Trade.id == sell["id"]).scalar() is None
-    assert quantities(db, user) == {}
+    # No BTC; the 150 USDT the remaining sale brought in are still cash.
+    assert quantities(db, user) == {"USDT": Decimal("150")}
     assert trade_count(db, user) == 1
     assert_error(client.delete(f"{URL}/{buy['id']}", headers=user.headers), 404, "NOT_FOUND")
 
@@ -393,7 +396,8 @@ def test_ledger_holdings_survive_any_sequence_of_writes(client, db, user):
     a = post_trade(client, user, "BTCUSDT", "BUY", "3", "100", days_ago(9))["trade"]
     post_trade(client, user, "ETHUSDT", "BUY", "5", "10", days_ago(8))
     b = post_trade(client, user, "BTCUSDT", "SELL", "1", "130", days_ago(7))["trade"]
-    assert quantities(db, user) == {"BTC": Decimal("2"), "ETH": Decimal("5")}
+    # Cash: the two buys found none to take; the sale brought in 130 USDT.
+    assert quantities(db, user) == {"BTC": Decimal("2"), "ETH": Decimal("5"), "USDT": Decimal("130")}
 
     client.delete(f"{URL}/{b['id']}", headers=user.headers)
     assert quantities(db, user) == {"BTC": Decimal("3"), "ETH": Decimal("5")}
@@ -403,7 +407,7 @@ def test_ledger_holdings_survive_any_sequence_of_writes(client, db, user):
     last = post_trade(client, user, "ETHUSDT", "SELL", "5", "12", days_ago(6))
 
     assert last["holdings"]["mode"] == "ledger"  # still derived from the list, after all of that
-    assert quantities(db, user) == {"BTC": Decimal("0.5")}
+    assert quantities(db, user) == {"BTC": Decimal("0.5"), "USDT": Decimal("60")}  # 5 ETH sold @ 12
 
 
 # ── CSV import ──────────────────────────────────────────────────────────────
@@ -491,7 +495,8 @@ def test_a_real_import_stores_the_trades_and_rebuilds_the_holdings(client, db, u
     # Bought 2 less the 0.002 BTC fee = 1.998 at a cost of 200; sold 1 for 150:
     # cost out 200/1.998 = 100.1001..., realized 49.8998999 (rounded to 8 places).
     assert stored[2].realized_pnl_usd == Decimal("49.89989990")
-    assert quantities(db, user) == {"BTC": Decimal("0.998"), "ETH": Decimal("10")}
+    # ... and the 150 USDT of that sale are cash.
+    assert quantities(db, user) == {"BTC": Decimal("0.998"), "ETH": Decimal("10"), "USDT": Decimal("150")}
     run = db.query(ImportRun).one()
     assert (run.user_id, run.kind, run.source, run.status) == (user.id, "trades", "csv", "success")
     assert (run.imported_count, run.skipped_count) == (3, 0)
@@ -766,7 +771,8 @@ def test_a_few_hundred_rows_import_in_one_go(client, db, user):
 
     assert body["imported"] == 550 and body["duplicates"]["count"] == 0
     assert trade_count(db, user) == 550
-    assert quantities(db, user) == {"BTC": Decimal("2.5")}  # 400 x 0.01 bought, 150 x 0.01 sold
+    # 400 x 0.01 bought, 150 x 0.01 sold; the sells brought in 150 x 0.01 x 120 = 180 USDT.
+    assert quantities(db, user) == {"BTC": Decimal("2.5"), "USDT": Decimal("180")}
     realized = db.query(Trade).filter(Trade.user_id == user.id, Trade.side == "SELL",
                                       Trade.realized_pnl_usd.is_(None)).count()
     assert realized == 0

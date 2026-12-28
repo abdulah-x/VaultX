@@ -21,7 +21,8 @@ from tests.support import (
 
 # Everything that identifies Alice's data. AAA is an asset only she trades;
 # 1234.56 is her buy price, 2469.12 her remaining cost (2 x 1234.56), 765.44 her
-# realized gain (1 x (2000 - 1234.56)), 4000 her position's value (2 x 2000). The
+# realized gain (1 x (2000 - 1234.56)), 4000 her position's value (2 x 2000), and
+# her sale left her 2000 USDT of cash, so her portfolio is worth 6000. The
 # figures all carry decimals so that none can turn up by chance in a timestamp,
 # a request id or a row id.
 ALICE_MARKERS = ("alice_marker", "AAA", "1234.56", "2469.12", "765.44", "alpha-private-note", "alpha-tx-id")
@@ -178,8 +179,9 @@ def test_each_account_sees_exactly_its_own_ledger(client, alice, bob):
 
     assert hers.trades == hers.manual == {alice.buy, alice.sell} and hers.transfers == {alice.transfer}
     assert his.trades == his.manual == {bob.buy} and his.transfers == {bob.transfer}
-    assert hers.assets == hers.pnl_assets == {"AAA"} and his.assets == his.pnl_assets == {"BBB"}
-    assert_money(hers.summary["total_portfolio_value"], "4000")   # 2 AAA at 2000
+    # Her sale brought in 2000 USDT, which she holds as cash; he only bought.
+    assert hers.assets == hers.pnl_assets == {"AAA", "USDT"} and his.assets == his.pnl_assets == {"BBB"}
+    assert_money(hers.summary["total_portfolio_value"], "6000")   # 2 AAA at 2000 + 2000 USDT
     assert_money(hers.summary["total_realized_pnl"], "765.44")
     assert_money(his.summary["total_portfolio_value"], "91")      # 7 BBB at 13
     assert_money(his.summary["total_realized_pnl"], "0")
@@ -249,7 +251,7 @@ def test_bobs_own_writes_never_touch_alices_ledger(client, db, alice, bob):
     assert snapshot(db, alice) == before
     assert cache.user_version(alice.id) == version  # her cached answers were not even invalidated
     pnl = client.get("/api/pnl", headers=alice.headers).json()["summary"]
-    assert_money(pnl["total_portfolio_value"], "4000")
+    assert_money(pnl["total_portfolio_value"], "6000")
     assert_money(pnl["total_realized_pnl"], "765.44")
 
 
@@ -332,7 +334,7 @@ def test_a_cached_answer_is_never_served_to_another_account(client, alice, bob, 
     his = client.get(path, headers=bob.headers)          # must be computed for Bob, not read from her entry
     hers_again = client.get(path, headers=alice.headers)
 
-    assert_money(value(hers.json()), "4000")
+    assert_money(value(hers.json()), "6000")
     assert_money(value(his.json()), "91")
     assert leaks(his) == []
     assert hers_again.json() == hers.json()  # hers really was cached: byte for byte the same answer

@@ -136,7 +136,8 @@ def realize_sell(position_qty: Decimal, position_cost_usd: Decimal,
 def replay_realized_pnl(trades: Iterable[Dict[str, Any]],
                         usd_rate: Callable[[str, datetime], Optional[Decimal]],
                         positions: Optional[Dict[str, List[Any]]] = None,
-                        fees_in_other_coins: bool = True) -> Dict[Any, Optional[Decimal]]:
+                        fees_in_other_coins: bool = True,
+                        stablecoin_cash: bool = True) -> Dict[Any, Optional[Decimal]]:
     """Chronological moving-average replay of one user's trades and transfers.
 
     `trades` are dicts with key, side, base, quote, quantity, quote_quantity,
@@ -151,8 +152,35 @@ def replay_realized_pnl(trades: Iterable[Dict[str, Any]],
     known cost, like a buy on an unpriced quote. A withdrawal removes
     `quantity` at the position's average cost and realizes nothing; more than
     the position holds leaves it at zero, as an oversized sale does. Transfers
-    of USD stablecoins are cash and move nothing. Transfers get no entry in
-    the result.
+    get no entry in the result.
+
+    Dollar stablecoins (USD_QUOTE_ASSETS) are cash, and cash is a position
+    whose quantity is tracked and whose cost is fixed at 1 USD a unit:
+
+    * every movement counts: the quote leg of a dollar pair (a BUY of BTCUSDT
+      takes USDT out, a SELL puts it in), a fee charged in a stablecoin on any
+      pair, a completed deposit (in) or withdrawal (`amount + fee`, out), and
+      the base leg when the stablecoin itself is traded (USDTTRY, USDCUSDT);
+    * nothing about the other asset changes: its cost and realized P&L are
+      what they were when cash was not tracked;
+    * cash that arrives costs 1 USD a unit, whatever a deposit's stored USD
+      value or the fiat paid for it says, and cash that leaves realizes
+      nothing;
+    * the one place a stablecoin realizes anything is a SELL with it as the
+      BASE (USDTTRY, USDCUSDT): proceeds in USD minus 1 USD for each unit
+      sold, on the whole quantity, whether or not the tracked balance covers
+      it, because the cost is 1 USD by definition and not by history. It is
+      None only when the proceeds have no USD value;
+    * the tracked balance never goes below zero. Most histories are incomplete
+      (the deposit that funded the first buy was never imported), so cash that
+      is spent without having been seen is simply not there to take: no error,
+      and never an unknown figure on the trade that spent it.
+
+    `stablecoin_cash=False` is this replay as it was before cash was tracked
+    (stablecoin legs, fees and transfers move nothing, and a stablecoin bought
+    on a fiat pair is a position at its fiat cost). Only
+    `services/ledger/holdings.py` asks for that, to recognise holdings it
+    rebuilt under the older rule.
 
     Only quantity with a known USD cost is tracked. A buy whose quote has no USD
     rate adds nothing, so a later sale of it is uncovered (None) rather than
@@ -166,7 +194,7 @@ def replay_realized_pnl(trades: Iterable[Dict[str, Any]],
     on (the proceeds are the trade's gross quote amount); it only changes what
     is held afterwards:
 
-    * in a USD stablecoin: cash, which is not tracked, so nothing moves;
+    * in a USD stablecoin: that much cash leaves (see above);
     * in the base asset: a BUY acquires `quantity - fee` at the full cost, a
       SELL takes the fee out after the sale at average cost;
     * in the quote coin of a pair not quoted in dollars: that many fewer quote
@@ -224,13 +252,54 @@ def replay_realized_pnl(trades: Iterable[Dict[str, Any]],
             pos[4] = when
         return realized
 
+    one = Decimal('1')
+
+    def is_cash(asset):
+        return stablecoin_cash and asset in USD_QUOTE_ASSETS
+
+    def cash_in(asset, qty):
+        if qty <= 0:
+            return
+        pos = position(asset)
+        if pos[0] <= 0 and pos[2] <= 0:
+            pos[3] = when
+        pos[0] += qty
+        pos[1] += qty * one
+        pos[4] = when
+
+    def cash_out(asset, qty):
+        """Take cash out, as far as there is any (cash never seen arriving has
+        no position and gets none). In a pure replay the cost is the quantity;
+        a caller that seeded the position from a stored holding
+        (orders._record_fill) keeps that holding's average instead."""
+        if qty <= 0 or asset not in positions:
+            return
+        pos = positions[asset]
+        costed = min(qty, pos[0]) if pos[0] > 0 else zero
+        if costed > 0:
+            pos[1] -= pos[1] * costed / pos[0]
+            pos[0] -= costed
+            if pos[0] <= 0:
+                pos[0], pos[1] = Decimal('0'), Decimal('0')
+        rest = qty - costed
+        if rest > 0 and pos[2] > 0:
+            pos[2] = max(pos[2] - rest, zero)
+        pos[4] = when
+
     for trade in trades:
         when = trade['executed_at']
         side = trade['side']
         if side in TRANSFER_SIDES:
             asset = trade['asset']
             qty = trade['quantity'] or Decimal('0')
-            if asset in USD_QUOTE_ASSETS or qty <= 0:
+            if qty <= 0:
+                continue
+            if asset in USD_QUOTE_ASSETS:
+                if stablecoin_cash:
+                    if side == SIDE_DEPOSIT:
+                        cash_in(asset, qty)
+                    else:
+                        cash_out(asset, qty)
                 continue
             if side == SIDE_DEPOSIT:
                 cost_usd = trade.get('usd_value')
@@ -247,31 +316,54 @@ def replay_realized_pnl(trades: Iterable[Dict[str, Any]],
         commission = trade.get('commission') or Decimal('0')
         fee_asset = trade.get('commission_asset')
         base_fee = commission if fee_asset == base else Decimal('0')
-        quote_fee = third_fee = zero
-        if (fees_in_other_coins and commission > 0 and fee_asset
-                and fee_asset != base and fee_asset not in USD_QUOTE_ASSETS):
-            if fee_asset == quote:
-                quote_fee = commission
-            else:
-                third_fee = commission
+        quote_fee = third_fee = cash_fee = zero
+        if commission > 0 and fee_asset and fee_asset != base:
+            if fee_asset in USD_QUOTE_ASSETS:
+                # Cash, on whatever pair it was charged (the quote of a dollar
+                # pair, or a stablecoin fee on a pair quoted in something else).
+                if stablecoin_cash:
+                    cash_fee = commission
+            elif fees_in_other_coins:
+                if fee_asset == quote:
+                    quote_fee = commission
+                else:
+                    third_fee = commission
         quote_is_usd = quote in USD_QUOTE_ASSETS
+        base_is_cash = is_cash(base)
         rate = Decimal('1') if quote_is_usd else usd_rate(quote, trade['executed_at'])
         quote_usd = (quote_qty * rate) if rate is not None else None
 
         if trade['side'] == 'BUY':
-            acquire(base, qty - base_fee, quote_usd)
+            if base_is_cash:
+                cash_in(base, qty - base_fee)
+            else:
+                acquire(base, qty - base_fee, quote_usd)
             if not quote_is_usd:
                 dispose(quote, quote_qty + quote_fee, quote_usd)
+            elif stablecoin_cash:
+                cash_out(quote, quote_qty)
             results[trade['key']] = None
         else:
-            results[trade['key']] = dispose(base, qty, quote_usd)
-            if base_fee > 0:
-                dispose(base, base_fee, None)
+            if base_is_cash:
+                # Cost is 1 USD a unit by definition, so the whole sale has a
+                # known cost whether or not the tracked balance covers it.
+                results[trade['key']] = (
+                    quote_usd - qty * one if quote_usd is not None and qty > 0 else None
+                )
+                cash_out(base, qty + base_fee)
+            else:
+                results[trade['key']] = dispose(base, qty, quote_usd)
+                if base_fee > 0:
+                    dispose(base, base_fee, None)
             if not quote_is_usd:
                 acquire(quote, quote_qty - quote_fee, quote_usd)
+            elif stablecoin_cash:
+                cash_in(quote, quote_qty)
         # A coin that was never held has no position to take the fee from.
         if third_fee > 0 and fee_asset in positions:
             dispose(fee_asset, third_fee, None)
+        if cash_fee > 0:
+            cash_out(fee_asset, cash_fee)
     return results
 
 

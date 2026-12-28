@@ -4,8 +4,9 @@ The rule (services/analytics/valuation.py, "Transfers"): a completed deposit is
 acquired at its USD value at the time; a completed withdrawal takes its amount
 plus its fee out at the position's average cost and realizes nothing. Trades
 and transfers are one time-ordered stream; at the same instant deposits come
-first, then trades, then withdrawals. Transfers of USD stablecoins are cash and
-move nothing.
+first, then trades, then withdrawals. Transfers of USD stablecoins move the
+cash balance (1 USD a unit, tests/test_stablecoin_cash.py) and nothing else:
+they are not invested capital and not a flow of the growth rate.
 
 Every test states its arithmetic and asserts exact amounts.
 """
@@ -216,18 +217,23 @@ def test_a_transfer_that_did_not_complete_moves_nothing(client, db, user, status
     assert section["transfers_counted"] == 0
 
 
-def test_usd_stablecoin_transfers_are_cash_and_move_nothing(client, db, user):
-    # The 1000 USDT is counted when a trade spends it, not when it arrives.
+def test_usd_stablecoin_transfers_move_the_cash_and_are_not_invested_capital(client, db, user):
+    # deposit 1000 USDT, buy 1 BTC @ 100, withdraw 200 USDT: cash 1000 - 100 - 200 = 700.
+    # As capital the 1000 USDT is counted when a trade spends it, not when it arrives:
+    # invested 100 (the BUY), not 1100, and not the 700 still held as cash.
     post_transfer(client, user, "USDT", "deposit", "1000", days_ago(11))
     post_trade(client, user, "BTCUSDT", "BUY", "1", "100", days_ago(10))
     post_transfer(client, user, "USDT", "withdrawal", "200", days_ago(9))
     set_price(db, "BTC", "100")
 
-    assert position(db, user, "USDT") is None
+    assert position(db, user, "USDT") == (Decimal("700"), Decimal("700"), Decimal("1"))
     assert position(db, user, "BTC") == (Decimal("1"), Decimal("100"), Decimal("100"))
     summary = get(client, user, "/api/pnl")["summary"]
     assert_money(summary["total_invested_capital"], "100")
-    assert trade_based(client, user)["transfers_counted"] == 0
+    assert_money(summary["total_portfolio_value"], "800")   # 1 x 100 + 700 x 1
+    section = trade_based(client, user)
+    assert section["transfers_counted"] == 2                 # both moved the cash
+    assert_money(next(a for a in section["assets"] if a["symbol"] == "USDT")["current_position"], "700")
 
 
 def test_at_the_same_instant_a_deposit_comes_before_a_sale(client, db, user):
@@ -593,13 +599,13 @@ def test_replay_with_transfers():
         # no stored value: priced at the rate of the time, 1 x 400
         {"key": ("transfer", 2), "side": "DEPOSIT", "asset": "BTC", "quantity": Decimal("1"),
          "usd_value": None, "executed_at": at},
-        # cash: ignored
+        # cash: 1000 units at 1 USD each
         {"key": ("transfer", 3), "side": "DEPOSIT", "asset": "USDT", "quantity": Decimal("1000"),
          "usd_value": Decimal("1000"), "executed_at": at},
         # 3 BTC, cost 700; 1.5 leaves with half the cost
         {"key": ("transfer", 4), "side": "WITHDRAWAL", "asset": "BTC", "quantity": Decimal("1.5"),
          "usd_value": None, "executed_at": at},
-        # 1.5 BTC, cost 350; sell 1.5 for 500 -> +150
+        # 1.5 BTC, cost 350; sell 1.5 for 500 -> +150; the 500 USDT join the cash: 1500
         {"key": 1, "side": "SELL", "base": "BTC", "quote": "USDT", "quantity": Decimal("1.5"),
          "quote_quantity": Decimal("500"), "commission": None, "commission_asset": None, "executed_at": at},
         # no rate for XYZ: quantity without a cost
@@ -613,4 +619,4 @@ def test_replay_with_transfers():
     assert results == {1: Decimal("150")}  # transfers get no entry and realize nothing
     assert positions["BTC"][:3] == [Decimal("0"), Decimal("0"), Decimal("0")]
     assert positions["XYZ"][:3] == [Decimal("0"), Decimal("0"), Decimal("0")]
-    assert "USDT" not in positions
+    assert positions["USDT"][:3] == [Decimal("1500"), Decimal("1500"), Decimal("0")]

@@ -102,6 +102,7 @@ class AdvancedPnLCalculator:
                 "average_price": p.average_cost,
                 "current_price": p.price,
                 "price_available": p.price_available,
+                "price_source": p.price_source,
                 "invested_value": p.cost_basis,
                 "current_value": p.value,
                 "pnl": p.unrealized,
@@ -142,7 +143,16 @@ class AdvancedPnLCalculator:
         the P&L of its own trade. A fee in the base asset or in the quote coin
         of a pair not quoted in dollars changes how much of that coin is left,
         a fee in a third coin leaves that coin's tracked position at its
-        average cost, and a fee in a USD stablecoin moves nothing.
+        average cost.
+
+        USD stablecoins are cash, by the rule in that same docstring: a
+        position tracked in quantity at a fixed cost of 1 USD a unit, moved by
+        the stablecoin leg of a dollar pair, by stablecoin fees and by
+        stablecoin transfers, never below zero and never realizing anything,
+        except that selling a stablecoin as the BASE of a pair (USDTTRY)
+        realizes proceeds minus 1 USD a unit on the whole quantity. When the
+        analysis is filtered to one asset only that asset's trades are
+        replayed, so the cash legs of other assets' trades are not followed.
 
         Completed deposits and withdrawals are part of the same replay, by the
         rule in `services/analytics/valuation.py`: a deposit is acquired at
@@ -157,19 +167,31 @@ class AdvancedPnLCalculator:
         deposits_excluded = 0
 
         tracked: Dict[str, Dict[str, Any]] = {}  # the same entries, by symbol
+        one = Decimal("1")
+        # A history filtered to one asset holds only that asset's trades: the
+        # cash legs it shows are a fraction of the cash that moved.
+        scope = getattr(account.trades, "cache_scope", None)
+        follow_cash = scope is None or scope[1] is None
 
         def entry(asset_id: int) -> Dict[str, Any]:
             s = state.get(asset_id)
             if s is None:
+                symbol = converter.symbol(asset_id)
                 s = state[asset_id] = {
-                    "position": ZERO, "average_cost": ZERO,
+                    "position": ZERO,
+                    # Cash costs 1 USD a unit, always.
+                    "average_cost": one if symbol in USD_QUOTE_ASSETS else ZERO,
                     "realized_pnl": ZERO, "period_realized_pnl": ZERO,
                     "period_bought": ZERO, "period_sold": ZERO,
                     "period_trade_count": 0, "trade_count": 0,
                     "unmatched_sell_quantity": ZERO,
                 }
-                tracked[converter.symbol(asset_id)] = s
+                tracked[symbol] = s
             return s
+
+        def cash_in(s: Dict[str, Any], received: Decimal) -> None:
+            if received > 0:
+                s["position"] += received
 
         def acquire(s: Dict[str, Any], received: Decimal, cost_usd: Decimal) -> None:
             if received <= 0:
@@ -185,10 +207,16 @@ class AdvancedPnLCalculator:
         for is_transfer, trade in merged_events(account.trades, account.transfers):
             if is_transfer:
                 transfer = trade
-                if converter.symbol(transfer.asset_id) in USD_QUOTE_ASSETS:
-                    continue  # cash, like the stablecoin leg of a trade
                 moved = transfer_quantity(transfer.direction, transfer.amount, transfer.fee)
                 if moved <= 0:
+                    continue
+                if converter.symbol(transfer.asset_id) in USD_QUOTE_ASSETS:
+                    # Cash in or out, at 1 USD a unit.
+                    if transfer.direction == TRANSFER_DEPOSIT:
+                        cash_in(entry(transfer.asset_id), moved)
+                    else:
+                        remove(entry(transfer.asset_id), moved)
+                    transfers_counted += 1
                     continue
                 if transfer.direction == TRANSFER_DEPOSIT:
                     cost_usd = converter.transfer_usd(transfer)
@@ -207,11 +235,16 @@ class AdvancedPnLCalculator:
             quote_id = trade.quote_asset_id
             quote_symbol = converter.symbol(quote_id) if quote_id is not None else None
             base_fee = quote_fee = ZERO
+            base_symbol = converter.symbol(trade.base_asset_id)
+            base_is_cash = base_symbol in USD_QUOTE_ASSETS
+            quote_is_cash = quote_symbol in USD_QUOTE_ASSETS
             if commission > 0 and fee_asset:
-                if fee_asset == converter.symbol(trade.base_asset_id):
+                if fee_asset == base_symbol:
                     base_fee = commission
                 elif fee_asset in USD_QUOTE_ASSETS:
-                    pass  # cash
+                    # Cash that left, as far as any is tracked.
+                    if follow_cash and fee_asset in tracked:
+                        remove(tracked[fee_asset], commission)
                 elif fee_asset == quote_symbol:
                     quote_fee = commission
                 elif fee_asset in tracked:
@@ -228,6 +261,9 @@ class AdvancedPnLCalculator:
                 # arrived has no known cost and is not tracked.
                 if trade.quantity is not None:
                     if trade.side == "BUY":
+                        if base_is_cash:
+                            # Cash costs 1 USD a unit whatever was paid for it.
+                            cash_in(entry(trade.base_asset_id), trade.quantity - base_fee)
                         spent = state.get(trade.quote_asset_id)
                         if spent is not None:
                             remove(spent, (trade.quote_quantity or ZERO) + quote_fee)
@@ -264,11 +300,30 @@ class AdvancedPnLCalculator:
                 s["period_trade_count"] += 1
 
             if trade.side == "BUY":
-                acquire(s, quantity - base_fee, value_usd)
+                if base_is_cash:
+                    cash_in(s, quantity - base_fee)
+                else:
+                    acquire(s, quantity - base_fee, value_usd)
                 if in_period:
                     s["period_bought"] += value_usd
                 if quote_moves and (quote_quantity or quote_fee):
                     remove(entry(quote_id), (quote_quantity or ZERO) + quote_fee)
+                elif follow_cash and quote_is_cash and quote_symbol in tracked and quote_quantity:
+                    # Cash never seen arriving has no entry and gets none.
+                    remove(tracked[quote_symbol], quote_quantity)
+            elif base_is_cash:
+                # A stablecoin sold as the base: its cost is 1 USD a unit by
+                # definition, so the whole sale is matched.
+                gain = value_usd - quantity * one
+                remove(s, quantity + base_fee)
+                s["realized_pnl"] += gain
+                if in_period:
+                    s["period_realized_pnl"] += gain
+                    s["period_sold"] += value_usd
+                if quote_moves and quote_quantity:
+                    acquire(entry(quote_id), quote_quantity - quote_fee, value_usd)
+                elif follow_cash and quote_is_cash and quote_id is not None and quote_quantity:
+                    cash_in(entry(quote_id), quote_quantity)
             else:  # SELL
                 # Only the quantity matched against the tracked position
                 # realizes P&L; the rest was never bought in this history.
@@ -284,6 +339,8 @@ class AdvancedPnLCalculator:
                     s["period_sold"] += matched * price
                 if quote_moves and quote_quantity:
                     acquire(entry(quote_id), quote_quantity - quote_fee, value_usd)
+                elif follow_cash and quote_is_cash and quote_id is not None and quote_quantity:
+                    cash_in(entry(quote_id), quote_quantity)
 
         price_by_asset = {p.asset_id: p.price for p in account.positions}
         assets = []
@@ -295,6 +352,8 @@ class AdvancedPnLCalculator:
             current_price = price_by_asset.get(asset_id)
             if current_price is None and asset_id not in price_by_asset:
                 current_price = converter.current_price(asset_id)
+            if current_price is None and symbol in USD_QUOTE_ASSETS:
+                current_price = one  # the last step of the price precedence
 
             if s["position"] == 0:
                 asset_unrealized = ZERO

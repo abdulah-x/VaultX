@@ -37,15 +37,20 @@ trade list cannot disagree:
   its average cost;
 - on a non-USD pair the quote asset moves too (selling ETH for BTC acquires
   BTC at its USD value; buying ETH with BTC disposes of BTC);
-- USD-stablecoin quote legs are cash and are not tracked: a trades-only ledger
-  cannot know a cash balance (the first BUY would make it negative);
+- USD stablecoins are cash, tracked in quantity at a fixed cost of 1 USD a
+  unit: a BUY on a dollar pair takes the quote amount out, a SELL puts it in,
+  a fee charged in a stablecoin takes it out. The balance never goes below
+  zero (a trades-only ledger rarely shows where the first dollars came from;
+  cash spent before it was seen is simply not there to take), and a positive
+  balance is a holding like any other, valued by the usual price precedence
+  (live price, else 1 USD);
 - a fee paid in the quote coin of a pair not quoted in dollars leaves that many
   fewer of them: a BUY takes `quote amount + fee` out of the quote coin, a
   SELL adds `quote amount - fee`;
 - a fee paid in a third asset (BNB on BTCUSDT) comes out of that asset's
   position at its average cost, as far as the ledger holds it, with no P&L
-  booked (like a withdrawal's fee). A fee in a USD stablecoin is cash and moves
-  nothing. No fee changes the realized P&L of its own trade;
+  booked (like a withdrawal's fee). No fee changes the realized P&L of its own
+  trade;
 - quantity bought on a pair whose quote had no USD price at the time is held
   at the average cost of the rest of the position (zero when there is none),
   the same fallback `orders._record_fill` and the balance sync use;
@@ -53,9 +58,10 @@ trade list cannot disagree:
 - a completed deposit adds its amount at its USD value at the time (quantity
   without a known value is held like the unpriced BUY above); a completed
   withdrawal removes its amount plus its fee and what is left keeps its
-  average cost. Transfers of USD stablecoins are cash, like the stablecoin leg
-  of a trade, and are not tracked. At the same instant deposits come before
-  trades and withdrawals after them (`services/analytics/valuation.py`).
+  average cost. A stablecoin deposit adds that much cash at 1 USD a unit and a
+  stablecoin withdrawal takes `amount + fee` out. At the same instant deposits
+  come before trades and withdrawals after them
+  (`services/analytics/valuation.py`).
 
 In exchange mode the holdings' cost basis is NOT derived from this replay (a
 balance sync prices a balance increase at the market price of the moment it
@@ -143,7 +149,8 @@ def _mode(ledger: bool, key: str) -> HoldingsMode:
     return HoldingsMode(ledger, _REASONS[key])
 
 
-def _replayed_quantities(rows: List[Dict[str, Any]], fees_in_other_coins: bool = True) -> Dict[str, Decimal]:
+def _replayed_quantities(rows: List[Dict[str, Any]], fees_in_other_coins: bool = True,
+                         stablecoin_cash: bool = True) -> Dict[str, Decimal]:
     """{asset symbol: quantity} the replay rows produce (non-zero only).
 
     Quantities do not depend on any USD rate (a rate only decides whether
@@ -152,7 +159,10 @@ def _replayed_quantities(rows: List[Dict[str, Any]], fees_in_other_coins: bool =
     from api.trade_import import POSITION_QTY, POSITION_UNCOSTED_QTY, replay_realized_pnl
 
     positions: Dict[str, List[Any]] = {}
-    replay_realized_pnl(rows, lambda _symbol, _when: None, positions, fees_in_other_coins=fees_in_other_coins)
+    replay_realized_pnl(
+        rows, lambda _symbol, _when: None, positions,
+        fees_in_other_coins=fees_in_other_coins, stablecoin_cash=stablecoin_cash,
+    )
     quantities = {
         symbol: pos[POSITION_QTY] + pos[POSITION_UNCOSTED_QTY] for symbol, pos in positions.items()
     }
@@ -164,17 +174,20 @@ def holdings_match_ledger(db: Session, user_id: int, stored: Dict[str, Decimal])
     produces.
 
     `stored` is compared with what the user's trades and completed transfers
-    replay into. Holdings rebuilt before fees paid in a quote coin or in a
-    third coin were taken out of the ledger still carry those fees. They did
-    come from the trade list, so they count as a match too, and the next
-    rebuild brings them to the current rule.
+    replay into. Holdings rebuilt under an older rule did come from the trade
+    list too, so they count as a match, and the next rebuild brings them to
+    the current rule: those rebuilt before stablecoin cash was tracked (no
+    stablecoin balance), and before that, those rebuilt before fees paid in a
+    quote coin or in a third coin were taken out of the ledger.
     """
     from api.trade_import import load_replay_rows
 
     _trades, rows = load_replay_rows(db, user_id)
     if stored == _replayed_quantities(rows):
         return True
-    return stored == _replayed_quantities(rows, fees_in_other_coins=False)
+    if stored == _replayed_quantities(rows, stablecoin_cash=False):
+        return True
+    return stored == _replayed_quantities(rows, fees_in_other_coins=False, stablecoin_cash=False)
 
 
 def holdings_mode(db: Session, user_id: int) -> HoldingsMode:

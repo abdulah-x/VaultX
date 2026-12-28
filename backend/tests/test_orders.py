@@ -12,7 +12,9 @@ disagree:
   * a fee in a third coin (BNB on BTCUSDT) leaves that coin's holding at its
     average cost with nothing realized; with no holding of it nothing moves
     and no row appears;
-  * USD stablecoin amounts move nothing (cash is not tracked);
+  * USD stablecoins are cash, a holding at 1 USD a unit: the quote amount of
+    a dollar pair and a stablecoin fee come out of the stablecoin's holding
+    (as far as it holds any) and a SELL's quote amount goes into it;
   * taking more than is held leaves zero;
   * a fee never changes the realized P&L of its own trade.
 
@@ -281,24 +283,43 @@ def test_without_a_dollar_rate_the_coins_still_move_and_no_dollars_are_invented(
 
 # ── Stablecoins are cash ────────────────────────────────────────────────────
 
-def test_a_stablecoin_fee_and_the_stablecoin_leg_move_nothing(client, db, user, exchange):
-    #   held: 5000 USDT, 2 BNB costing 600
-    #   buy 1 BTC @ 30000, fee 30 USDT      BTC 1, cost 30000; USDT and BNB untouched
+def test_a_stablecoin_fee_and_the_stablecoin_leg_move_the_cash_held(client, db, user, exchange):
+    #   held: 40000 USDT (1 USD each), 2 BNB costing 600
+    #   buy 1 BTC @ 30000, fee 30 USDT      BTC 1, cost 30000 (the fee adds nothing to it)
+    #                                       USDT 40000 - 30000 - 30 = 9970; BNB untouched
     #   sell 1 BTC @ 31000, fee 31 USDC     realized 31000 - 30000 = +1000 (the fee does not reduce it)
-    #                                       BTC 0; USDT, BNB untouched; no USDC row
+    #                                       BTC 0; USDT 9970 + 31000 = 40970; BNB untouched;
+    #                                       no USDC is held, so the fee moves nothing and makes no row
     fake = exchange.connect(user, TradingBinance())
-    holding(db, user, "USDT", "5000", "1")
+    holding(db, user, "USDT", "40000", "1")
     holding(db, user, "BNB", "2", "300")
-    untouched = {"USDT": (D("5000"), D("5000"), D("5000")), "BNB": (D("2"), D("2"), D("600"))}
+    untouched = {"BNB": (D("2"), D("2"), D("600"))}
 
     place(client, user, fake, answer("BTCUSDT", "BUY", [("1", "30000", "30", "USDT")], recently(10)))
 
-    assert rows(db, user) == {**untouched, "BTC": (D("1"), D("1"), D("30000"))}
+    assert rows(db, user) == {
+        **untouched, "BTC": (D("1"), D("1"), D("30000")), "USDT": (D("9970"), D("9970"), D("9970")),
+    }
 
     update = place(client, user, fake, answer("BTCUSDT", "SELL", [("1", "31000", "31", "USDC")], recently(5)))
 
     assert_money(update["realized_pnl_usd"], "1000")
-    assert rows(db, user) == {**untouched, "BTC": (D("0"), D("0"), D("0"))}
+    assert rows(db, user) == {
+        **untouched, "BTC": (D("0"), D("0"), D("0")), "USDT": (D("40970"), D("40970"), D("40970")),
+    }
+
+
+def test_a_buy_that_spends_more_cash_than_is_held_leaves_none_and_is_recorded_all_the_same(
+        client, db, user, exchange):
+    #   held: 5000 USDT
+    #   buy 1 BTC @ 30000, fee 30 USDT      only 5000 are there to take: USDT 0, never negative
+    #                                       BTC 1, cost 30000 exactly as if the cash had been there
+    fake = exchange.connect(user, TradingBinance())
+    holding(db, user, "USDT", "5000", "1")
+
+    place(client, user, fake, answer("BTCUSDT", "BUY", [("1", "30000", "30", "USDT")], recently(10)))
+
+    assert rows(db, user) == {"USDT": (D("0"), D("0"), D("0")), "BTC": (D("1"), D("1"), D("30000"))}
 
 
 def test_a_fee_in_the_bought_coin_still_reduces_what_arrives(client, db, user, exchange):
@@ -387,6 +408,7 @@ def test_every_recorded_fill_carries_what_the_replay_gives_for_the_same_history(
     #   6  sell 10 ETH @ 0.06 BTC (0.6 BTC), fee 0.02 BTC
     #                                           0.6 x 30000 - 15000 = +3000;  ETH 0
     #                                           BTC 0.6 - 0.02 = 0.58 arrives, cost 18000
+    #   cash: no USDT is held when the buys run; sells 4 and 5 bring 800 + 20000 = 20800 USDT
     fake = exchange.connect(user, TradingBinance(prices={"BTCUSDT": "30000"}))
     price_point(db, "BTC", "30000", recently(40))
 
@@ -405,6 +427,7 @@ def test_every_recorded_fill_carries_what_the_replay_gives_for_the_same_history(
     assert rows(db, user) == {
         "BNB": (D("0"), D("0"), D("0")), "ETH": (D("0"), D("0"), D("0")),
         "BTC": (D("0.58"), D("0.58"), D("18000")),
+        "USDT": (D("20800"), D("20800"), D("20800")),
     }
 
     # The whole history through the replay that imports and ledger writes use.
@@ -414,7 +437,7 @@ def test_every_recorded_fill_carries_what_the_replay_gives_for_the_same_history(
 
     assert [replayed[t.id] for t in stored] == recorded
     assert {symbol: (p[0] + p[2], p[1]) for symbol, p in positions.items() if p[0] + p[2] > 0} == {
-        "BTC": (D("0.58"), D("18000")),
+        "BTC": (D("0.58"), D("18000")), "USDT": (D("20800"), D("20800")),
     }
 
 

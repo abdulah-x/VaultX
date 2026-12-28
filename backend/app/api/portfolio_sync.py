@@ -550,6 +550,7 @@ def get_enhanced_portfolio(
                 "quantity": p.quantity,
                 "current_price": p.price,
                 "price_available": p.price_available,
+                "price_source": p.price_source,
                 "current_value": p.value,
                 "category": category,
                 "last_updated": updated_at.isoformat() if updated_at else None

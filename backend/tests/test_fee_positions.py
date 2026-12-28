@@ -81,12 +81,13 @@ def test_a_later_sale_of_the_fee_coin_is_measured_against_what_is_left(client, d
     #   sell 2 BNB @ 400 (800 USDT): only 1.5 are there
     #       proceeds for them 800 x 1.5 / 2 = 600, cost 450 -> realized +150
     #   (Before the fee left the position this was 800 - 600 = +200.)
+    #   The 800 USDT of the sale are cash now held (the buys found none to take).
     post_trade(client, user, "BNBUSDT", "BUY", "2", "300", days_ago(10))
     post_trade(client, user, "BTCUSDT", "BUY", "1", "30000", days_ago(9), fee="0.5", fee_asset="BNB")
     sale = trade_id(post_trade(client, user, "BNBUSDT", "SELL", "2", "400", days_ago(8)))
 
     assert recorded(db, user)[sale] == D("150")
-    assert held(db, user) == {"BTC": (D("1"), D("30000"))}
+    assert held(db, user) == {"BTC": (D("1"), D("30000")), "USDT": (D("800"), D("800"))}
     report = trade_based(client, user)
     assert_money(report["realized_pnl"], "150")                # recorded == replayed
     assert_money(replayed_asset(report, "BNB")["realized_pnl"], "150")
@@ -109,7 +110,8 @@ def test_a_bnb_fee_with_no_bnb_held_moves_nothing(client, db, user):
 
     assert recorded(db, user)[sale] == D("100")
     assert_money(trade_based(client, user)["realized_pnl"], "100")
-    assert held(db, user) == {"BTC": (D("1"), D("30000"))}
+    # ... and the 400 USDT of the BNB sale are cash.
+    assert held(db, user) == {"BTC": (D("1"), D("30000")), "USDT": (D("400"), D("400"))}
 
 
 def test_a_bnb_fee_larger_than_the_bnb_held_leaves_none(client, db, user):
@@ -171,7 +173,8 @@ def test_a_btc_fee_on_an_ethbtc_buy_takes_the_quote_amount_plus_the_fee(client, 
     report = trade_based(client, user)
     assert_money(report["realized_pnl"], "9800")               # recorded == replayed
     assert_money(replayed_asset(report, "BTC")["unmatched_sell_quantity"], "0.01")
-    assert held(db, user) == {"ETH": (D("10"), D("15000"))}
+    # ... and the 20000 USDT of that sale are cash.
+    assert held(db, user) == {"ETH": (D("10"), D("15000")), "USDT": (D("20000"), D("20000"))}
 
 
 def test_a_btc_fee_on_an_ethbtc_sell_adds_the_quote_amount_less_the_fee(client, db, user):
@@ -200,7 +203,7 @@ def test_a_btc_fee_on_an_ethbtc_sell_adds_the_quote_amount_less_the_fee(client, 
     report = trade_based(client, user)
     assert_money(report["realized_pnl"], "9200")               # recorded == replayed
     assert_money(replayed_asset(report, "BTC")["unmatched_sell_quantity"], "0")
-    assert held(db, user) == {}
+    assert held(db, user) == {"USDT": (D("19200"), D("19200"))}   # the cash of the last sale
 
 
 # ── What must not change ────────────────────────────────────────────────────
@@ -210,12 +213,13 @@ def test_an_account_with_only_dollar_pairs_and_base_or_dollar_fees_is_unchanged(
     #   buy 1.2 BTC @ 250, fee 3 USDT      2.0 BTC, cost 100 + 300 = 400 (200 each); the 3 USDT is cash
     #   sell 1 BTC @ 300, fee 0.5 BTC      realized 300 - 200 = +100; then the fee leaves:
     #                                      2 - 1 - 0.5 = 0.5 BTC, cost 100
+    #   cash: the buys (and the 3 USDT fee) found none to take; the sale brings 300 USDT
     post_trade(client, user, "BTCUSDT", "BUY", "1", "100", days_ago(10), fee="0.2", fee_asset="BTC")
     post_trade(client, user, "BTCUSDT", "BUY", "1.2", "250", days_ago(9), fee="3", fee_asset="USDT")
     sale = trade_id(post_trade(client, user, "BTCUSDT", "SELL", "1", "300", days_ago(8), fee="0.5", fee_asset="BTC"))
 
     assert recorded(db, user)[sale] == D("100")
-    assert held(db, user) == {"BTC": (D("0.5"), D("100"))}
+    assert held(db, user) == {"BTC": (D("0.5"), D("100")), "USDT": (D("300"), D("300"))}
     report = trade_based(client, user)
     assert_money(report["realized_pnl"], "100")
     assert_money(replayed_asset(report, "BTC")["current_position"], "0.5")
@@ -250,7 +254,12 @@ def test_base_and_dollar_fees_replay_exactly_as_they_did_before():
     assert now == before
     #   0.8 @ 100, then 3.8 BTC costing 1100; sell 1.7: 731.13 - 1100 x 1.7 / 3.8
     assert now[0][3] == D("731.13") - D("1100") * D("1.7") / D("3.8")
-    assert set(now[1]) == {"BTC"}
+    #   cash: the buys find none to take; the sells bring 731.13 + 410; the USDC fee has no USDC to leave
+    assert set(now[1]) == {"BTC", "USDT"}
+    assert now[1]["USDT"][:3] == [D("1141.13"), D("1141.13"), D("0")]
+    #   BTC itself is what it was before cash was tracked
+    assert replay(stablecoin_cash=False)[0] == now[0]
+    assert replay(stablecoin_cash=False)[1]["BTC"] == now[1]["BTC"]
 
 
 def test_holdings_rebuilt_under_the_older_rule_are_still_recognised_and_brought_up_to_date(client, db, user):
