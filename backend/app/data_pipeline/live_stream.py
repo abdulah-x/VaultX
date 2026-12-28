@@ -274,10 +274,16 @@ async def _handle_tick(published_symbol: str, msg: dict, source_symbol: Optional
     event_time_ms = msg.get("E")
     if price is None or event_time_ms is None:
         return False
+    try:
+        timestamp = datetime.fromtimestamp(event_time_ms / 1000, tz=timezone.utc).isoformat()
+    except (TypeError, ValueError, OverflowError, OSError):
+        # An event time that is not a usable number: skip this one message.
+        # Raising here would drop the whole connection for it.
+        return False
     payload = {
         "symbol": published_symbol,
         "price": price,
-        "timestamp": datetime.fromtimestamp(event_time_ms / 1000, tz=timezone.utc).isoformat(),
+        "timestamp": timestamp,
     }
     if source_symbol and source_symbol != published_symbol:
         payload["source_symbol"] = source_symbol
@@ -419,7 +425,9 @@ async def _connect_and_stream(stop: asyncio.Event, state: _IngestState) -> None:
                 data = msg.get("data") if isinstance(msg, dict) else None
                 if isinstance(data, dict):
                     source = data.get("s")
-                    published_as = routes.get(source)
+                    # A symbol that is not a string cannot be looked up (a
+                    # list is unhashable) and is nobody's tick.
+                    published_as = routes.get(source) if isinstance(source, str) else None
                     if published_as:
                         for symbol in published_as:
                             if await _handle_tick(symbol, data, source):
