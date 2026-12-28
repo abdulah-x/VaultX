@@ -92,3 +92,25 @@ tenacity==8.2.3
 
 # PDF generation for tax/audit exports (CSV uses the stdlib csv module).
 fpdf2==2.8.9
+# Not imported by the application: fpdf2 requires it (Pillow>=8.3.2) and
+# imports it at start-up so that it could embed images. Pinned to the version
+# the image already carried, so the build no longer depends on what pip
+# resolves that day.
+#
+# pip-audit reports one advisory against it with no fixed release (checked
+# 2026-12-28: 13.0.0 is the newest on PyPI and every release up to it is
+# affected, so no other pin helps): CVE-2026-137940 / GHSA-rr9w-vmjp-9cg9.
+# PIL.ImageMath's integer divide and modulo crash the process (SIGFPE) on
+# INT32_MIN / -1, reachable when an application runs ImageMath on a crafted
+# 32-bit image. VaultX cannot reach it: api/exports.py::render_pdf is the only
+# user of fpdf2 and draws text cells and rectangles in the built-in Helvetica
+# font; it never calls FPDF.image(), no route accepts an image, nothing in
+# app/ imports PIL, and fpdf2 2.8.9 contains no reference to ImageMath (the
+# module is not even loaded). The fix is merged upstream (python-pillow/Pillow
+# pull 10641) and will be in the release after 13.0.0: move this pin to it,
+# run `bash backend/run_tests.sh tests/test_irr_and_exports.py tests/test_isolation.py`
+# and rebuild. Do not add image embedding to the exports before that.
+# (fpdf2 does produce these PDFs with Pillow uninstalled, but it declares the
+# dependency, so leaving it out means installing with --no-deps and a failing
+# `pip check`; not worth it for a path that cannot be reached.)
+pillow==13.0.0
