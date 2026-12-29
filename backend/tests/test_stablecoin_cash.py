@@ -14,8 +14,9 @@ The rule (docstring of `api.trade_import.replay_realized_pnl`):
     only when the proceeds have no USD value;
   * in ledger mode a positive balance is a holding, valued by the usual price
     precedence (live price, else 1 USD);
-  * invested capital does not count stablecoin deposits (the BUY that spends
-    them counts), and the growth rate keeps cash outside its boundary.
+  * a stablecoin deposit is money the user put in (invested); what was spent
+    on coins counts the BUY that spends it instead; the growth rate keeps cash
+    outside its boundary.
 
 Every test states its arithmetic and asserts exact amounts.
 """
@@ -233,10 +234,10 @@ def test_a_ledger_account_holds_its_cash_and_no_dollar_is_counted_twice(client, 
     # BTC now 150, USDT has no live price (so 1 USD):
     #   value      2 x 150 + 800 x 1 = 1100
     #   cost       200 + 800         = 1000        unrealized +100 (all of it BTC)
-    #   invested   money put into coins: the BUY, 200. The deposit is NOT added (the same
-    #              dollars would count twice: 1200 for 1000 put in), and the 800 still held
-    #              as cash are not capital in coins either
-    #   total P&L  100 / 200 = 50%
+    #   invested   the money put in: the deposit, 1000. The BUY spends that money inside the
+    #              account and is NOT added (1200 for 1000 put in)
+    #   spent on coins   the BUY, 200
+    #   total P&L  100 / 1000 = 10%
     set_price(db, "BTC", "150")
     post_transfer(client, user, "USDT", "deposit", "1000", days_ago(40))
     post_trade(client, user, "BTCUSDT", "BUY", "2", "100", days_ago(39))
@@ -248,8 +249,9 @@ def test_a_ledger_account_holds_its_cash_and_no_dollar_is_counted_twice(client, 
     assert_money(summary["total_portfolio_value"], "1100")
     assert_money(summary["total_invested"], "1000")
     assert_money(summary["total_unrealized_pnl"], "100")
-    assert_money(summary["total_invested_capital"], "200")
-    assert_money(summary["total_pnl_percentage"], "50")
+    assert_money(summary["total_invested_capital"], "1000")
+    assert_money(summary["total_spent_on_coins"], "200")
+    assert_money(summary["total_pnl_percentage"], "10")
     assert summary["unpriced_assets"] == [] and summary["cost_basis_estimated_assets"] == []
 
     cash = next(h for h in get(client, user, "/api/portfolio")["portfolio_summary"]["holdings"]
@@ -348,19 +350,20 @@ def test_holdings_rebuilt_before_cash_was_tracked_still_count_as_the_ledgers_own
     assert stored(db, user, "BTC")[0] == D("0.5")
 
 
-def test_buying_a_stablecoin_with_fiat_is_not_capital_until_it_is_spent_on_a_coin(client, db, user):
+def test_a_stablecoin_bought_with_fiat_is_money_in_once_and_spent_on_a_coin_once(client, db, user):
     # 1 TRY = 0.04 USD.
-    # buy 100 USDT @ 25 TRY (100 USD of lira)     cash 100; not capital put into coins
-    # buy 0.5 BTC @ 120 USDT (60 USDT)            capital 60; cash 40
-    # BTC now 120: value 0.5 x 120 + 40 = 100; invested capital 60 (before: 100 + 60 = 160,
-    # the same dollars counted at both steps)
+    # buy 100 USDT @ 25 TRY (100 USD of lira)     100 came in; cash 100; nothing spent on coins
+    # buy 0.5 BTC @ 120 USDT (60 USDT)            60 spent on coins; cash 40
+    # BTC now 120: value 0.5 x 120 + 40 = 100; invested 100 (not 100 + 60 = 160, the same
+    # dollars counted at both steps); spent on coins 60
     price_point(db, "TRY", "0.04", days_ago(10))
     set_price(db, "BTC", "120")
     post_trade(client, user, "USDTTRY", "BUY", "100", "25", days_ago(10))
     post_trade(client, user, "BTCUSDT", "BUY", "0.5", "120", days_ago(9))
 
     summary = get(client, user, "/api/pnl/summary")["summary"]
-    assert_money(summary["total_invested_capital"], "60")
+    assert_money(summary["total_invested_capital"], "100")
+    assert_money(summary["total_spent_on_coins"], "60")
     assert stored(db, user, "USDT") == (D("40"), D("40"), D("1"))
     # TRY was spent without ever having been seen arriving: nothing is held of it.
     assert stored(db, user, "TRY") is None or stored(db, user, "TRY")[0] == D("0")

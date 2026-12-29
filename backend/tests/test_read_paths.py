@@ -257,7 +257,7 @@ def test_a_dashboard_load_replays_and_totals_the_history_once(bnb_account, count
 # ── One read per request ────────────────────────────────────────────────────
 
 @pytest.mark.parametrize("path", [
-    "/api/portfolio/kpis", "/api/pnl/details", "/api/pnl/comprehensive?days=0", "/api/pnl/SOL",
+    "/api/portfolio/kpis", "/api/portfolio/money", "/api/pnl/details", "/api/pnl/comprehensive?days=0", "/api/pnl/SOL",
 ])
 def test_a_request_that_finds_nothing_cached_reads_the_trades_once(client, bnb_account, statements, monkeypatch, path):
     created, original = [], valuation.HistoricPrices
@@ -337,7 +337,7 @@ def test_a_recent_moment_priced_from_a_tick_is_kept_briefly(client, db, bnb_acco
     price_point(db, "BNB", "310", moment - timedelta(hours=2))
     exchange_trade(db, bnb_account, "SOLBNB", "SOL", "BNB", "BUY", "1", "0.4", moment)
 
-    before = get(client, bnb_account, "/api/portfolio/kpis")["kpis"]["invested_capital_usd"]
+    before = get(client, bnb_account, "/api/portfolio/kpis")["kpis"]["spent_on_coins_usd"]
 
     assert_money(before, "8824")  # 8700 + 0.4 x 310
     assert 0 < ttl_of(redis, "trade_totals") <= SHORT
@@ -347,7 +347,7 @@ def test_a_recent_moment_priced_from_a_tick_is_kept_briefly(client, db, bnb_acco
     version = cache.user_version(bnb_account.id)
     price_point(db, "BNB", "320", moment + timedelta(minutes=5))
     redis.delete(*cache_keys(redis, "trade_totals"), *cache_keys(redis, "portfolio_kpis"))
-    after = get(client, bnb_account, "/api/portfolio/kpis")["kpis"]["invested_capital_usd"]
+    after = get(client, bnb_account, "/api/portfolio/kpis")["kpis"]["spent_on_coins_usd"]
 
     assert_money(after, "8828")  # 8700 + 0.4 x 320
     assert cache.user_version(bnb_account.id) == version
@@ -364,7 +364,8 @@ def test_the_same_moment_is_settled_once_it_is_48_hours_old(client, db, bnb_acco
 
 
 def test_a_recent_sale_does_not_shorten_totals_that_never_value_it(client, db, bnb_account, redis):
-    # Invested capital counts buys and deposits; the realized figure is stored on the sale.
+    # What was spent on coins counts buys and deposits, money in only what the balance does
+    # not cover; the realized figure is stored on the sale.
     moment = utc_now() - timedelta(hours=5)
     price_point(db, "BNB", "310", moment)
     exchange_trade(db, bnb_account, "SOLBNB", "SOL", "BNB", "SELL", "1", "0.4", moment)
@@ -386,7 +387,7 @@ def test_an_unknown_price_is_kept_briefly_however_old(client, db, bnb_account, r
 def test_a_value_taken_from_the_current_price_is_not_kept(client, db, bnb_account, redis):
     exchange_trade(db, bnb_account, "SOLBNB", "SOL", "BNB", "BUY", "1", "0.4", utc_now() - timedelta(minutes=5))
 
-    assert_money(get(client, bnb_account, "/api/portfolio/kpis")["kpis"]["invested_capital_usd"], "8860")
+    assert_money(get(client, bnb_account, "/api/portfolio/kpis")["kpis"]["spent_on_coins_usd"], "8860")
     assert cache_keys(redis, "trade_totals") == []
 
 

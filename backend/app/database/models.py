@@ -1,4 +1,4 @@
-from sqlalchemy import Column, Integer, String, Float, DateTime, Boolean, Text, ForeignKey, DECIMAL, Date, Index, PrimaryKeyConstraint, UniqueConstraint
+from sqlalchemy import Column, Integer, String, Float, DateTime, Boolean, Text, ForeignKey, DECIMAL, CheckConstraint, Date, Index, PrimaryKeyConstraint, UniqueConstraint
 from sqlalchemy.orm import relationship
 from sqlalchemy.sql import expression, func
 from .connection import Base
@@ -332,6 +332,10 @@ class Transfer(Base):
             name="uq_transfers_user_source_direction_external_id",
         ),
         Index("ix_transfers_user_occurred", "user_id", "occurred_at"),
+        # Not IN (...): PostgreSQL spells that differently after a dump and
+        # restore, and the restore check compares constraints as text.
+        CheckConstraint("kind = 'transfer' OR kind = 'p2p' OR kind = 'opening'", name="ck_transfers_kind"),
+        CheckConstraint("(fiat_currency IS NULL) = (fiat_amount IS NULL)", name="ck_transfers_fiat_pair"),
     )
 
     id = Column(Integer, primary_key=True)
@@ -339,6 +343,11 @@ class Transfer(Base):
     asset_id = Column(Integer, ForeignKey("assets.id"), nullable=False, index=True)
 
     direction = Column(String(10), nullable=False)  # 'deposit', 'withdrawal'
+    # 'transfer' (another wallet), 'p2p' (bought from or sold to a person for
+    # fiat) or 'opening' (a balance from before the recorded history).
+    kind = Column(String(20), nullable=False, default='transfer', server_default='transfer')
+    fiat_currency = Column(String(10))  # what a p2p order was paid in, e.g. PKR; with fiat_amount or not at all
+    fiat_amount = Column(DECIMAL(24, 8))
     amount = Column(DECIMAL(20, 8), nullable=False)
     fee = Column(DECIMAL(20, 8), nullable=False, default=0)  # in the transferred asset
     network = Column(String(50))

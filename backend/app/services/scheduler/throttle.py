@@ -52,6 +52,8 @@ METHOD_WEIGHTS: Dict[str, int] = {
     # are still counted here so a transfer import cannot run unmetered.
     "get_deposit_history": 10,
     "get_withdraw_history": 10,
+    "funding_wallet": 1,
+    "get_c2c_trade_history": 1,
 }
 DEFAULT_WEIGHT = 20
 # Opening a client: a ping, the account read and the key-permission check.

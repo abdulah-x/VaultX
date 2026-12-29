@@ -546,7 +546,13 @@ def recompute_realized_pnl(db: Session, user_id: int, symbols: Optional[set] = N
     replay's end positions (see replay_realized_pnl); it is left empty when the
     user has neither trades nor transfers. Returns whether any trade row was
     written: only those whose stored value differs are.
+
+    First moves an opening balance VaultX dated itself back before the oldest
+    record: every change to the history ends here, so it always comes first.
     """
+    from services.ledger.transfers import settle_opening_dates
+
+    settle_opening_dates(db, user_id)
     trades, rows = load_replay_rows(db, user_id)
     if not rows:
         return False

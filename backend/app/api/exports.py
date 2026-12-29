@@ -3,8 +3,8 @@ Tax & audit exports — CSV / PDF downloads of spot history.
 
 Two endpoints:
 - /api/export/transactions : the user's stored trades.
-- /api/export/tax          : trades + deposits + withdrawals + conversions,
-  laid out for tax.
+- /api/export/tax          : trades + deposits + withdrawals + P2P orders +
+  conversions, laid out for tax.
 
 Both are built from what the account has STORED, whatever its source: trades
 imported from Binance, from a CSV file or entered by hand, and the completed
@@ -58,7 +58,7 @@ from core.guest import is_guest_user
 from database.models import User, Trade, Asset
 from services.analytics.valuation import QuoteConverter
 from services.binance.client import get_user_client, ms_from_utc, run_sync
-from services.ledger.transfers import load_transfers
+from services.ledger.transfers import KIND_OPENING, KIND_P2P_ORDER, load_transfers
 
 router = APIRouter()
 logger = logging.getLogger(__name__)
@@ -69,11 +69,12 @@ TRADE_COLUMNS = [
 ]
 # usd_value: what the row's amount was worth in USD when it happened (a trade's
 # quote amount, a transfer's amount). realized_pnl_usd: only on a SELL. Both are
-# empty when unknown.
+# empty when unknown. fiat_currency / fiat_amount: what a P2P order was paid in,
+# exactly as paid; empty on every other row.
 TAX_COLUMNS = [
     "record_type", "datetime", "asset", "side", "amount", "price",
     "quote_amount", "quote_asset", "fee", "fee_asset", "status", "reference",
-    "usd_value", "realized_pnl_usd",
+    "usd_value", "realized_pnl_usd", "fiat_currency", "fiat_amount",
 ]
 
 # Binance rejects wider spans: convert/tradeFlow 30 days.
@@ -283,13 +284,28 @@ def _transfer_rows(db: Session, user_id: int, start: datetime, end: datetime):
     balance, and it is the completed ones the cost basis is built on. The fee
     is in the transferred asset. `usd_value` is the value stored with the
     transfer, empty when none was.
+
+    A P2P order is P2P_BUY or P2P_SELL (with `side` and the fiat that changed
+    hands), and a balance from before the recorded history OPENING_BALANCE, so
+    neither reads as a transfer between the user's own wallets. A P2P_BUY's
+    amount is what arrived, after the fee.
     """
     for t in load_transfers(db, user_id, start, end):
         fee = t["fee"] if t["fee"] else None
+        deposit = t["direction"] == "deposit"
+        side = ""
+        if t["kind"] == KIND_P2P_ORDER:
+            side = "BUY" if deposit else "SELL"
+            record_type = f"P2P_{side}"
+        elif t["kind"] == KIND_OPENING:
+            record_type = "OPENING_BALANCE"
+        else:
+            record_type = "DEPOSIT" if deposit else "WITHDRAWAL"
         yield _tax_row(
-            record_type="DEPOSIT" if t["direction"] == "deposit" else "WITHDRAWAL",
+            record_type=record_type,
             datetime=_stored_moment(t["occurred_at"]),
             asset=t["asset"],
+            side=side,
             amount=_plain(t["amount"]),
             fee=_plain(fee),
             fee_asset=t["asset"] if fee else "",
@@ -298,6 +314,8 @@ def _transfer_rows(db: Session, user_id: int, start: datetime, end: datetime):
             # nothing outside this application.
             reference=t["tx_id"] or (t["external_id"] if t["source"] != "manual" else "") or "",
             usd_value=_plain(t["usd_value"]),
+            fiat_currency=t["fiat_currency"] or "",
+            fiat_amount=_plain(t["fiat_amount"]),
         )
 
 
@@ -682,9 +700,9 @@ async def export_tax(
     current_user: User = Depends(get_current_active_user),
     db: Session = Depends(get_db),
 ):
-    """Tax/audit sheet: trades, deposits, withdrawals, and conversions.
+    """Tax/audit sheet: trades, deposits, withdrawals, P2P orders, and conversions.
 
-    Trades, deposits and withdrawals come from what the account has stored
+    Trades, deposits, withdrawals and P2P orders come from what the account has stored
     (imported from Binance or a CSV file, or entered by hand), so the sheet
     does not need a Binance connection; with nothing recorded in the period it
     is a valid file with the header row only. Each trade carries its USD value

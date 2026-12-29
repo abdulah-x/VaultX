@@ -516,7 +516,8 @@ def withdrawal(record_id, coin, amount, when, status=6, **extra) -> dict:
 
 
 class FakeWallet:
-    """Stands in for the python-binance client: only the two history calls."""
+    """Stands in for the python-binance client: only the history calls. It has
+    no P2P orders (tests/test_p2p.py)."""
 
     def __init__(self, deposits=(), withdrawals=(), failing=()):
         self.deposits, self.withdrawals, self.failing = list(deposits), list(withdrawals), set(failing)
@@ -535,6 +536,11 @@ class FakeWallet:
     def get_withdraw_history(self, **params):
         applied = lambda row: millis(datetime.strptime(row["applyTime"], "%Y-%m-%d %H:%M:%S"))
         return self._page("withdrawals", self.withdrawals, applied, **params)
+
+    def get_c2c_trade_history(self, **params):
+        if "p2p" in self.failing:
+            raise RuntimeError("Binance did not answer")
+        return {"code": "000000", "message": "success", "data": [], "total": 0, "success": True}
 
 
 @pytest.fixture
@@ -590,7 +596,7 @@ def test_import_stores_deposits_and_withdrawals(client, db, user, connect):
     assert out["fee_asset"] == "ETH" and out["usd_value"] is None
     assert data["last_import"]["status"] == "success" and data["last_import"]["source"] == "binance"
     assert data["last_import"]["imported_new"] == 2
-    run = db.query(ImportRun).filter(ImportRun.user_id == user.id).one()
+    run = db.query(ImportRun).filter(ImportRun.user_id == user.id, ImportRun.kind == KIND_TRANSFERS).one()
     assert (run.kind, run.status, run.imported_count) == ("transfers", "success", 2)
 
 
@@ -645,13 +651,13 @@ def test_one_history_failing_is_a_partial_import(client, db, user, connect):
     assert last["status"] == "partial" and last["error"] == "withdrawals"
 
 
-def test_both_histories_failing_is_an_upstream_error(client, db, user, connect):
-    connect(FakeWallet(failing={"deposits", "withdrawals"}))
+def test_every_history_failing_is_an_upstream_error(client, db, user, connect):
+    connect(FakeWallet(failing={"deposits", "withdrawals", "p2p"}))
 
     response = run_import(client, user)
 
     error = assert_error(response, 502, "EXTERNAL_API_ERROR")
-    assert error["details"]["unavailable"] == ["deposits", "withdrawals"]
+    assert error["details"]["unavailable"] == ["deposits", "withdrawals", "p2p"]
     assert stored(db, user) == []
     assert listing(client, user)["last_import"]["status"] == "failed"
     audit = db.query(AuditLog).filter(AuditLog.action_type == "transfer_import").one()

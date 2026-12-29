@@ -263,6 +263,41 @@ def test_sync_also_stores_new_deposits_and_withdrawals(client, db, user, exchang
     assert db.query(Transfer).filter(Transfer.user_id == user.id).count() == 2
 
 
+def test_sync_counts_the_funding_wallet_where_p2p_purchases_arrive(client, db, user, exchange):
+    fake = exchange.connect(user, FakeBinance({"USDT": ("100", "5"), "BTC": "1"}, {"BTCUSDT": "20000"}), testnet=False)
+    fake.funding = {
+        "USDT": {"free": "40", "locked": "3", "freeze": "2", "withdrawing": "1"},
+        "ETH": {"free": "2"}, "SOL": {"free": "0"},
+    }
+
+    body = sync(client, user).json()
+
+    held = holdings(db, user)
+    assert {symbol: quantity for symbol, (quantity, _cost) in held.items()} == {"USDT": 151, "BTC": 1, "ETH": 2}
+    assert body["wallets_unavailable"] == []
+
+
+def test_sync_without_the_right_to_read_the_funding_wallet_says_so(client, db, user, exchange):
+    fake = exchange.connect(user, FakeBinance({"USDT": "100"}), testnet=False)
+    fake.fail("funding_wallet", binance_error(-2015, "Invalid API-key, IP, or permissions for action."))
+
+    response = sync(client, user)
+
+    assert response.status_code == 200 and response.json()["wallets_unavailable"] == ["funding"]
+    assert holdings(db, user)["USDT"][0] == 100
+
+
+def test_a_funding_wallet_that_does_not_answer_fails_the_sync_and_keeps_the_holdings(client, db, user, exchange):
+    fake = exchange.connect(user, FakeBinance({"USDT": "100"}), testnet=False)
+    fake.funding = {"USDT": {"free": "50"}}
+    assert sync(client, user).status_code == 200
+    fake.fail("funding_wallet", binance_error(-1001, "Internal error", status=500))
+
+    assert sync(client, user).status_code >= 500
+
+    assert holdings(db, user)["USDT"][0] == 150
+
+
 def test_a_failed_sync_is_an_error_and_is_recorded(client, db, user, exchange):
     fake = exchange.connect(user, FakeBinance(balances={"BTC": "1"}, prices={"BTCUSDT": "100"}))
     assert sync(client, user).status_code == 200

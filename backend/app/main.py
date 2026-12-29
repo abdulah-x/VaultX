@@ -245,6 +245,7 @@ app.add_middleware(GuestRestrictionMiddleware)
 # MAX_UPLOAD_BODY_BYTES instead.
 LARGE_BODY_PREFIXES: Tuple[str, ...] = (
     "/api/trades/import/csv",
+    "/api/transfers/p2p/import/csv",
 )
 
 

@@ -105,7 +105,8 @@ def replay_now(account):
 
 def costed_in_cache(account):
     key = valuation.named_key(valuation.trade_key_template(account.id, None), valuation._COSTED_QUANTITIES)
-    return valuation._restore_costed_quantities(cache_get(key))
+    costed = valuation._restore_costed(cache_get(key))
+    return None if costed is None else {symbol: quantity for symbol, (quantity, _cost) in costed.items()}
 
 
 # ── Rounding ────────────────────────────────────────────────────────────────

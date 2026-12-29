@@ -242,15 +242,10 @@ def _legacy_row(cells: Dict[str, str]) -> Tuple[Dict[str, Any], List[Dict[str, s
     }, []
 
 
-def parse_trade_csv(text: str, requested_format: str = "auto") -> ParsedCsv:
-    """Read CSV text into rows ready for validation.
-
-    Raises ValidationError for a file that cannot be read at all (empty, no
-    recognisable header) and PayloadTooLargeError past MAX_CSV_ROWS. Problems
-    with individual rows are returned in `errors`.
-    """
-    if requested_format not in ("auto",) + FORMATS:
-        raise ValidationError(f"format must be one of: auto, {', '.join(FORMATS)}")
+def read_table(text: str) -> Tuple[List[str], List[List[str]]]:
+    """(header cells, data rows) of CSV text, blank lines left out. The
+    delimiter is taken from the header line. Raises ValidationError for text
+    that is not a CSV."""
     text = text.lstrip("\ufeff")
     if "\x00" in text:
         raise ValidationError("The CSV contains NUL characters; export it again as plain UTF-8 text.")
@@ -267,27 +262,48 @@ def parse_trade_csv(text: str, requested_format: str = "auto") -> ParsedCsv:
     if not records:
         raise ValidationError("The CSV is empty.")
 
-    header, data = records[0], records[1:]
-    detected, columns = _detect(header, requested_format)
+    return records[0], records[1:]
+
+
+def check_row_count(data: List[List[str]], records_name: str) -> None:
+    """Refuse a file with no data rows, or with more than MAX_CSV_ROWS."""
     if not data:
-        raise ValidationError("The CSV has a header but no trades.")
+        raise ValidationError(f"The CSV has a header but no {records_name}.")
     if len(data) > MAX_CSV_ROWS:
         raise PayloadTooLargeError(
             f"The CSV has {len(data)} rows; at most {MAX_CSV_ROWS} can be imported at once. Split the file.",
             {"rows": len(data), "max_rows": MAX_CSV_ROWS},
         )
 
+
+def row_shape_error(record: List[str], width: int) -> Optional[str]:
+    """What is wrong with a data row before any of its cells is read, or None."""
+    if len(record) != width:
+        return f"expected {width} columns, found {len(record)}"
+    if any(len(cell) > _MAX_CELL_CHARS for cell in record):
+        return "a cell is too long"
+    return None
+
+
+def parse_trade_csv(text: str, requested_format: str = "auto") -> ParsedCsv:
+    """Read CSV text into rows ready for validation.
+
+    Raises ValidationError for a file that cannot be read at all (empty, no
+    recognisable header) and PayloadTooLargeError past MAX_CSV_ROWS. Problems
+    with individual rows are returned in `errors`.
+    """
+    if requested_format not in ("auto",) + FORMATS:
+        raise ValidationError(f"format must be one of: auto, {', '.join(FORMATS)}")
+    header, data = read_table(text)
+    detected, columns = _detect(header, requested_format)
+    check_row_count(data, "trades")
+
     parsed = ParsedCsv(format=detected, rows_total=len(data))
     width = len(header)
     for number, record in enumerate(data, start=1):
-        if len(record) != width:
-            parsed.errors.append({
-                "row": number, "field": None,
-                "message": f"expected {width} columns, found {len(record)}",
-            })
-            continue
-        if any(len(cell) > _MAX_CELL_CHARS for cell in record):
-            parsed.errors.append({"row": number, "field": None, "message": "a cell is too long"})
+        problem = row_shape_error(record, width)
+        if problem is not None:
+            parsed.errors.append({"row": number, "field": None, "message": problem})
             continue
         cells = {name: record[i] for name, i in columns.items()}
         if detected == FORMAT_BINANCE:

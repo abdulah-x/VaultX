@@ -6,7 +6,8 @@ Positions, realized totals and percentage bases come from
 `services/analytics/valuation.py`, the same source pnl.py and portfolio.py use,
 so `pnl_summary` here agrees with them. Headline P&L figures are all-time; the
 `days` window scopes the *activity* figures (period realized P&L, trade counts,
-volume, fees, the daily series).
+volume, fees, the daily series). `total_invested_capital` is the money the user
+put in; with a symbol filter, what was spent on that asset.
 """
 from fastapi import APIRouter, Depends, Query
 from sqlalchemy.orm import Session
@@ -477,6 +478,7 @@ class AdvancedPnLCalculator:
             "total_portfolio_value": totals.total_value,
             "total_invested": totals.cost_basis,
             "total_invested_capital": account.invested_capital,
+            "total_spent_on_coins": account.spent_on_coins,
             "realized_pnl": account.realized.total,
             "period_realized_pnl": pnl_results["realized_vs_unrealized"]["period_realized_pnl"],
             "unrealized_pnl": totals.unrealized,

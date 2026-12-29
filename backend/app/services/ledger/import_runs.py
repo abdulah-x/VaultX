@@ -17,6 +17,7 @@ logger = logging.getLogger(__name__)
 
 KIND_TRADES = "trades"
 KIND_TRANSFERS = "transfers"
+KIND_P2P = "p2p"  # P2P orders; apart from the transfers, because each history has its own import window
 
 _MAX_ERROR_LENGTH = 500
 
@@ -74,11 +75,14 @@ def record_import_run(
 
 
 def last_import_run(db: Session, user_id: int, kind: str,
-                    statuses: Optional[tuple] = None) -> Optional[Dict[str, Any]]:
-    """The user's most recent run of `kind` (optionally only with one of `statuses`)."""
+                    statuses: Optional[tuple] = None, source: Optional[str] = None) -> Optional[Dict[str, Any]]:
+    """The user's most recent run of `kind` (optionally only with one of
+    `statuses`, or from `source`)."""
     query = db.query(ImportRun).filter(ImportRun.user_id == user_id, ImportRun.kind == kind)
     if statuses:
         query = query.filter(ImportRun.status.in_(statuses))
+    if source:
+        query = query.filter(ImportRun.source == source)
     run = query.order_by(ImportRun.finished_at.desc(), ImportRun.id.desc()).first()
     if run is None:
         return None

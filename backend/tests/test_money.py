@@ -56,8 +56,9 @@ def stored_holding(db, account, symbol):
 #         XYZ buy 20 -> 30.  30 USDT at 1 USD: value 30, cost 30, unrealized 0
 #   total value 930, cost basis 830, unrealized +100 (100/830 = 12.0482%)   XYZ left out
 #   realized 150 - 30 + 10 = 130;  total P&L 230
-#   capital put in by BUYs = 600 + 500 + 40 + 20 = 1160, less the 20 behind the
-#   unpriced XYZ = 1140;  total return 230/1140 = 20.1754%  (held cash is not capital)
+#   money put in: no deposit is recorded, so it is the cash the buys needed beyond what
+#   there was: 200 + 400 (BTC) + 80 (ETH, 420 there) + 40 (SOL) = 720;  total return
+#   230/720 = 31.9444%.  Spent on coins by BUYs = 600 + 500 + 40 + 20 = 1160
 
 @pytest.fixture
 def ledger(client, db, user):
@@ -113,8 +114,9 @@ def test_pnl_summary_totals(client, user, ledger):
     assert_money(summary["total_unrealized_pnl_percentage"], "12.0482")
     assert_money(summary["total_realized_pnl"], "130")
     assert_money(summary["total_pnl"], "230")
-    assert_money(summary["total_invested_capital"], "1140")
-    assert_money(summary["total_pnl_percentage"], "20.1754")
+    assert_money(summary["total_invested_capital"], "720")
+    assert_money(summary["total_spent_on_coins"], "1160")
+    assert_money(summary["total_pnl_percentage"], "31.9444")
     assert summary["asset_count"] == 4  # BTC, ETH, XYZ and the USDT cash
     assert summary["profitable_assets"] == 1 and summary["losing_assets"] == 1
     assert summary["unknown_realized_trades"] == 0 and summary["non_usd_trades_excluded"] == 0
@@ -217,9 +219,11 @@ def test_every_summary_endpoint_reports_the_same_totals(client, user, ledger):
     kpis = get(client, user, "/api/portfolio/kpis")["kpis"]
     assert_money(kpis["portfolio_value_usd"], "930")
     assert_money(kpis["invested_usd"], "830")
-    assert_money(kpis["invested_capital_usd"], "1140")
+    assert_money(kpis["invested_capital_usd"], "720")
+    assert_money(kpis["money"]["invested_usd"], "720")
+    assert_money(kpis["spent_on_coins_usd"], "1160")
     assert_money(kpis["capital_gain"]["total_usd"], "230")
-    assert_money(kpis["capital_gain"]["total_percent"], "20.1754")
+    assert_money(kpis["capital_gain"]["total_percent"], "31.9444")
     assert_money(kpis["capital_gain"]["unrealized_usd"], "100")
     assert_money(kpis["capital_gain"]["realized_usd"], "130")
     assert kpis["unpriced_assets"] == ["XYZ"]
@@ -229,8 +233,9 @@ def test_every_summary_endpoint_reports_the_same_totals(client, user, ledger):
     assert_money(comprehensive["realized_pnl"], "130")
     assert_money(comprehensive["unrealized_pnl"], "100")
     assert_money(comprehensive["total_pnl"], "230")
-    assert_money(comprehensive["total_pnl_percentage"], "20.1754")
-    assert_money(comprehensive["total_invested_capital"], "1140")
+    assert_money(comprehensive["total_pnl_percentage"], "31.9444")
+    assert_money(comprehensive["total_invested_capital"], "720")
+    assert_money(comprehensive["total_spent_on_coins"], "1160")
 
 
 def test_the_single_asset_report(client, user, ledger):

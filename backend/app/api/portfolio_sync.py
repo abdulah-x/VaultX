@@ -20,7 +20,7 @@ from core.audit import log_audit_event
 from core.decimal_utils import stringify_decimals
 from database.models import User, Holding, Asset, Trade
 from services.binance.client import get_user_connection, raw_redis, release_db, run_sync, utcnow_naive
-from services.binance.account import get_balances
+from services.binance.account import get_wallet_balances
 from services.analytics.valuation import load_positions, summarize_positions, unpriced_fields
 from services.ledger.holdings import (
     LedgerReplay, as_stored, history_basis, publish_change, replay_positions, set_figures, take_ledger_lock,
@@ -262,7 +262,7 @@ class AdvancedPortfolioSync:
             client = connection.client
 
             # An empty list here is a real, empty account; errors raise.
-            binance_balances = await run_sync(get_balances, client)
+            binance_balances, missing_wallets = await run_sync(get_wallet_balances, client, connection.testnet)
             all_tickers = await run_sync(client.get_all_tickers)
             tickers = {t['symbol']: Decimal(str(t['price'])) for t in all_tickers}
             prices = {b['asset']: usd_price(b['asset'], tickers) for b in binance_balances}
@@ -292,7 +292,7 @@ class AdvancedPortfolioSync:
 
             logger.info(f"✅ Portfolio sync completed for user {user_id} in {sync_duration:.2f}s")
 
-            # Deposits and withdrawals since the last import, stored for the
+            # Deposits, withdrawals and P2P orders since the last import, for the
             # record (services/ledger/transfers.py). Best effort and after the
             # holdings are committed: whatever happens here, the sync succeeded.
             try:
@@ -309,6 +309,8 @@ class AdvancedPortfolioSync:
                 "duration_seconds": sync_duration,
                 "synced_at": sync_end_time.isoformat() + "Z",
                 "total_assets": len(processed_assets),
+                # "funding" when the key may not read it: P2P purchases still there are not in the holdings.
+                "wallets_unavailable": missing_wallets,
                 "unpriced_assets": [a["asset"] for a in processed_assets if a["price_usd"] is None],
                 "categories": {
                     "major_coins": len([a for a in processed_assets if a["category"] == "major"]),

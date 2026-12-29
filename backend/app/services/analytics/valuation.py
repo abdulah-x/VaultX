@@ -67,15 +67,20 @@ Cash in the totals (no money is counted twice)
     * Value: a stablecoin balance is a holding worth its price (live, else
       1 USD), in ledger mode from the replay and in exchange mode from the
       sync. The coin it was spent on is no longer cash, so nothing overlaps.
-    * Invested capital is money put into COINS: the USD cost of every BUY of
-      a non-stablecoin plus the USD value of every non-stablecoin deposit.
-      Cash is outside it on every side, because the same dollars would
-      otherwise be counted twice: a stablecoin deposit is not added (the BUY
-      that spends it is), buying a stablecoin with fiat (USDTTRY) is not
-      added (the BUY that spends that stablecoin is), and the cost of the
-      cash still held is not part of the floor under the total-return base
-      (`return_base`): held cash is partly the proceeds of earlier sales,
-      profit included, not capital put in.
+    * Invested, for the ACCOUNT, is the money the user put in: P2P purchases,
+      deposits, opening balances, and money that must have come in although no
+      record shows it. Trades move that money around inside the account and
+      add nothing to it, however often it is spent again. The rule, the
+      account's boundary (fiat included), money taken out and the profit
+      between them are in `services/analytics/money_flow.py`
+      (`AccountPnL.invested_capital`).
+    * What was SPENT ON COINS is another figure: the USD cost of every BUY of
+      a non-stablecoin plus the USD value of every non-stablecoin deposit
+      (`invested_capital`, `AccountPnL.spent_on_coins`). It counts reinvested
+      proceeds again at every BUY. Per coin it is the only meaningful base and
+      is that coin's invested figure (`AccountPnL.asset_invested`). Cash is
+      outside it on every side: a stablecoin deposit, or a stablecoin bought
+      with fiat (USDTTRY), is counted when a BUY spends it, not before.
     * The growth rate (`irr.py`) keeps cash outside its boundary: money goes
       in when a stablecoin is spent on a coin and comes out when a coin is
       sold for one, stablecoin transfers are not flows, and stablecoin
@@ -84,10 +89,11 @@ Cash in the totals (no money is counted twice)
 
 Percentages
     Unrealized % is unrealized P&L over the remaining (priced) cost basis.
-    Total return % is (realized + unrealized) over total invested capital: the
-    USD cost of every BUY of a non-stablecoin plus the USD value of every
-    non-stablecoin deposit, which does not shrink when a position is sold
-    down or withdrawn.
+    Total return % is (realized + unrealized) over what was invested: for the
+    account the money put in, for one coin what was spent on that coin.
+    Neither shrinks when a position is sold down or withdrawn. When holdings
+    are unpriced their P&L is left out while the money behind them stays in
+    the account's base, because nothing tells which part of it that was.
 """
 import logging
 from collections.abc import Sequence
@@ -112,9 +118,10 @@ logger = logging.getLogger(__name__)
 # itself is in historic_prices.py; the old name is kept for importers).
 QUOTE_PRICE_MAX_AGE = PRICE_MAX_GAP
 
-# Trade-derived totals (realized P&L, invested capital) are cached per user for
-# this long. They hold no current price, and the key carries the user's data
-# version, so `core.cache.bump_user_version` drops them at once after a write.
+# Trade-derived totals (realized P&L, spent on coins, recorded money in and
+# out) are cached per user for this long. They hold no current price, and the
+# key carries the user's data version, so `core.cache.bump_user_version` drops
+# them at once after a write.
 TRADE_TOTALS_TTL_SECONDS = 300
 
 # The same for a result that used an UNSETTLED price (`QuoteConverter`): one
@@ -282,59 +289,64 @@ def _load_positions(
     return positions, live
 
 
-# Quantity each asset's replay ends with at a known cost, cached per user and
-# data version (it depends on the history alone, not on current prices).
-_COSTED_QUANTITIES = "costed_quantities1"
+# Quantity each asset's replay ends with at a known cost, and that cost, cached
+# per user and data version (they depend on the history alone, not on current
+# prices).
+_COSTED_QUANTITIES = "costed_quantities2"
 COSTED_QUANTITIES_TTL_SECONDS = 300
 
 
-def _restore_costed_quantities(cached: Any) -> Optional[Dict[str, Decimal]]:
-    """The cached quantities, or None when they are missing or malformed."""
+def _dump_costed(positions: Dict[str, List[Any]]) -> List[List[str]]:
+    from api.trade_import import POSITION_COST, POSITION_QTY
+
+    return [
+        [symbol, str(position[POSITION_QTY]), str(position[POSITION_COST])]
+        for symbol, position in positions.items()
+        if symbol and position[POSITION_QTY] > 0
+    ]
+
+
+def _restore_costed(cached: Any) -> Optional[Dict[str, Tuple[Decimal, Decimal]]]:
+    """The cached {symbol: (quantity, cost)}, or None when missing or malformed."""
     if not isinstance(cached, list):
         return None
     try:
-        return {str(symbol): Decimal(quantity) for symbol, quantity in cached}
+        return {str(symbol): (Decimal(quantity), Decimal(cost)) for symbol, quantity, cost in cached}
     except (TypeError, ValueError, ArithmeticError) as e:
         logger.warning("ignoring malformed cached costed quantities: %s", e)
         return None
 
 
-def replayed_costed_quantities(
+def replayed_costed(
     db: Session, user_id: int, history: Optional["AccountHistory"] = None
-) -> Dict[str, Decimal]:
-    """{asset symbol: quantity the user's trades and completed transfers leave
-    at a known cost} (the shared replay's end positions; positive only).
+) -> Dict[str, Tuple[Decimal, Decimal]]:
+    """{asset symbol: (quantity the user's trades and completed transfers leave
+    at a known cost, that cost in USD)} (the shared replay's end positions;
+    positive only).
 
     `history` lets a request that reads the account's history anyway replay
     the rows and prices it already has; the result is the same."""
     # The key is taken before the rows are read (see `trade_key_template`).
     template = history.full_template if history is not None else trade_key_template(user_id, None)
     key = named_key(template, _COSTED_QUANTITIES)
-    costed = _restore_costed_quantities(cache_get(key))
+    costed = _restore_costed(cache_get(key))
     if costed is not None:
         return costed
-    # Imported here: api.trade_import and services.ledger import this module.
-    from api.trade_import import POSITION_QTY
+    # Imported here: services.ledger imports this module.
     from services.ledger.holdings import replay_positions
 
     with single_flight(key):
-        costed = _restore_costed_quantities(cache_get(key))
+        costed = _restore_costed(cache_get(key))
         if costed is not None:
             return costed
         positions = history.replay() if history is not None else replay_positions(db, user_id)
-        costed = {
-            symbol: position[POSITION_QTY]
-            for symbol, position in positions.items()
-            if symbol and position[POSITION_QTY] > 0
-        }
-        cache_set(
-            key, [[symbol, str(quantity)] for symbol, quantity in costed.items()], COSTED_QUANTITIES_TTL_SECONDS
-        )
-        return costed
+        dumped = _dump_costed(positions)
+        cache_set(key, dumped, COSTED_QUANTITIES_TTL_SECONDS)
+        return _restore_costed(dumped)
 
 
 def seed_costed_quantities(user_id: int, version: int, positions: Dict[str, List[Any]]) -> bool:
-    """Store what `replayed_costed_quantities` would compute, from the end
+    """Store what `replayed_costed` would compute, from the end
     `positions` of a replay a write has just made, under the data version that
     write's `bump_user_version` produced. Call it after that bump. `version`
     is `user_version` as it was BEFORE the write read the history.
@@ -344,17 +356,10 @@ def seed_costed_quantities(user_id: int, version: int, positions: Dict[str, List
     either was bumped in between (then the count is off and nothing is stored)
     or will be bumped later (then what is stored here becomes unreachable, as
     every cached result does)."""
-    from api.trade_import import POSITION_QTY
-
     key = named_key(trade_key_template(user_id, None), _COSTED_QUANTITIES)
     if version < 0 or not key.startswith(f"u:{int(user_id)}:v{version + 1}:"):
         return False
-    return cache_set(
-        key,
-        [[symbol, str(position[POSITION_QTY])] for symbol, position in positions.items()
-         if symbol and position[POSITION_QTY] > 0],
-        COSTED_QUANTITIES_TTL_SECONDS,
-    )
+    return cache_set(key, _dump_costed(positions), COSTED_QUANTITIES_TTL_SECONDS)
 
 
 def estimated_basis_symbols(
@@ -372,10 +377,10 @@ def estimated_basis_symbols(
         return set()
     from services.ledger.holdings import history_covers
 
-    costed = replayed_costed_quantities(db, user_id, history)
+    costed = replayed_costed(db, user_id, history)
     return {
         symbol for symbol, quantity in open_symbols.items()
-        if not history_covers(quantity, costed.get(symbol, ZERO))
+        if not history_covers(quantity, costed.get(symbol, (ZERO, ZERO))[0])
     }
 
 
@@ -386,8 +391,6 @@ class PortfolioTotals:
     unrealized: Decimal = ZERO
     unpriced_assets: List[str] = field(default_factory=list)
     unpriced_cost_basis: Decimal = ZERO
-    # Part of `cost_basis` that is USD-stablecoin cash (1 USD a unit).
-    cash_cost_basis: Decimal = ZERO
     # Open holdings whose cost basis is (partly) an estimate; they ARE in the totals.
     cost_basis_estimated_assets: List[str] = field(default_factory=list)
     asset_count: int = 0                 # open positions, priced or not
@@ -413,8 +416,6 @@ def summarize_positions(positions: Iterable[Position]) -> PortfolioTotals:
             continue
         totals.total_value += p.value
         totals.cost_basis += p.cost_basis
-        if p.symbol in USD_QUOTE_ASSETS:
-            totals.cash_cost_basis += p.cost_basis
         totals.unrealized += p.unrealized
         if p.unrealized > 0:
             totals.profitable += 1
@@ -547,6 +548,9 @@ _TRANSFER_COLUMNS = (
     Transfer.fee,
     Transfer.occurred_at,
     Transfer.usd_value,
+    Transfer.kind,
+    Transfer.fiat_currency,
+    Transfer.fiat_amount,
 )
 
 
@@ -554,7 +558,8 @@ def load_transfer_events(db: Session, user_id: int, asset_id: Optional[int] = No
     """The user's completed transfers, oldest first, in one statement.
 
     Read-only rows: id, asset_id, direction, amount, fee, occurred_at (naive
-    UTC), usd_value (USD value of `amount` at `occurred_at`, or None).
+    UTC), usd_value (USD value of `amount` at `occurred_at`, or None), kind,
+    and fiat_currency and fiat_amount of a P2P order (or None).
     """
     query = db.query(*_TRANSFER_COLUMNS).filter(
         Transfer.user_id == user_id, Transfer.status == COUNTED_TRANSFER_STATUS
@@ -1005,8 +1010,12 @@ class InvestedCapital:
 def invested_capital(
     trades: Iterable[Trade], converter: QuoteConverter, transfers: Optional[Iterable[Any]] = None
 ) -> InvestedCapital:
-    """USD cost of every BUY of a non-stablecoin plus the USD value of every
-    non-stablecoin deposit, all-time.
+    """What was spent on coins: the USD cost of every BUY of a non-stablecoin
+    plus the USD value of every non-stablecoin deposit, all-time.
+
+    Per coin (`by_asset`) this is the coin's invested figure. The total is NOT
+    what the user invested: money that comes back from a sale and is spent
+    again counts at every BUY. That figure is `money_flow.py`'s.
 
     A deposit is an acquisition at its USD value (module docstring). USD
     stablecoins are cash and stay out: a stablecoin deposit, or a stablecoin
@@ -1039,13 +1048,13 @@ def invested_capital(
 
 
 def return_base(invested: Decimal, remaining_cost_basis: Decimal) -> Decimal:
-    """Base for a total-return percentage.
+    """Base for ONE COIN's total-return percentage.
 
-    Invested capital from BUY trades and deposits, but never less than the
+    What was spent on it in BUY trades and deposits, but never less than the
     cost basis still held: holdings that arrived without a recorded BUY or
     deposit (a balance sync) carry a cost basis that the history does not show.
-    Callers leave stablecoin cash out of `remaining_cost_basis`: it is not
-    capital put into coins (`AccountPnL.invested_capital`).
+    The account has no such floor: there those holdings enter as estimated
+    money in (`money_flow.py`).
     """
     return max(invested, remaining_cost_basis)
 
@@ -1061,6 +1070,8 @@ class AccountPnL:
     converter: QuoteConverter
     # TransferHistory: completed transfers (`load_transfer_events`), loaded on first use
     transfers: Sequence = ()
+    # money_flow.MoneySummary; None when the figures are narrowed to one asset
+    money: Any = None
 
     @property
     def total_pnl(self) -> Decimal:
@@ -1068,13 +1079,18 @@ class AccountPnL:
 
     @property
     def invested_capital(self) -> Decimal:
-        # Capital behind unpriced holdings is left out together with their P&L.
-        # Held cash is not capital put into coins (module docstring).
-        base = return_base(
-            self.capital.total,
-            self.totals.cost_basis - self.totals.cash_cost_basis + self.totals.unpriced_cost_basis,
-        )
-        return max(base - self.totals.unpriced_cost_basis, ZERO)
+        """The base of the total return: the money put into the account, or,
+        narrowed to one asset, what was spent on that coin."""
+        if self.money is not None:
+            return self.money.invested
+        if self.positions:
+            return self.asset_invested(self.positions[0])
+        return self.capital.total
+
+    @property
+    def spent_on_coins(self) -> Decimal:
+        """Every BUY of a coin and every coin deposit, reinvested money included."""
+        return self.capital.total
 
     @property
     def total_pnl_pct(self) -> Decimal:
@@ -1091,6 +1107,7 @@ class AccountPnL:
             "total_portfolio_value": totals.total_value,
             "total_invested": totals.cost_basis,
             "total_invested_capital": self.invested_capital,
+            "total_spent_on_coins": self.spent_on_coins,
             "total_unrealized_pnl": totals.unrealized,
             "total_unrealized_pnl_percentage": totals.unrealized_pct,
             "total_realized_pnl": self.realized.total,
@@ -1119,7 +1136,7 @@ def _pairs_in(pairs: List[List[Any]]) -> Dict[int, Decimal]:
     return {int(key): Decimal(value) for key, value in pairs}
 
 
-_TRADE_TOTALS = "trade_totals3"
+_TRADE_TOTALS = "trade_totals4"
 
 
 def _trade_totals_key(user_id: int, asset_id: Optional[int]) -> str:
@@ -1127,7 +1144,7 @@ def _trade_totals_key(user_id: int, asset_id: Optional[int]) -> str:
 
 
 def _dump_trade_totals(
-    realized: RealizedTotals, capital: InvestedCapital, symbols: Dict[int, str]
+    realized: RealizedTotals, capital: InvestedCapital, symbols: Dict[int, str], flow: Any
 ) -> Dict[str, Any]:
     return {
         "realized": {
@@ -1143,15 +1160,18 @@ def _dump_trade_totals(
             "deposits_without_usd_value": capital.deposits_without_usd_value,
         },
         "symbols": [[asset_id, symbol] for asset_id, symbol in symbols.items()],
+        "money": flow.dump() if flow is not None else None,
     }
 
 
 def _restore_trade_totals(
     payload: Any,
-) -> Optional[Tuple[RealizedTotals, InvestedCapital, Dict[int, str]]]:
+) -> Optional[Tuple[RealizedTotals, InvestedCapital, Dict[int, str], Any]]:
     """The cached totals, or None when the payload is missing or malformed."""
     if not isinstance(payload, dict):
         return None
+    from services.analytics.money_flow import MoneyFlow
+
     try:
         r, c = payload["realized"], payload["capital"]
         realized = RealizedTotals(
@@ -1167,10 +1187,11 @@ def _restore_trade_totals(
             deposits_without_usd_value=int(c["deposits_without_usd_value"]),
         )
         symbols = {int(asset_id): str(symbol) for asset_id, symbol in payload["symbols"]}
+        flow = MoneyFlow.restore(payload["money"]) if payload["money"] is not None else None
     except (KeyError, TypeError, ValueError, ArithmeticError) as e:
         logger.warning("ignoring malformed cached trade totals: %s", e)
         return None
-    return realized, capital, symbols
+    return realized, capital, symbols, flow
 
 
 def load_account_pnl(
@@ -1180,10 +1201,13 @@ def load_account_pnl(
     asset_id: Optional[int] = None,
 ) -> AccountPnL:
     """Positions are always read fresh (they carry current prices). Realized
-    totals and invested capital come from the per-user cache when it holds
-    them, in which case `trades` and `transfers` are only read if the caller
+    totals, what was spent on coins and the recorded money in and out come from
+    the per-user cache when it holds them, in which case `trades` and `transfers` are only read if the caller
     uses them. Concurrent requests that find nothing cached compute the totals
     once (`core.cache.single_flight`)."""
+    # Imported here: money_flow builds on this module.
+    from services.analytics.money_flow import summarize_money
+
     # Takes the cache keys, before any trade row is read: everything derived
     # from the rows below (these totals, the costed quantities, and the cash
     # flows `irr.py` caches) is keyed by them.
@@ -1201,42 +1225,51 @@ def load_account_pnl(
                 cached = _compute_trade_totals(history, key)
     if positions is None:
         positions, _live = _load_positions(db, user_id, include_zero, asset_id, history)
-    realized, capital, symbols = cached
+    realized, capital, symbols, flow = cached
     history.converter.seed(symbols)
+    totals = summarize_positions(positions)
     return AccountPnL(
         positions=positions,
-        totals=summarize_positions(positions),
+        totals=totals,
         trades=TradeHistory(history.trades, cache_scope=(user_id, asset_id), key_template=history.template),
         realized=realized,
         capital=capital,
         converter=history.converter,
         transfers=TransferHistory(history.transfers),
+        money=summarize_money(flow, positions, totals, lambda: replayed_costed(db, user_id, history))
+        if flow is not None else None,
     )
 
 
 def _compute_trade_totals(
     history: AccountHistory, key: str
-) -> Tuple[RealizedTotals, InvestedCapital, Dict[int, str]]:
-    """The totals from the rows, stored under `key` for as long as they are good for."""
+) -> Tuple[RealizedTotals, InvestedCapital, Dict[int, str], Any]:
+    """The totals from the rows, stored under `key` for as long as they are good for.
+
+    Money in and out crosses the boundary of the whole account, so it is only
+    worked out for the whole account."""
+    from services.analytics.money_flow import money_flow
+
     converter = history.converter
     rows, transfer_rows = history.trades(), history.transfers()
     realized = realized_totals(rows)
     fallbacks, unsettled = converter.current_price_fallbacks, converter.unsettled_prices
     capital = invested_capital(rows, converter, transfer_rows)
+    flow = money_flow(rows, transfer_rows, converter) if history.asset_id is None else None
     trade_assets = (
         {t.base_asset_id for t in rows} | {t.quote_asset_id for t in rows}
         | {x.asset_id for x in transfer_rows}
     )
     symbols = {a: converter.symbol(a) for a in sorted(a for a in trade_assets if a is not None)}
     if converter.current_price_fallbacks == fallbacks:
-        # A BUY or deposit valued at an asset's *current* price moves with the
+        # A BUY or transfer valued at an asset's *current* price moves with the
         # market, so such totals are recomputed on every request instead.
         settled = converter.unsettled_prices == unsettled
         cache_set(
-            key, _dump_trade_totals(realized, capital, symbols),
+            key, _dump_trade_totals(realized, capital, symbols, flow),
             TRADE_TOTALS_TTL_SECONDS if settled else UNSETTLED_TTL_SECONDS,
         )
-    return realized, capital, symbols
+    return realized, capital, symbols, flow
 
 
 def load_realized_totals(db: Session, user_id: int) -> RealizedTotals:

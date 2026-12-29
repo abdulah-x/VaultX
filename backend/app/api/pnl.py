@@ -197,7 +197,11 @@ def get_portfolio_pnl(
     `summary.total_realized_pnl` is all-time and includes assets that have been
     sold out completely; those are itemized under `closed_positions`.
     `summary.total_invested` is the remaining cost basis of priced holdings;
-    `total_pnl_percentage` is measured against `total_invested_capital`.
+    `total_pnl_percentage` is measured against `total_invested_capital`, the
+    money the user put in (`services/analytics/money_flow.py`), and an asset's
+    own percentage against what was spent on that asset.
+    `summary.total_spent_on_coins` adds up every BUY of a coin and every coin
+    deposit, reinvested money included.
     """
     details = _pnl_details_payload(db, current_user.id, include_zero).data
     return json_response({key: value for key, value in details.items() if key != "breakdown"})
@@ -607,6 +611,8 @@ def get_asset_pnl(
 
     `symbol` may be the asset (BTC) or any of its trading pairs (BTCUSDT); the
     analysis always covers every pair of that asset. An unknown symbol is a 404.
+    `pnl.total_invested_capital` is what was spent on this asset, not the money
+    put into the account.
     """
     # This route catches every single-segment path under /pnl/.
     reject_static_route_name(request)

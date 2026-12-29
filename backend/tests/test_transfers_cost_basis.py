@@ -5,8 +5,9 @@ acquired at its USD value at the time; a completed withdrawal takes its amount
 plus its fee out at the position's average cost and realizes nothing. Trades
 and transfers are one time-ordered stream; at the same instant deposits come
 first, then trades, then withdrawals. Transfers of USD stablecoins move the
-cash balance (1 USD a unit, tests/test_stablecoin_cash.py) and nothing else:
-they are not invested capital and not a flow of the growth rate.
+cash balance (1 USD a unit, tests/test_stablecoin_cash.py): they are money put
+in (tests/test_money_invested.py), but not spent on coins and not a flow of the
+growth rate.
 
 Every test states its arithmetic and asserts exact amounts.
 """
@@ -217,10 +218,11 @@ def test_a_transfer_that_did_not_complete_moves_nothing(client, db, user, status
     assert section["transfers_counted"] == 0
 
 
-def test_usd_stablecoin_transfers_move_the_cash_and_are_not_invested_capital(client, db, user):
+def test_usd_stablecoin_transfers_move_the_cash_and_are_not_spent_on_coins(client, db, user):
     # deposit 1000 USDT, buy 1 BTC @ 100, withdraw 200 USDT: cash 1000 - 100 - 200 = 700.
-    # As capital the 1000 USDT is counted when a trade spends it, not when it arrives:
-    # invested 100 (the BUY), not 1100, and not the 700 still held as cash.
+    # The 1000 USDT are the money put in; the BUY moves 100 of them inside the account and
+    # the withdrawal takes 200 out again without making it less: invested 1000, not 1100 or 800.
+    # Spent on coins: 100 (the BUY).
     post_transfer(client, user, "USDT", "deposit", "1000", days_ago(11))
     post_trade(client, user, "BTCUSDT", "BUY", "1", "100", days_ago(10))
     post_transfer(client, user, "USDT", "withdrawal", "200", days_ago(9))
@@ -229,7 +231,8 @@ def test_usd_stablecoin_transfers_move_the_cash_and_are_not_invested_capital(cli
     assert position(db, user, "USDT") == (Decimal("700"), Decimal("700"), Decimal("1"))
     assert position(db, user, "BTC") == (Decimal("1"), Decimal("100"), Decimal("100"))
     summary = get(client, user, "/api/pnl")["summary"]
-    assert_money(summary["total_invested_capital"], "100")
+    assert_money(summary["total_invested_capital"], "1000")
+    assert_money(summary["total_spent_on_coins"], "100")
     assert_money(summary["total_portfolio_value"], "800")   # 1 x 100 + 700 x 1
     section = trade_based(client, user)
     assert section["transfers_counted"] == 2                 # both moved the cash

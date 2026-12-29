@@ -41,6 +41,7 @@ class FakeBinance:
     def __init__(self, balances: Optional[Dict[str, Any]] = None, prices: Optional[Dict[str, str]] = None,
                  pairs: Optional[Dict[str, tuple]] = None, can_withdraw: bool = False, can_read: bool = True):
         self.balances: Dict[str, Any] = dict(balances or {})   # asset -> free, or (free, locked)
+        self.funding: Dict[str, Dict[str, str]] = {}   # asset -> {"free", "locked", "freeze", "withdrawing"}
         self.prices: Dict[str, str] = dict(prices or {})        # "BTCUSDT" -> "50000"
         self.pairs = dict(DEFAULT_PAIRS if pairs is None else pairs)
         self.can_withdraw, self.can_read = can_withdraw, can_read
@@ -48,6 +49,8 @@ class FakeBinance:
         self.trades: Dict[str, List[Dict[str, Any]]] = {}
         self.deposits: List[Dict[str, Any]] = []
         self.withdrawals: List[Dict[str, Any]] = []
+        self.p2p_orders: List[Dict[str, Any]] = []
+        self.p2p_requests: List[Dict[str, Any]] = []   # the parameters of every P2P history call
         self.failures: Dict[str, Any] = {}   # method name -> exception to raise, or a callable returning one
         self.calls: List[str] = []           # every method called, in order
         self.response = None                 # python-binance keeps the last HTTP response here
@@ -80,6 +83,19 @@ class FakeBinance:
             "id": record_id, "coin": coin, "amount": amount, "applyTime": when.strftime("%Y-%m-%d %H:%M:%S"),
             "status": status, "transactionFee": fee, "network": coin, "txId": f"tx-{record_id}",
         })
+
+    def add_p2p(self, number: str, side: str, amount: str, total: str, when: datetime, *, asset: str = "USDT",
+                fiat: str = "PKR", status: str = "COMPLETED", commission: str = "0", **extra) -> Dict[str, Any]:
+        """A P2P order: `amount` of `asset` for `total` of `fiat`."""
+        row = {
+            "orderNumber": number, "advNo": f"adv-{number}", "tradeType": side.upper(), "asset": asset,
+            "fiat": fiat, "fiatSymbol": "x", "amount": amount, "totalPrice": total,
+            "unitPrice": str(Decimal(total) / Decimal(amount)), "orderStatus": status, "createTime": millis(when),
+            "commission": commission, "counterPartNickName": "Someone Private", "payMethodName": "SecretBank",
+            "advertisementRole": "TAKER", **extra,
+        }
+        self.p2p_orders.append(row)
+        return row
 
     def fail(self, method: str, error: Any) -> None:
         """Make `method` raise `error` (an exception, or a callable returning one) from now on."""
@@ -116,6 +132,11 @@ class FakeBinance:
             "accountType": "SPOT", "canTrade": True, "canDeposit": True, "canWithdraw": self.can_withdraw,
             "updateTime": 0, "balances": balances,
         }
+
+    def funding_wallet(self, **params):
+        self._called("funding_wallet")
+        empty = {"free": "0", "locked": "0", "freeze": "0", "withdrawing": "0", "btcValuation": "0"}
+        return [{"asset": asset, **empty, **parts} for asset, parts in self.funding.items()]
 
     def get_account_api_permissions(self, **params):
         self._called("get_account_api_permissions")
@@ -158,6 +179,22 @@ class FakeBinance:
         self._called("get_withdraw_history")
         applied = lambda row: millis(datetime.strptime(row["applyTime"], "%Y-%m-%d %H:%M:%S"))
         return self._history(self.withdrawals, applied, **params)
+
+    def get_c2c_trade_history(self, tradeType, startTimestamp, endTimestamp, page=1, rows=100, **params):
+        self._called("get_c2c_trade_history")
+        self.p2p_requests.append({
+            "tradeType": tradeType, "startTimestamp": startTimestamp, "endTimestamp": endTimestamp,
+            "page": page, "rows": rows,
+        })
+        assert endTimestamp - startTimestamp <= 30 * 86_400_000 and rows <= 100, "Binance refuses this"
+        inside = [
+            dict(row) for row in self.p2p_orders
+            if row["tradeType"] == tradeType and startTimestamp <= row["createTime"] <= endTimestamp
+        ]
+        return {
+            "code": "000000", "message": "success", "data": inside[(page - 1) * rows:page * rows],
+            "total": len(inside), "success": True,
+        }
 
 
 class FakeCandles:

@@ -23,7 +23,9 @@ An account is in ledger mode only when ALL of these hold (`holdings_mode`):
 3. every trade it has was entered by hand or by CSV (`import_source` is
    'manual' or 'csv'): no Binance-imported or seeded trades, and none recorded
    by the order placement VaultX once had ('order_endpoint');
-   and every transfer it has was entered by hand (`source` is 'manual');
+   and every transfer it has was entered by hand (`source` is 'manual') or
+   came from an uploaded P2P file (`transfers.FILE_STATUS_PREFIX`), which like
+   a CSV of trades says nothing about a balance;
 4. the holdings it has right now are exactly what its trades and completed
    transfers produce (or it has none). Holdings that came from anywhere else
    (a seed script, an old sync) therefore are never overwritten.
@@ -100,6 +102,7 @@ from core.cache import bump_user_version, cache_get, cache_set, user_version
 from core.errors import ValidationError
 from database.models import Asset, CurrentPrice, Holding, Trade, Transfer, User
 from services.analytics.symbols import USD_QUOTE_ASSETS
+from services.ledger.transfers import FILE_STATUS_PREFIX
 
 logger = logging.getLogger(__name__)
 
@@ -401,7 +404,10 @@ def holdings_mode(db: Session, user_id: int) -> HoldingsMode:
         return _mode(False, "exchange_trades")
     exchange_transfer = (
         db.query(Transfer.id)
-        .filter(Transfer.user_id == user_id, Transfer.source != "manual")
+        .filter(
+            Transfer.user_id == user_id, Transfer.source != "manual",
+            or_(Transfer.source_status.is_(None), ~Transfer.source_status.startswith(FILE_STATUS_PREFIX)),
+        )
         .first()
     )
     if exchange_transfer is not None:

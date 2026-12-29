@@ -611,7 +611,12 @@ def get_portfolio_kpis(
     Returns:
     - portfolio_value_usd: current market value of priced positions (qty x price)
     - invested_usd: remaining cost basis of those positions
-    - invested_capital_usd: USD cost of every BUY, all-time (the base for total %)
+    - invested_capital_usd: the money the user put in (the base for total %);
+      the same figure as `money.invested_usd`
+    - spent_on_coins_usd: USD cost of every BUY of a coin plus the USD value of
+      every coin deposit, all-time; reinvested money counts at every BUY
+    - money: money in, money out and the profit between them, as returned by
+      `GET /portfolio/money`
     - capital_gain: total gain (realized + unrealized) in USD and %, the
       unrealized/realized split, and the 24h ("today") change in USD and %.
     - growth_rate: money-weighted annualized return, or null with a `note`.
@@ -620,7 +625,9 @@ def get_portfolio_kpis(
     - unrealized = current value - cost basis of priced holdings; its percent
       is over that cost basis
     - realized   = sum of Trade.realized_pnl_usd across ALL of the user's trades
-    - total gain = unrealized + realized; its percent is over invested capital
+    - total gain = unrealized + realized; its percent is over the money put in.
+      `money.profit_usd` can differ from it: `services/analytics/money_flow.py`
+      lists the cases (fees, coins sold on P2P or withdrawn at a gain)
     - today's change compares current value to the value of the SAME current
       holdings priced at their close ~24h ago (from price_history), i.e. a pure
       price move on today's positions.
@@ -677,6 +684,8 @@ def get_portfolio_kpis(
                 "portfolio_value_usd": totals.total_value,
                 "invested_usd": totals.cost_basis,
                 "invested_capital_usd": account.invested_capital,
+                "spent_on_coins_usd": account.spent_on_coins,
+                "money": account.money.payload(),
                 "asset_count": totals.asset_count,
                 "capital_gain": {
                     "total_usd": account.total_pnl,
@@ -699,3 +708,42 @@ def get_portfolio_kpis(
         })
 
     return json_response(user_payload(db, user_id, "portfolio_kpis", (), compute))
+
+
+@router.get("/portfolio/money", response_model=Dict[str, Any])
+def get_portfolio_money(
+    current_user: User = Depends(get_current_active_user),
+    db = Depends(get_db)
+):
+    """
+    Money put in, money taken out and the profit between them
+
+    Returns (`money`):
+    - invested_usd: the money the user put in, and invested_parts: P2P
+      purchases, deposits from other wallets, opening balances, fiat used on
+      the exchange, and estimated (money that must have come in although no
+      record shows it)
+    - taken_out_usd and taken_out_parts. Money taken out never makes
+      invested_usd smaller
+    - portfolio_value_usd: current value, cash included
+    - profit_usd = portfolio value + taken out - invested, and profit_percent
+      over invested. Null, with a `note`, when nothing was invested or a value
+      the figure needs is unknown
+    - p2p: per fiat currency and asset, what was paid and received and the
+      average rates, in that fiat (never converted)
+    - history_incomplete with plain `reasons`, and missing_cash: per
+      stablecoin, the smallest opening balance that explains the history
+
+    The rules are in `services/analytics/money_flow.py`.
+    """
+    user_id = current_user.id
+
+    def compute():
+        return stringify_decimals({
+            "success": True,
+            "user_id": user_id,
+            "timestamp": datetime.utcnow().isoformat(),
+            "money": load_account_pnl(db, user_id).money.payload(),
+        })
+
+    return json_response(user_payload(db, user_id, "portfolio_money", (), compute))
